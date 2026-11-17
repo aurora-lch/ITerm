@@ -1,0 +1,37 @@
+name: Desktop GPUI (macOS)
+
+on:
+  pull_request:
+    paths:
+      - "apps/desktop-gpui/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/desktop-gpui.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop-gpui/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/desktop-gpui.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Build native desktop app
+        run: cargo +stable build --locked -p desktop-gpui
+      - name: Test workspace
+        run: cargo +stable test --locked --workspace
+      - name: Lint desktop app
+        run: cargo +stable clippy --locked -p desktop-gpui --all-targets -- -D warnings
