@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["runtime_shaders"] }
+gpui-kit = "0.10.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI uses a no-op text renderer without this feature on macOS.

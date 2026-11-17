@@ -2,6 +2,7 @@ use gpui::{
     App, Application, Context, Div, FocusHandle, KeyBinding, Menu, MenuItem, TitlebarOptions,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
+use gpui_kit::component::accordion::Accordion;
 
 actions!(desktop, [Quit, CloseWindow]);
 
@@ -179,11 +180,16 @@ fn sidebar() -> Div {
         .child(div().mt_8().child(label("WORKSPACE", MUTED)))
         .child(
             div()
+                .id("local-terminal")
+                .on_click(|_, _, _| {
+                    println!("点击了 local-terminal");
+                })
                 .mt_3()
                 .p_3()
                 .rounded_lg()
                 .bg(rgb(0x282d40))
                 .text_color(rgb(ACCENT))
+                .cursor_pointer()
                 .child("⌘  Local terminal"),
         )
         .child(div().mt_8().child(label("SESSIONS", MUTED)))
@@ -261,4 +267,12 @@ fn badge(text: &'static str) -> Div {
         .py_1()
         .rounded_md()
         .bg(rgb(0x282d40))
+}
+
+fn accordion() -> Div {
+    div().mt_8().child(label("ACCORDION", MUTED)).child(
+        Accordion::new("my-accordion")
+            .item(|item| item.title("Section 1").child("Content for section 1"))
+            .item(|item| item.title("Section 2").child("Content for section 2")),
+    )
 }
