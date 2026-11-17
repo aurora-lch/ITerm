@@ -1,0 +1,22 @@
+.DS_Store
+.AppleDouble
+._*
+
+target/
+**/*.rs.bk
+
+build/
+DerivedData/
+
+xcuserdata/
+*.xcuserstate
+
+# Swift Package Manager：构建与依赖检出目录
+.build/
+.swiftpm/xcode/xcuserdata/
+
+.env
+.env.*
+!.env.example
+
+.idea
