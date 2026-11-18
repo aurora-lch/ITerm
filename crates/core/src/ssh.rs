@@ -5,7 +5,12 @@
 //! Bytes are never decoded here: ANSI parsing and rendering belong to consumers.
 
 use std::{
-    collections::VecDeque, fmt, future::Future, net::Shutdown, path::PathBuf, sync::Arc,
+    collections::VecDeque,
+    fmt,
+    future::Future,
+    net::Shutdown,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -205,6 +210,8 @@ pub enum SshError {
     Key(#[from] keys::Error),
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Sftp(#[from] crate::sftp::SftpError),
 }
 
 struct ClientHandler {
@@ -212,6 +219,7 @@ struct ClientHandler {
     port: u16,
     policy: HostKeyPolicy,
     closed: watch::Sender<bool>,
+    terminal_channel: Arc<OnceLock<russh::ChannelId>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -276,10 +284,12 @@ impl client::Handler for ClientHandler {
 
     async fn channel_close(
         &mut self,
-        _: russh::ChannelId,
+        channel: russh::ChannelId,
         _: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        self.closed.send_replace(true);
+        if self.terminal_channel.get() == Some(&channel) {
+            self.closed.send_replace(true);
+        }
         Ok(())
     }
 }
@@ -424,11 +434,13 @@ impl SshSession {
             closed: closed.clone(),
         };
         let stream = TcpStream::from_std(socket)?;
+        let terminal_channel = Arc::new(OnceLock::new());
         let handler = ClientHandler {
             host: config.host,
             port: config.port,
             policy: config.host_key,
             closed: closed.clone(),
+            terminal_channel: terminal_channel.clone(),
         };
         let mut connection =
             client::connect_stream(Arc::new(client::Config::default()), stream, handler).await?;
@@ -456,6 +468,7 @@ impl SshSession {
             return Err(SshError::AuthenticationRejected);
         }
         let mut channel = connection.channel_open_session().await?;
+        let _ = terminal_channel.set(channel.id());
         let mut pending = VecDeque::new();
         let mut buffered = 0;
         let size = options.size;
@@ -490,6 +503,32 @@ impl SshSession {
 
     pub fn writer(&self) -> TerminalWriter {
         self.writer.clone()
+    }
+
+    /// Open an independent SFTP channel using this connection's established
+    /// authentication and host trust. Keep this SSH owner alive while using it.
+    /// Closing SFTP does not close the terminal or other SFTP channels.
+    pub async fn open_sftp(&self) -> Result<crate::sftp::SftpSession, SshError> {
+        self.open_sftp_with_options(crate::sftp::SftpOptions::default())
+            .await
+    }
+
+    /// Like [`Self::open_sftp`], with bounded subsystem setup and request times.
+    /// Cancelling setup releases its channel while the Tokio runtime is alive.
+    pub async fn open_sftp_with_options(
+        &self,
+        options: crate::sftp::SftpOptions,
+    ) -> Result<crate::sftp::SftpSession, SshError> {
+        options.validate()?;
+        if self.connection.is_closed() {
+            return Err(SshError::Closed);
+        }
+        timeout(options.setup_timeout, async {
+            let channel = self.connection.channel_open_session().await?;
+            crate::sftp::initialize(channel, options).await
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
     }
 
     /// Read ordered bytes and lifecycle events. Cancellation is safe; EOF and

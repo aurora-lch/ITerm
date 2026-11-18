@@ -1,0 +1,424 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig, SshSession, TerminalOptions};
+use russh::{
+    Channel, ChannelId, Pty,
+    keys::{HashAlg, PrivateKey, ssh_key::Algorithm},
+    server::{self, Auth, ChannelOpenHandle, Msg, Session},
+};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+
+pub const DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Default)]
+pub enum Behavior {
+    #[default]
+    Normal,
+    Reject,
+    Silent,
+    NoVersion,
+    RejectWrite,
+    RejectClose,
+    SilentRead,
+}
+
+pub struct TestServer {
+    pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub closed: mpsc::UnboundedReceiver<ChannelId>,
+    port: u16,
+    key: PrivateKey,
+    task: JoinHandle<()>,
+    transport: Arc<Mutex<Option<std::net::TcpStream>>>,
+}
+
+impl TestServer {
+    pub async fn start(behavior: Behavior) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let files = Arc::new(Mutex::new(BTreeMap::from([
+            ("/hello.bin".into(), b"hello\0\xff\xfe".to_vec()),
+            ("/empty".into(), vec![]),
+        ])));
+        let config = Arc::new(server::Config {
+            keys: vec![key.clone()],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let (tx, closed) = mpsc::unbounded_channel();
+        let handler = SshHandler {
+            files: files.clone(),
+            behavior,
+            channels: BTreeMap::new(),
+            terminal: None,
+            closed: tx,
+            ended: BTreeSet::new(),
+            tasks: vec![],
+        };
+        let transport = Arc::new(Mutex::new(None));
+        let socket_copy = transport.clone();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let socket = stream.into_std().unwrap();
+            *socket_copy.lock().unwrap() = Some(socket.try_clone().unwrap());
+            let stream = tokio::net::TcpStream::from_std(socket).unwrap();
+            if let Ok(running) = server::run_stream(config, stream, handler).await {
+                let _ = running.await;
+            }
+        });
+        Self {
+            files,
+            closed,
+            port,
+            key,
+            task,
+            transport,
+        }
+    }
+
+    pub async fn connect(&self) -> SshSession {
+        let mut config = SshConfig::new(
+            "127.0.0.1",
+            "tester",
+            HostKeyPolicy::Sha256Fingerprint(
+                self.key
+                    .public_key()
+                    .fingerprint(HashAlg::Sha256)
+                    .to_string(),
+            ),
+        );
+        config.port = self.port;
+        config.connect_timeout = DEADLINE;
+        SshSession::connect(
+            config,
+            Authentication::Password("secret".into()),
+            TerminalOptions::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    pub fn break_transport(&self) {
+        if let Some(socket) = self.transport.lock().unwrap().as_ref() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    pub async fn channel_closed(&mut self) {
+        timeout(DEADLINE, self.closed.recv())
+            .await
+            .expect("SFTP channel leaked")
+            .unwrap();
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.break_transport();
+        self.task.abort();
+    }
+}
+
+struct SshHandler {
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    behavior: Behavior,
+    channels: BTreeMap<ChannelId, Channel<Msg>>,
+    terminal: Option<ChannelId>,
+    closed: mpsc::UnboundedSender<ChannelId>,
+    ended: BTreeSet<ChannelId>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for SshHandler {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl server::Handler for SshHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(if user == "tester" && password == "secret" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.terminal = Some(channel);
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "sftp");
+        match self.behavior {
+            Behavior::Reject => session.channel_failure(channel)?,
+            Behavior::Silent => {}
+            _ => {
+                session.channel_success(channel)?;
+                if !matches!(self.behavior, Behavior::NoVersion) {
+                    let stream = self.channels.remove(&channel).unwrap().into_stream();
+                    let handler = Protocol {
+                        files: self.files.clone(),
+                        behavior: self.behavior,
+                        handles: BTreeMap::new(),
+                        next: 0,
+                    };
+                    self.tasks.push(tokio::spawn(async move {
+                        russh_sftp::server::run(stream, handler).await;
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        bytes: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if Some(channel) == self.terminal {
+            session.data(channel, bytes.to_vec())?;
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.close(channel)?;
+        self.channels.remove(&channel);
+        if self.ended.insert(channel) {
+            let _ = self.closed.send(channel);
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        if self.ended.insert(channel) {
+            let _ = self.closed.send(channel);
+        }
+        Ok(())
+    }
+}
+
+struct OpenHandle {
+    path: String,
+    listed: bool,
+}
+
+struct Protocol {
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    behavior: Behavior,
+    handles: BTreeMap<String, OpenHandle>,
+    next: usize,
+}
+
+fn attrs(size: usize) -> FileAttributes {
+    FileAttributes {
+        size: Some(size as u64),
+        permissions: Some(0o100644),
+        ..FileAttributes::empty()
+    }
+}
+
+fn success(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: String::new(),
+        language_tag: "en".into(),
+    }
+}
+
+impl Protocol {
+    fn handle(&mut self, id: u32, path: String) -> Handle {
+        self.next += 1;
+        let handle = self.next.to_string();
+        self.handles.insert(
+            handle.clone(),
+            OpenHandle {
+                path,
+                listed: false,
+            },
+        );
+        Handle { id, handle }
+    }
+}
+
+impl russh_sftp::server::Handler for Protocol {
+    type Error = StatusCode;
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+        Ok(Name {
+            id,
+            files: vec![File::dummy("/")],
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        if path != "/" {
+            return Err(StatusCode::NoSuchFile);
+        }
+        Ok(self.handle(id, path))
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        let entry = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        if entry.listed {
+            return Err(StatusCode::Eof);
+        }
+        entry.listed = true;
+        let files = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, data)| File::new(name.trim_start_matches('/'), attrs(data.len())))
+            .collect();
+        Ok(Name { id, files })
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let files = self.files.lock().unwrap();
+        Ok(Attrs {
+            id,
+            attrs: attrs(files.get(&path).ok_or(StatusCode::NoSuchFile)?.len()),
+        })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        flags: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        {
+            let mut files = self.files.lock().unwrap();
+            if flags.contains(OpenFlags::EXCLUDE) && files.contains_key(&path) {
+                return Err(StatusCode::Failure);
+            }
+            if flags.contains(OpenFlags::CREATE) {
+                files.entry(path.clone()).or_default();
+            }
+            let contents = files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+            if flags.contains(OpenFlags::TRUNCATE) {
+                contents.clear();
+            }
+        }
+        Ok(self.handle(id, path))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        if matches!(self.behavior, Behavior::SilentRead) {
+            std::future::pending::<()>().await;
+        }
+        let handle = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
+        let files = self.files.lock().unwrap();
+        let data = files.get(&handle.path).ok_or(StatusCode::NoSuchFile)?;
+        let offset = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
+        if offset >= data.len() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Data {
+            id,
+            data: data[offset..(offset + len as usize).min(data.len())].to_vec(),
+        })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        if matches!(self.behavior, Behavior::RejectWrite) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let handle = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
+        let mut files = self.files.lock().unwrap();
+        let contents = files.get_mut(&handle.path).ok_or(StatusCode::NoSuchFile)?;
+        let offset = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
+        if contents.len() < offset + data.len() {
+            contents.resize(offset + data.len(), 0);
+        }
+        contents[offset..offset + data.len()].copy_from_slice(&data);
+        Ok(success(id))
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        if matches!(self.behavior, Behavior::RejectClose) {
+            return Err(StatusCode::Failure);
+        }
+        Ok(success(id))
+    }
+}
