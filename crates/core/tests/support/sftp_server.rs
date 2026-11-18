@@ -1,6 +1,12 @@
+// Integration test targets exercise different subsets of this shared fixture.
+#![allow(dead_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,7 +21,7 @@ use russh_sftp::protocol::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -48,7 +54,9 @@ pub struct TestServer {
     port: u16,
     key: PrivateKey,
     task: JoinHandle<()>,
-    transport: Arc<Mutex<Option<std::net::TcpStream>>>,
+    transport: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    pub connections: Arc<AtomicUsize>,
+    disconnects: watch::Receiver<usize>,
 }
 
 impl TestServer {
@@ -81,7 +89,7 @@ impl TestServer {
             files: files.clone(),
             behavior,
             channels: BTreeMap::new(),
-            terminal: None,
+            terminals: BTreeSet::new(),
             closed: tx,
             ended: BTreeSet::new(),
             tasks: vec![],
@@ -91,15 +99,33 @@ impl TestServer {
             file_open_started: file_open_started.clone(),
             allow_file_open: allow_file_open.clone(),
         };
-        let transport = Arc::new(Mutex::new(None));
+        let transport = Arc::new(Mutex::new(Vec::new()));
         let socket_copy = transport.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        let (ended, disconnects) = watch::channel(0);
         let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let socket = stream.into_std().unwrap();
-            *socket_copy.lock().unwrap() = Some(socket.try_clone().unwrap());
-            let stream = tokio::net::TcpStream::from_std(socket).unwrap();
-            if let Ok(running) = server::run_stream(config, stream, handler).await {
-                let _ = running.await;
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted_stream = listener.accept() => {
+                        let (stream, _) = accepted_stream.unwrap();
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        let socket = stream.into_std().unwrap();
+                        socket_copy.lock().unwrap().push(socket.try_clone().unwrap());
+                        let stream = tokio::net::TcpStream::from_std(socket).unwrap();
+                        let config = config.clone();
+                        let handler = handler.fork();
+                        let ended = ended.clone();
+                        tasks.spawn(async move {
+                            if let Ok(running) = server::run_stream(config, stream, handler).await {
+                                let _ = running.await;
+                            }
+                            ended.send_modify(|count| *count += 1);
+                        });
+                    },
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                }
             }
         });
         Self {
@@ -109,6 +135,8 @@ impl TestServer {
             key,
             task,
             transport,
+            connections,
+            disconnects,
             open_started,
             allow_open,
             read_started,
@@ -117,7 +145,7 @@ impl TestServer {
         }
     }
 
-    pub async fn connect(&self) -> SshSession {
+    pub fn config(&self) -> SshConfig {
         let mut config = SshConfig::new(
             "127.0.0.1",
             "tester",
@@ -130,8 +158,20 @@ impl TestServer {
         );
         config.port = self.port;
         config.connect_timeout = DEADLINE;
+        config
+    }
+
+    pub async fn wait_disconnected(&self, count: usize) {
+        let mut receiver = self.disconnects.clone();
+        timeout(DEADLINE, receiver.wait_for(|ended| *ended >= count))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    pub async fn connect(&self) -> SshSession {
         SshSession::connect(
-            config,
+            self.config(),
             Authentication::Password("secret".into()),
             TerminalOptions::default(),
         )
@@ -140,7 +180,7 @@ impl TestServer {
     }
 
     pub fn break_transport(&self) {
-        if let Some(socket) = self.transport.lock().unwrap().as_ref() {
+        for socket in self.transport.lock().unwrap().iter() {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -164,7 +204,7 @@ struct SshHandler {
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
     channels: BTreeMap<ChannelId, Channel<Msg>>,
-    terminal: Option<ChannelId>,
+    terminals: BTreeSet<ChannelId>,
     closed: mpsc::UnboundedSender<ChannelId>,
     ended: BTreeSet<ChannelId>,
     tasks: Vec<JoinHandle<()>>,
@@ -173,6 +213,25 @@ struct SshHandler {
     read_started: Arc<Notify>,
     file_open_started: Arc<Notify>,
     allow_file_open: Arc<Notify>,
+}
+
+impl SshHandler {
+    fn fork(&self) -> Self {
+        Self {
+            files: self.files.clone(),
+            behavior: self.behavior,
+            channels: BTreeMap::new(),
+            terminals: BTreeSet::new(),
+            closed: self.closed.clone(),
+            ended: BTreeSet::new(),
+            tasks: vec![],
+            open_started: self.open_started.clone(),
+            allow_open: self.allow_open.clone(),
+            read_started: self.read_started.clone(),
+            file_open_started: self.file_open_started.clone(),
+            allow_file_open: self.allow_file_open.clone(),
+        }
+    }
 }
 
 impl Drop for SshHandler {
@@ -201,7 +260,7 @@ impl server::Handler for SshHandler {
         _: &mut Session,
     ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
-        if matches!(self.behavior, Behavior::DelayedOpen) && self.terminal.is_some() {
+        if matches!(self.behavior, Behavior::DelayedOpen) && !self.terminals.is_empty() {
             self.open_started.notify_one();
             let gate = self.allow_open.clone();
             self.tasks.push(tokio::spawn(async move {
@@ -225,7 +284,7 @@ impl server::Handler for SshHandler {
         _: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.terminal = Some(channel);
+        self.terminals.insert(channel);
         session.channel_success(channel)?;
         Ok(())
     }
@@ -277,7 +336,7 @@ impl server::Handler for SshHandler {
         bytes: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if Some(channel) == self.terminal {
+        if self.terminals.contains(&channel) {
             session.data(channel, bytes.to_vec())?;
         }
         Ok(())

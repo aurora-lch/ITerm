@@ -1,20 +1,20 @@
-//! SFTP v3 channels on an authenticated [`crate::ssh::SshSession`].
+//! SFTP v3 channels on an authenticated [`crate::ssh::SshConnection`].
 //!
 //! The lifecycle-managed [`SftpSession`] provides async directory, metadata and file
-//! operations. It borrows the SSH transport's lifetime logically: the owning
-//! SSH session must remain alive. The application owns the Tokio runtime.
+//! operations. Each active SFTP channel retains its own transport lease. The
+//! application owns the Tokio runtime. The legacy [`crate::ssh::SshSession`]
+//! wrapper still disconnects all channels when it is dropped.
 
 use std::{future::Future, ops::Deref, path::Path, time::Duration};
 
-use russh::{Channel, ChannelMsg, client};
+use russh::ChannelMsg;
 use tokio::{
     fs::OpenOptions,
     io::{self, AsyncReadExt, AsyncWriteExt},
-    runtime::Handle,
     task::AbortHandle,
 };
 
-use crate::ssh::SshError;
+use crate::ssh::{ConnectionId, ConnectionLease, PendingChannel, SshError};
 
 pub use russh_sftp::{
     client::{error::Error as SftpError, fs},
@@ -37,18 +37,22 @@ impl Deref for SftpSession {
 }
 
 impl SftpSession {
+    pub fn connection_id(&self) -> ConnectionId {
+        self.transport.lease.id()
+    }
+
     /// Close this SFTP channel even when a peer has stopped consuming data.
     /// Other SFTP channels and the owning SSH terminal remain independent.
     pub async fn close(&self) -> Result<(), SftpError> {
-        let result = self.inner.close().await;
-        self.transport.task.abort();
-        result
+        let _retire = self.transport.clone();
+        self.inner.close().await
     }
 }
 
 #[derive(Clone)]
 struct AbortOnDrop {
     task: AbortHandle,
+    lease: ConnectionLease,
     armed: bool,
 }
 
@@ -56,6 +60,7 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         if self.armed {
             self.task.abort();
+            self.lease.retire();
         }
     }
 }
@@ -219,35 +224,10 @@ impl SftpOptions {
     }
 }
 
-/// Before conversion into a stream, russh channels do not close on drop. Keep a
-/// runtime handle so even cancellation/drop outside its thread can queue close.
-pub(crate) struct PendingChannel {
-    channel: Option<Channel<client::Msg>>,
-    runtime: Handle,
-}
-
-impl PendingChannel {
-    pub(crate) fn new(channel: Channel<client::Msg>) -> Self {
-        Self {
-            channel: Some(channel),
-            runtime: Handle::current(),
-        }
-    }
-}
-
-impl Drop for PendingChannel {
-    fn drop(&mut self) {
-        if let Some(channel) = self.channel.take() {
-            self.runtime.spawn(async move {
-                let _ = channel.close().await;
-            });
-        }
-    }
-}
-
 pub(crate) async fn initialize(
     mut pending: PendingChannel,
     options: SftpOptions,
+    lease: ConnectionLease,
 ) -> Result<SftpSession, SshError> {
     let channel = pending
         .channel
@@ -269,11 +249,20 @@ pub(crate) async fn initialize(
     // the SDK's queued shutdown sentinel, abort interrupts a zero-window write.
     let (client_stream, mut bridge_stream) = io::duplex(64 * 1024);
     let mut ssh_stream = channel.into_stream();
+    struct RetireLease(ConnectionLease);
+    impl Drop for RetireLease {
+        fn drop(&mut self) {
+            self.0.retire();
+        }
+    }
+    let bridge_lease = RetireLease(lease.clone());
     let bridge = tokio::spawn(async move {
+        let _lease = bridge_lease;
         let _ = io::copy_bidirectional(&mut bridge_stream, &mut ssh_stream).await;
     });
     let transport = AbortOnDrop {
         task: bridge.abort_handle(),
+        lease,
         armed: true,
     };
     let inner = russh_sftp::client::SftpSession::new_with_config(

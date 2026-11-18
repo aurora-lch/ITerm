@@ -1,15 +1,16 @@
 # ITerm shared SSH and SFTP core
 
 The `core` workspace package exposes the Rust library `iterm_core`. Its `ssh`
-module provides one authenticated SSH connection and interactive PTY shell per
-`SshSession`, using russh 0.65.2 with the ring crypto backend, RSA support, and
-compression. GPUI and future foreign-language adapters can share this backend.
+module separates an authenticated `SshConnection` from independently owned
+`TerminalSession` PTY/shell channels, using russh 0.65.2 with the ring crypto
+backend, RSA support, and compression. Frontends share this backend.
 The `sftp` module adds SFTP v3 channels using russh-sftp 3.0.1, reusing the
-authenticated SSH transport.
+authenticated SSH transport. The `session` module manages connection reuse,
+terminal registration and background transfers.
 
-The GPUI app remains a static preview. Local PTYs, terminal emulation/rendering,
+This implementation changes no frontend. Local PTYs, terminal emulation/rendering,
 desktop file-manager wiring, SSH agents, keyboard-interactive authentication,
-certificates, and automatic reconnection are outside this implementation.
+certificates, and automatic reconnection remain outside core.
 
 ## Use from an application
 
@@ -30,8 +31,9 @@ fingerprint through a trusted channel before connecting.
 
 ```no_run
 use std::io::{self, Write};
+use iterm_core::session::SessionManager;
 use iterm_core::ssh::{
-    Authentication, HostKeyPolicy, SshConfig, SshSession, TerminalEvent,
+    Authentication, HostKeyPolicy, SshConfig, TerminalEvent,
     TerminalOptions, TerminalSize,
 };
 
@@ -44,16 +46,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     config.port = std::env::var("SSH_PORT").unwrap_or_else(|_| "22".into()).parse()?;
     let auth = Authentication::Password(std::env::var("SSH_PASSWORD")?);
-    let mut session = SshSession::connect(config, auth, TerminalOptions::default()).await?;
+    let manager = SessionManager::new();
+    let connection = manager.connect(config, auth).await?;
+    let mut terminal = manager.open_terminal(connection.id(), TerminalOptions::default()).await?;
 
     // A UI can retain this handle while another task reads session events.
-    let writer = session.writer();
+    let writer = terminal.writer();
     let input = tokio::spawn(async move {
         writer.resize(TerminalSize { columns: 120, rows: 40, ..Default::default() }).await?;
         writer.write(b"printf 'Hello, SSH\\n'; exit\n").await
     });
 
-    while let Some(event) = session.next_event().await? {
+    while let Some(event) = terminal.next_event().await? {
         match event {
             TerminalEvent::Data(bytes) => io::stdout().write_all(&bytes)?,
             TerminalEvent::ExtendedData { code: 1, data } => io::stderr().write_all(&data)?,
@@ -64,7 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     input.await??;
-    session.disconnect().await?;
+    manager.shutdown().await;
     Ok(())
 }
 ```
@@ -74,21 +78,105 @@ For private-key authentication, use
 OpenSSH/PEM key file. Passwords and passphrases are redacted from `Debug` output.
 The API performs one authentication attempt and returns an error on rejection.
 
+## Session ownership and connection reuse
+
+Keep one application-scoped `SessionManager` alive. It uses standard Rust maps,
+weak references and Tokio synchronization; no UI state-management library is
+required. Typed `ConnectionId`, `TerminalId` and `TransferId` identify resources.
+
+- `connect(config, auth)` reuses a live connection with identical configuration
+  and authentication identity, including username, trust policy and credentials.
+  Concurrent requests for that identity serialize setup and share a successful
+  connection. `connect_with_reuse(..., ConnectionReuse::Independent)` explicitly
+  creates another transport. Terminal size/type are per channel.
+- Reuse is based on exact configured values, not DNS aliases. File paths are
+  made absolute. Private-key identity uses the configured key path and passphrase;
+  changing a key/trust file does not re-authenticate an already live connection.
+  Choose an independent connection or disconnect first to apply file changes.
+  Cache keys retain SHA-256 credential digests, never plaintext credentials, and
+  are not exposed through Debug. Credentials are not persisted by the manager.
+- `SshConnection` clones, active terminals, SFTP channels and transfer tasks each
+  retain a connection lease. The manager's connection/channel maps are weak:
+  after the final backend user releases its lease, TCP closes. There is no idle
+  pool. A retained `SshConnection` intentionally keeps its transport alive.
+- Each `TerminalSession` owns one independent channel, PTY and shell. Closing or
+  dropping it invalidates its writers and releases its lease; sibling terminals
+  and SFTP work continue. Retained writer clones do not keep closed channels alive.
+  Dropping a UI view alone need not close a terminal: its owner can retain the
+  `TerminalSession` in a reader task. `close_terminal(id)` explicitly closes it.
+- `connection`, `writer`, `connections`, `terminals` and `transfers` provide core
+  lookup/snapshots without UI types. Lists contain registered live resources;
+  terminal and transfer lists contain only active entries. Connection, terminal
+  and transfer handles expose `state` and `subscribe` watch receivers, independent
+  of terminal event reading. Watches retain the latest state, not every transition.
+- `disconnect(connection_id)` closes every channel on that transport. Connection
+  loss reports failure and never reconnects, replays commands or retries files.
+  A later explicit `connect` may create a new connection.
+- `shutdown().await` rejects new work, cancels background transfers, closes all
+  managed transports and waits for transfer workers to finish. The last manager
+  drop also requests cancellation and synchronously closes TCP, even if external
+  connection handles remain. Keep the runtime alive for asynchronous cleanup.
+  Sessions live only inside this application process; there is no daemon.
+
+The low-level `SshConnection` API can also be used without a manager. The existing
+`SshSession` API remains a legacy combined transport/terminal owner: **dropping or
+disconnecting it ends the entire connection, including its SFTP channels**.
+
+## Background transfers
+
+`start_upload` and `start_download` register a core-owned task immediately and open
+an independent SFTP channel in that task. Call them from the host Tokio runtime.
+Each task reports `Running`, `Completed { bytes }`, `Failed { error }` or
+`Cancelled`; the failure preserves the setup or transfer error for inspection.
+
+```no_run
+use iterm_core::{
+    session::{SessionManager, TransferState},
+    sftp::Overwrite,
+    ssh::{Authentication, SshConfig, TerminalOptions},
+};
+
+async fn upload(config: SshConfig, auth: Authentication) -> Result<(), Box<dyn std::error::Error>> {
+    let manager = SessionManager::new();
+    let connection = manager.connect(config, auth).await?;
+    let terminal = manager.open_terminal(connection.id(), TerminalOptions::default()).await?;
+    let transfer = manager.start_upload(
+        connection.id(), "./archive.tar", "/tmp/archive.tar", Overwrite::Deny,
+    )?;
+    drop(terminal);
+    drop(connection); // The transfer still retains the transport.
+    match transfer.wait().await {
+        TransferState::Completed { bytes } => println!("Uploaded {bytes} bytes"),
+        state => eprintln!("Transfer ended: {state:?}"),
+    }
+    manager.shutdown().await;
+    Ok(())
+}
+```
+
+Dropping a transfer handle does not cancel its task. Retrieve active handles with
+`transfers()`; completed entries leave the registry, while retained handles keep
+their final state. Call `cancel()` to request cancellation and `wait().await` to
+observe resource cleanup. Completion can race a cancellation request. Cancellation
+can leave partial files and retires only the task's SFTP channel. No automatic
+retry, destination deletion, resume, persistent queue or byte-progress reporting
+is implemented. Tokio filesystem work already running on the blocking pool can
+finish after cancellation; there is no rollback or fsync guarantee.
+
 ## SFTP client and file transfers
 
-Open an SFTP channel on an existing authenticated `SshSession`. It uses the same
+Open an SFTP channel on an authenticated `SshConnection`. It uses the same
 credentials, host verification, TCP connection and application-owned Tokio
-runtime; it does not request a second PTY or shell. The current SSH connection
-API still establishes its original terminal, so this entry point requires a
-server that allows that terminal as well as the SFTP subsystem.
+runtime and requires no terminal, PTY or shell. `SessionManager::open_sftp(id)`
+and the legacy `SshSession::open_sftp()` are also available.
 
 ```no_run
 use iterm_core::{
     sftp::{Overwrite, download_file, upload_file},
-    ssh::SshSession,
+    ssh::SshConnection,
 };
 
-async fn files(ssh: &SshSession) -> Result<(), Box<dyn std::error::Error>> {
+async fn files(ssh: &SshConnection) -> Result<(), Box<dyn std::error::Error>> {
     let sftp = ssh.open_sftp().await?;
     let home = sftp.canonicalize(".").await?;
     for entry in sftp.read_dir(home).await? {
@@ -108,7 +196,7 @@ async fn files(ssh: &SshSession) -> Result<(), Box<dyn std::error::Error>> {
 `SftpSession` manages channel teardown and dereferences to russh-sftp's client;
 `SftpError`, `fs`, and `protocol` are re-exported. Callers can use the upstream directory
 operations, metadata, rename/remove, and asynchronous remote file handles.
-Keep both the SFTP and SSH owners alive while using those handles. `sftp.open(path)`
+Keep the SFTP owner alive while using those handles. `sftp.open(path)`
 returns a file implementing Tokio `AsyncRead`/`AsyncWrite`/`AsyncSeek`; writable
 opens require the appropriate upstream API, such as `sftp.create(path)`.
 
@@ -130,8 +218,9 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
   SFTP clients remain usable. Other concurrent work on the retired channel ends.
   Direct calls to the upstream filesystem API inherit its cancellation limits:
   if an OPEN/OPENDIR is abandoned, close that SFTP client before continuing.
-- Keep the SSH owner alive for every SFTP client and remote file. Dropping or
-  disconnecting `SshSession` closes its transport and ends all channels.
+- An active SFTP session retains its own connection lease; closing/dropping it,
+  helper cancellation or transport loss releases that lease. Legacy `SshSession`
+  still closes the transport and every SFTP channel when dropped/disconnected.
 - `upload_file` and `download_file` stream with bounded buffers and return byte
   counts, including zero for empty files. Upload validates that its local source
   is a regular file without blocking on Unix FIFOs. Downloads complete their
@@ -142,7 +231,7 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
   server path/symlink semantics apply; callers choose and authorize both paths.
 - Cancellation, timeout or an I/O error can leave partial output, including a
   truncated old destination when overwrite was allowed. No rollback, automatic
-  retry, recursive transfer, progress queue or resume is implemented here.
+  retry, recursive transfer, persistent queue or resume is implemented here.
   Applications can use the remote file streams for their own progress/cancel
   flow and apply a deadline to the entire transfer. `TransferError` retains the
   local/stream I/O or remote open error as returned by the SDK. Remote OPEN
@@ -165,11 +254,14 @@ uploading/downloading them does **not** require a local SFTP server.
 - `HostKeyPolicy::Sha256Fingerprint(value)` requires the exact canonical
   `SHA256:…` public-key fingerprint. MD5 fingerprints and certificates are
   rejected. There is no accept-all policy.
-- `connect_timeout` defaults to 15 seconds and bounds DNS, TCP, key exchange,
-  authentication, PTY and shell setup together. Both PTY and shell requests
+- `connect_timeout` defaults to 15 seconds and bounds DNS, TCP, key exchange and
+  authentication; each new terminal's channel/PTY/shell setup has a separate
+  deadline of the same duration. Legacy `SshSession::connect` keeps one deadline
+  for both stages together. Both PTY and shell requests
   require success replies. Output arriving before those replies is retained in
   order, subject to a 1 MiB budget including event overhead. Timeout, rejection,
-  or cancellation closes the TCP transport. Blocking key-file/decryption work
+  or cancellation closes the unfinished resource: connection setup closes TCP,
+  channel setup closes only that channel. Blocking key-file/decryption work
   already running on Tokio's blocking pool may finish after cancellation.
 - `TerminalWriter` clones support concurrent input and resize while the session
   is being read. Writes and EOF are serialized, and writes honor SSH flow control.
@@ -183,15 +275,17 @@ uploading/downloading them does **not** require a local SFTP server.
   status, and exit signal events to `Closed`/`None` so trailing output survives.
   A transport error is returned once and ends the event stream. All payloads
   remain raw bytes, including ANSI sequences, partial UTF-8, NUL and non-UTF-8.
-- `disconnect()` consumes the session and waits up to five seconds for local
-  SSH shutdown. Dropping a session immediately shuts down its TCP connection,
-  including outside an active runtime context, and invalidates writer clones.
-  Keep the session alive while using its writer.
+- `SshConnection::disconnect(&self)` ends every channel across all clones and
+  waits up to five seconds for local SSH shutdown. The final connection lease
+  dropping synchronously closes TCP, including outside an active runtime context.
+  `TerminalSession::close(self)` ends only that terminal. Keep its owner alive
+  while using its writer. The legacy `SshSession::disconnect(self)` still consumes
+  the combined owner and closes the entire transport.
 
 ## Verification
 
 ```sh
-cargo fmt --all -- --check
+cargo fmt -p core -- --check
 cargo test --locked -p core
 cargo clippy --locked -p core --all-targets -- -D warnings
 cargo doc --locked -p core --no-deps

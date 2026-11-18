@@ -1,26 +1,32 @@
-//! An authenticated SSH connection with one interactive PTY shell.
+//! Authenticated SSH transports and independently owned terminal channels.
 //!
-//! Call these APIs within a Tokio runtime with I/O and time enabled. Read events
-//! from the session while using a cloned [`TerminalWriter`] for input/resize.
-//! Bytes are never decoded here: ANSI parsing and rendering belong to consumers.
+//! The application supplies the Tokio runtime. Terminal emulation and rendering
+//! stay outside core; all terminal events preserve ordered raw bytes.
 
-use std::{
-    collections::VecDeque,
-    fmt,
-    future::Future,
-    net::Shutdown,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+mod terminal;
+pub use crate::ids::{ConnectionId, TerminalId};
+pub(crate) use terminal::TerminalControl;
+pub use terminal::{TerminalSession, TerminalWriter};
 
 use russh::{
-    Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Sig, client,
+    Channel, ChannelId, Disconnect, client,
     keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, ssh_key::Fingerprint},
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    net::Shutdown,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     net::TcpStream,
-    sync::{Mutex, oneshot, watch},
+    runtime::Handle,
+    sync::{oneshot, watch},
     time::timeout,
 };
 
@@ -28,7 +34,7 @@ const SETUP_OUTPUT_LIMIT: usize = 1024 * 1024;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Trust must be established out of band. No policy accepts arbitrary keys.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostKeyPolicy {
     /// Require a matching entry in this OpenSSH known_hosts file, including port.
     /// Unknown/changed keys and files containing marker entries (`@revoked`,
@@ -61,13 +67,14 @@ impl fmt::Debug for Authentication {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SshConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
     pub host_key: HostKeyPolicy,
-    /// Bounds DNS, TCP, key exchange, authentication, and PTY/shell setup together.
+    /// Bounds connection setup (DNS through authentication), and separately each
+    /// terminal's PTY/shell setup. Legacy SshSession uses one combined deadline.
     pub connect_timeout: Duration,
 }
 
@@ -87,7 +94,7 @@ impl SshConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), SshError> {
+    pub(crate) fn validate(&self) -> Result<(), SshError> {
         if self.host.trim().is_empty() || self.host.contains('\0') {
             return Err(SshError::InvalidConfig(
                 "host must not be empty or contain NUL",
@@ -200,6 +207,8 @@ pub enum SshError {
     RequestRejected(&'static str),
     #[error("SSH session or input is closed")]
     Closed,
+    #[error("SSH connection lost: {message}")]
+    ConnectionLost { message: String },
     #[error("SSH setup output exceeds the 1 MiB buffer limit")]
     SetupOutputLimit,
     #[error(transparent)]
@@ -218,8 +227,7 @@ struct ClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
-    closed: watch::Sender<bool>,
-    terminal_channel: Arc<OnceLock<russh::ChannelId>>,
+    signals: Arc<ConnectionSignals>,
 }
 
 impl client::Handler for ClientHandler {
@@ -275,173 +283,202 @@ impl client::Handler for ClientHandler {
         &mut self,
         reason: client::DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
-        self.closed.send_replace(true);
+        if self.signals.closing.load(Ordering::Acquire) {
+            self.signals.end(ConnectionState::Disconnected);
+            return Ok(());
+        }
         match reason {
-            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
-            client::DisconnectReason::Error(error) => Err(error),
+            client::DisconnectReason::ReceivedDisconnect(reason) => {
+                self.signals.end(ConnectionState::Failed {
+                    message: format!("server disconnected: {reason:?}"),
+                });
+                Ok(())
+            }
+            client::DisconnectReason::Error(error) => {
+                self.signals.end(ConnectionState::Failed {
+                    message: error.to_string(),
+                });
+                Err(error)
+            }
         }
     }
 
     async fn channel_close(
         &mut self,
-        channel: russh::ChannelId,
+        channel: ChannelId,
         _: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if self.terminal_channel.get() == Some(&channel) {
-            self.closed.send_replace(true);
+        let terminal = locked(&self.signals.terminals)
+            .remove(&channel)
+            .and_then(|weak| weak.upgrade());
+        if let Some(terminal) = terminal {
+            terminal.retire(TerminalState::Closed);
         }
         Ok(())
     }
 }
 
-/// Closes even when setup is cancelled, a session is dropped outside the runtime,
-/// or a writer clone still holds russh's sender. No async Drop task is needed.
+impl Drop for ClientHandler {
+    fn drop(&mut self) {
+        if self.signals.closing.load(Ordering::Acquire) {
+            self.signals.end(ConnectionState::Disconnected);
+        } else {
+            self.signals.end(ConnectionState::Failed {
+                message: "SSH transport stopped".into(),
+            });
+        }
+    }
+}
+
+/// Connection state is observable without polling a terminal's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    Disconnected,
+    Failed { message: String },
+}
+
+/// Per-terminal state. A sibling channel closing does not change this value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalState {
+    Open,
+    Closed,
+    Failed { message: String },
+}
+
+pub(crate) fn locked<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ConnectionSignals {
+    state: watch::Sender<ConnectionState>,
+    closing: AtomicBool,
+    terminals: StdMutex<HashMap<ChannelId, Weak<terminal::ChannelSignals>>>,
+}
+
+impl ConnectionSignals {
+    fn close_terminals(&self, state: TerminalState) {
+        let terminals: Vec<_> = locked(&self.terminals)
+            .drain()
+            .filter_map(|(_, weak)| weak.upgrade())
+            .collect();
+        for terminal in terminals {
+            terminal.retire(state.clone());
+        }
+    }
+
+    fn end(&self, state: ConnectionState) {
+        self.state.send_if_modified(|current| {
+            if matches!(
+                current,
+                ConnectionState::Connecting | ConnectionState::Connected
+            ) {
+                *current = state.clone();
+                true
+            } else {
+                false
+            }
+        });
+        let state = self.state.borrow().clone();
+        let terminal_state = match state {
+            ConnectionState::Failed { message } => TerminalState::Failed { message },
+            _ => TerminalState::Closed,
+        };
+        self.close_terminals(terminal_state);
+    }
+}
+
 struct TransportGuard {
     socket: std::net::TcpStream,
-    closed: watch::Sender<bool>,
+    signals: Arc<ConnectionSignals>,
+}
+
+impl TransportGuard {
+    fn close(&self) {
+        self.signals.closing.store(true, Ordering::Release);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        self.signals.end(ConnectionState::Disconnected);
+    }
 }
 
 impl Drop for TransportGuard {
     fn drop(&mut self) {
-        self.closed.send_replace(true);
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.close();
     }
 }
 
-/// Cloneable input handle. Writes and EOF are serialized; resize is independent.
-#[derive(Clone)]
-pub struct TerminalWriter {
-    channel: Arc<ChannelWriteHalf<client::Msg>>,
-    closed: watch::Sender<bool>,
-    input_eof: Arc<Mutex<bool>>,
-}
-
-impl TerminalWriter {
-    fn ensure_open(&self) -> Result<(), SshError> {
-        if *self.closed.borrow() {
-            Err(SshError::Closed)
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn until_closed(
-        &self,
-        operation: impl Future<Output = Result<(), SshError>>,
-    ) -> Result<(), SshError> {
-        let mut closed = self.closed.subscribe();
-        tokio::select! {
-            biased;
-            result = operation => result,
-            _ = closed.wait_for(|closed| *closed) => Err(SshError::Closed),
-        }
-    }
-
-    /// Send bytes unchanged, respecting SSH flow control. A large write may wait
-    /// for the remote window; callers may apply their own operation timeout.
-    pub async fn write(&self, bytes: &[u8]) -> Result<(), SshError> {
-        self.until_closed(async {
-            let eof = self.input_eof.lock().await;
-            self.ensure_open()?;
-            if *eof {
-                return Err(SshError::Closed);
-            }
-            self.channel.data(bytes).await?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn resize(&self, size: TerminalSize) -> Result<(), SshError> {
-        size.validate()?;
-        self.until_closed(async {
-            self.ensure_open()?;
-            self.channel
-                .window_change(size.columns, size.rows, size.pixel_width, size.pixel_height)
-                .await?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// Half-close input, idempotently. Output and exit events remain readable.
-    pub async fn send_eof(&self) -> Result<(), SshError> {
-        self.until_closed(async {
-            let mut eof = self.input_eof.lock().await;
-            if *eof {
-                return Ok(());
-            }
-            self.ensure_open()?;
-            self.channel.eof().await?;
-            *eof = true;
-            Ok(())
-        })
-        .await
-    }
-}
-
-/// One SSH connection and one PTY shell. Dropping this value closes the TCP
-/// connection immediately and invalidates all writer clones.
-pub struct SshSession {
+pub(crate) struct ConnectionInner {
+    id: ConnectionId,
     connection: Arc<client::Handle<ClientHandler>>,
-    channel_open_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    _transport: TransportGuard,
-    reader: ChannelReadHalf,
-    writer: TerminalWriter,
-    pending: VecDeque<TerminalEvent>,
-    finished: bool,
+    signals: Arc<ConnectionSignals>,
+    transport: TransportGuard,
+    setup_timeout: Duration,
+    channel_open_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl fmt::Debug for SshSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SshSession")
-            .field("finished", &self.finished)
-            .finish_non_exhaustive()
+impl ConnectionInner {
+    fn is_open(&self) -> bool {
+        !self.signals.closing.load(Ordering::Acquire)
+            && *self.signals.state.borrow() == ConnectionState::Connected
+            && !self.connection.is_closed()
     }
 }
 
-impl SshSession {
-    /// Return only after host verification, authentication, PTY and shell success.
-    pub async fn connect(
-        config: SshConfig,
-        auth: Authentication,
-        options: TerminalOptions,
-    ) -> Result<Self, SshError> {
-        config.validate()?;
-        options.size.validate()?;
-        if options.term.trim().is_empty() || options.term.contains('\0') {
-            return Err(SshError::InvalidConfig(
-                "terminal type must not be empty or contain NUL",
-            ));
+impl Drop for ConnectionInner {
+    fn drop(&mut self) {
+        self.transport.close();
+        for task in locked(&self.channel_open_tasks).drain(..) {
+            task.abort();
         }
-        timeout(
-            config.connect_timeout,
-            Self::connect_inner(config, auth, options),
-        )
-        .await
-        .map_err(|_| SshError::Timeout)?
+    }
+}
+
+/// One backend user's lease on an authenticated transport. Clones and active
+/// channels retain it. The final user dropping closes TCP; no idle pool exists.
+#[derive(Clone)]
+pub struct SshConnection {
+    pub(crate) inner: Arc<ConnectionInner>,
+}
+
+impl fmt::Debug for SshConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshConnection")
+            .field("id", &self.id())
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+impl SshConnection {
+    /// Connect and authenticate without requesting a terminal or SFTP channel.
+    pub async fn connect(config: SshConfig, auth: Authentication) -> Result<Self, SshError> {
+        config.validate()?;
+        timeout(config.connect_timeout, Self::connect_inner(config, auth))
+            .await
+            .map_err(|_| SshError::Timeout)?
     }
 
-    async fn connect_inner(
-        config: SshConfig,
-        auth: Authentication,
-        options: TerminalOptions,
-    ) -> Result<Self, SshError> {
-        let closed = watch::channel(false).0;
+    async fn connect_inner(config: SshConfig, auth: Authentication) -> Result<Self, SshError> {
+        let signals = Arc::new(ConnectionSignals {
+            state: watch::channel(ConnectionState::Connecting).0,
+            closing: AtomicBool::new(false),
+            terminals: StdMutex::new(HashMap::new()),
+        });
         let stream = TcpStream::connect((config.host.as_str(), config.port)).await?;
         let socket = stream.into_std()?;
         let transport = TransportGuard {
             socket: socket.try_clone()?,
-            closed: closed.clone(),
+            signals: signals.clone(),
         };
         let stream = TcpStream::from_std(socket)?;
-        let terminal_channel = Arc::new(OnceLock::new());
         let handler = ClientHandler {
             host: config.host,
             port: config.port,
             policy: config.host_key,
-            closed: closed.clone(),
-            terminal_channel: terminal_channel.clone(),
+            signals: signals.clone(),
         };
         let mut connection =
             client::connect_stream(Arc::new(client::Config::default()), stream, handler).await?;
@@ -468,239 +505,241 @@ impl SshSession {
         if !authenticated.success() {
             return Err(SshError::AuthenticationRejected);
         }
-        let mut channel = connection.channel_open_session().await?;
-        let _ = terminal_channel.set(channel.id());
-        let mut pending = VecDeque::new();
-        let mut buffered = 0;
-        let size = options.size;
-        channel
-            .request_pty(
-                true,
-                &options.term,
-                size.columns,
-                size.rows,
-                size.pixel_width,
-                size.pixel_height,
-                &[],
-            )
-            .await?;
-        wait_success(&mut channel, "PTY", &mut pending, &mut buffered).await?;
-        channel.request_shell(true).await?;
-        wait_success(&mut channel, "shell", &mut pending, &mut buffered).await?;
-        let (reader, channel) = channel.split();
+        signals.state.send_if_modified(|state| {
+            if *state == ConnectionState::Connecting {
+                *state = ConnectionState::Connected;
+                true
+            } else {
+                false
+            }
+        });
+        if *signals.state.borrow() != ConnectionState::Connected {
+            return Err(SshError::Closed);
+        }
         Ok(Self {
-            connection: Arc::new(connection),
-            channel_open_tasks: std::sync::Mutex::new(Vec::new()),
-            _transport: transport,
-            reader,
-            writer: TerminalWriter {
-                channel: Arc::new(channel),
-                closed,
-                input_eof: Arc::new(Mutex::new(false)),
-            },
-            pending,
-            finished: false,
+            inner: Arc::new(ConnectionInner {
+                id: ConnectionId::next(),
+                connection: Arc::new(connection),
+                signals,
+                transport,
+                setup_timeout: config.connect_timeout,
+                channel_open_tasks: StdMutex::new(Vec::new()),
+            }),
         })
     }
 
-    pub fn writer(&self) -> TerminalWriter {
-        self.writer.clone()
+    pub fn id(&self) -> ConnectionId {
+        self.inner.id
+    }
+    pub fn state(&self) -> ConnectionState {
+        self.inner.signals.state.borrow().clone()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<ConnectionState> {
+        self.inner.signals.state.subscribe()
+    }
+    pub fn is_open(&self) -> bool {
+        self.inner.is_open()
     }
 
-    /// Open an independent SFTP channel using this connection's established
-    /// authentication and host trust. Keep this SSH owner alive while using it.
-    /// Closing SFTP does not close the terminal or other SFTP channels.
+    pub async fn open_terminal(
+        &self,
+        options: TerminalOptions,
+    ) -> Result<TerminalSession, SshError> {
+        TerminalSession::open(self, options).await
+    }
+
     pub async fn open_sftp(&self) -> Result<crate::sftp::SftpSession, SshError> {
         self.open_sftp_with_options(crate::sftp::SftpOptions::default())
             .await
     }
 
-    /// Like [`Self::open_sftp`], with bounded subsystem setup and request times.
-    /// Cancellation closes confirmed channels; late open confirmations are
-    /// drained and closed while the Tokio runtime is alive.
     pub async fn open_sftp_with_options(
         &self,
         options: crate::sftp::SftpOptions,
     ) -> Result<crate::sftp::SftpSession, SshError> {
         options.validate()?;
-        if self.connection.is_closed() {
-            return Err(SshError::Closed);
-        }
         timeout(options.setup_timeout, async {
-            // russh ignores a late confirmation if its caller was cancelled.
-            // An owned waiter retains the receiver; the guarded reply closes
-            // the channel even if cancellation happens after oneshot delivery.
-            let connection = self.connection.clone();
-            let (sender, receiver) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                let result = connection
-                    .channel_open_session()
-                    .await
-                    .map(crate::sftp::PendingChannel::new);
-                drop(connection);
-                let _ = sender.send(result);
-            });
-            {
-                let mut tasks = self
-                    .channel_open_tasks
-                    .lock()
-                    .expect("channel task lock poisoned");
-                tasks.retain(|task| !task.is_finished());
-                tasks.push(task);
-            }
-            let channel = receiver.await.map_err(|_| SshError::Closed)??;
-            crate::sftp::initialize(channel, options).await
+            let channel = self.open_channel().await?;
+            crate::sftp::initialize(
+                channel,
+                options.clone(),
+                ConnectionLease::new(self.inner.clone()),
+            )
+            .await
         })
         .await
         .map_err(|_| SshError::Timeout)?
     }
 
-    /// Read ordered bytes and lifecycle events. Cancellation is safe; EOF and
-    /// exit status do not stop reads. A transport error is returned once, then
-    /// subsequent reads return `None`. A graceful channel close emits `Closed`.
-    pub async fn next_event(&mut self) -> Result<Option<TerminalEvent>, SshError> {
-        if let Some(event) = self.pending.pop_front() {
-            return Ok(Some(event));
+    async fn open_channel(&self) -> Result<PendingChannel, SshError> {
+        if !self.is_open() {
+            return Err(SshError::Closed);
         }
-        if self.finished {
-            return Ok(None);
+        let connection = self.inner.connection.clone();
+        let (sender, receiver) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let result = connection
+                .channel_open_session()
+                .await
+                .map(PendingChannel::new);
+            let _ = sender.send(result);
+        });
+        {
+            let mut tasks = locked(&self.inner.channel_open_tasks);
+            tasks.retain(|task| !task.is_finished());
+            tasks.push(task);
         }
-        loop {
-            match self.reader.wait().await {
-                Some(message) => {
-                    if let Some(event) = terminal_event(message) {
-                        if event == TerminalEvent::Closed {
-                            self.finished = true;
-                            self.writer.closed.send_replace(true);
-                        }
-                        return Ok(Some(event));
-                    }
-                }
-                None => {
-                    // Do not mark finished until the connection future resolves:
-                    // cancelling this read must not swallow its transport error.
-                    let result = self.wait_connection().await;
-                    self.finished = true;
-                    self.writer.closed.send_replace(true);
-                    result?;
-                    return Ok(Some(TerminalEvent::Closed));
-                }
-            }
-        }
+        Ok(receiver.await.map_err(|_| SshError::Closed)??)
     }
 
-    /// Consume the session, send SSH disconnect, and wait at most five seconds.
-    /// The TCP transport is closed on success, error, timeout, or cancellation.
-    pub async fn disconnect(mut self) -> Result<(), SshError> {
-        self.writer.closed.send_replace(true);
-        if self.connection.is_closed() {
+    /// Disconnect every channel. Cancellation/timeout still closes the transport.
+    pub async fn disconnect(&self) -> Result<(), SshError> {
+        struct CloseOnDrop<'a>(&'a SshConnection);
+        impl Drop for CloseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.close_now();
+            }
+        }
+        let _close = CloseOnDrop(self);
+        if matches!(
+            self.state(),
+            ConnectionState::Disconnected | ConnectionState::Failed { .. }
+        ) {
             return Ok(());
         }
+        let already_closing = self.inner.signals.closing.swap(true, Ordering::AcqRel);
+        self.inner.signals.close_terminals(TerminalState::Closed);
         timeout(DISCONNECT_TIMEOUT, async {
-            self.connection
-                .disconnect(Disconnect::ByApplication, "Terminal closed", "en")
-                .await?;
-            // russh reports its local disconnect path as Error::Disconnect even
-            // after successfully flushing our SSH disconnect packet.
-            match self.wait_connection().await {
-                Ok(()) | Err(SshError::Ssh(russh::Error::Disconnect)) => Ok(()),
-                Err(error) => Err(error),
+            if !already_closing && !self.inner.connection.is_closed() {
+                self.inner
+                    .connection
+                    .disconnect(Disconnect::ByApplication, "Connection closed", "en")
+                    .await?;
             }
+            let mut state = self.subscribe();
+            state
+                .wait_for(|state| {
+                    !matches!(
+                        state,
+                        ConnectionState::Connecting | ConnectionState::Connected
+                    )
+                })
+                .await
+                .map_err(|_| SshError::Closed)?;
+            Ok::<_, SshError>(())
         })
         .await
-        .map_err(|_| SshError::Timeout)??;
-        Ok(())
+        .map_err(|_| SshError::Timeout)?
     }
 
-    /// Drain owned open waiters before polling the connection's join handle.
-    /// Await the handles in place so cancelling next_event preserves the wait.
-    async fn wait_connection(&mut self) -> Result<(), SshError> {
-        let tasks = self
-            .channel_open_tasks
-            .get_mut()
-            .expect("channel task lock poisoned");
-        while let Some(task) = tasks.last_mut() {
-            task.await?;
-            tasks.pop();
-        }
-        Arc::get_mut(&mut self.connection)
-            .expect("completed open tasks released the connection")
-            .await
+    pub(crate) fn close_now(&self) {
+        self.inner.transport.close();
+    }
+    pub(crate) fn downgrade(&self) -> Weak<ConnectionInner> {
+        Arc::downgrade(&self.inner)
+    }
+    pub(crate) fn from_inner(inner: Arc<ConnectionInner>) -> Self {
+        Self { inner }
     }
 }
 
-async fn wait_success(
-    channel: &mut Channel<client::Msg>,
-    request: &'static str,
-    pending: &mut VecDeque<TerminalEvent>,
-    buffered: &mut usize,
-) -> Result<(), SshError> {
-    loop {
-        match channel.wait().await {
-            Some(ChannelMsg::Success) => return Ok(()),
-            Some(ChannelMsg::Failure) => return Err(SshError::RequestRejected(request)),
-            Some(ChannelMsg::Close) | None => return Err(SshError::Closed),
-            Some(message) => {
-                if let Some(event) = terminal_event(message) {
-                    // Bound count as well as payload, including zero-length events.
-                    *buffered += match &event {
-                        TerminalEvent::Data(data) | TerminalEvent::ExtendedData { data, .. } => {
-                            data.len() + 64
-                        }
-                        TerminalEvent::ExitSignal {
-                            signal, message, ..
-                        } => signal.len() + message.len() + 64,
-                        _ => 64,
-                    };
-                    if *buffered > SETUP_OUTPUT_LIMIT {
-                        return Err(SshError::SetupOutputLimit);
-                    }
-                    pending.push_back(event);
-                }
-            }
+/// Independently retireable SFTP channel lease; retirement also works while the
+/// public SFTP owner remains alive after close, timeout or cancellation.
+#[derive(Clone)]
+pub(crate) struct ConnectionLease {
+    inner: Arc<StdMutex<Option<Arc<ConnectionInner>>>>,
+    id: ConnectionId,
+}
+
+impl ConnectionLease {
+    fn new(inner: Arc<ConnectionInner>) -> Self {
+        Self {
+            id: inner.id,
+            inner: Arc::new(StdMutex::new(Some(inner))),
+        }
+    }
+    pub(crate) fn retire(&self) {
+        locked(&self.inner).take();
+    }
+    pub(crate) fn id(&self) -> ConnectionId {
+        self.id
+    }
+}
+
+pub(crate) struct PendingChannel {
+    pub(crate) channel: Option<Channel<client::Msg>>,
+    runtime: Handle,
+}
+
+impl PendingChannel {
+    fn new(channel: Channel<client::Msg>) -> Self {
+        Self {
+            channel: Some(channel),
+            runtime: Handle::current(),
         }
     }
 }
 
-fn terminal_event(message: ChannelMsg) -> Option<TerminalEvent> {
-    match message {
-        ChannelMsg::Data { data } => Some(TerminalEvent::Data(data.to_vec())),
-        ChannelMsg::ExtendedData { data, ext } => Some(TerminalEvent::ExtendedData {
-            code: ext,
-            data: data.to_vec(),
-        }),
-        ChannelMsg::Eof => Some(TerminalEvent::Eof),
-        ChannelMsg::Close => Some(TerminalEvent::Closed),
-        ChannelMsg::ExitStatus { exit_status } => Some(TerminalEvent::ExitStatus(exit_status)),
-        ChannelMsg::ExitSignal {
-            signal_name,
-            core_dumped,
-            error_message,
-            ..
-        } => Some(TerminalEvent::ExitSignal {
-            signal: signal_name_string(signal_name),
-            core_dumped,
-            message: error_message,
-        }),
-        _ => None,
+impl Drop for PendingChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            self.runtime.spawn(async move {
+                let _ = timeout(DISCONNECT_TIMEOUT, channel.close()).await;
+            });
+        }
     }
 }
 
-fn signal_name_string(signal: Sig) -> String {
-    match signal {
-        Sig::ABRT => "ABRT",
-        Sig::ALRM => "ALRM",
-        Sig::FPE => "FPE",
-        Sig::HUP => "HUP",
-        Sig::ILL => "ILL",
-        Sig::INT => "INT",
-        Sig::KILL => "KILL",
-        Sig::PIPE => "PIPE",
-        Sig::QUIT => "QUIT",
-        Sig::SEGV => "SEGV",
-        Sig::TERM => "TERM",
-        Sig::USR1 => "USR1",
-        Sig::Custom(name) => return name,
+/// Legacy combined connection/terminal owner. Its drop/disconnect intentionally
+/// ends all channels, preserving the original API contract. New code should use
+/// `SshConnection` and `TerminalSession` for independent lifetimes.
+#[derive(Debug)]
+pub struct SshSession {
+    connection: SshConnection,
+    terminal: TerminalSession,
+}
+
+impl SshSession {
+    pub async fn connect(
+        config: SshConfig,
+        auth: Authentication,
+        options: TerminalOptions,
+    ) -> Result<Self, SshError> {
+        config.validate()?;
+        terminal::validate_options(&options)?;
+        timeout(config.connect_timeout, async {
+            let connection = SshConnection::connect(config, auth).await?;
+            let terminal = connection.open_terminal(options).await?;
+            Ok(Self {
+                connection,
+                terminal,
+            })
+        })
+        .await
+        .map_err(|_| SshError::Timeout)?
     }
-    .into()
+    pub fn writer(&self) -> TerminalWriter {
+        self.terminal.writer()
+    }
+    pub async fn next_event(&mut self) -> Result<Option<TerminalEvent>, SshError> {
+        self.terminal.next_event().await
+    }
+    pub async fn open_sftp(&self) -> Result<crate::sftp::SftpSession, SshError> {
+        self.connection.open_sftp().await
+    }
+    pub async fn open_sftp_with_options(
+        &self,
+        options: crate::sftp::SftpOptions,
+    ) -> Result<crate::sftp::SftpSession, SshError> {
+        self.connection.open_sftp_with_options(options).await
+    }
+    pub async fn disconnect(self) -> Result<(), SshError> {
+        self.connection.disconnect().await
+    }
+}
+
+impl Drop for SshSession {
+    fn drop(&mut self) {
+        self.connection.close_now();
+    }
 }
