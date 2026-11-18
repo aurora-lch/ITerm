@@ -1,13 +1,15 @@
-# ITerm shared terminal core
+# ITerm shared SSH and SFTP core
 
 The `core` workspace package exposes the Rust library `iterm_core`. Its `ssh`
 module provides one authenticated SSH connection and interactive PTY shell per
 `SshSession`, using russh 0.65.2 with the ring crypto backend, RSA support, and
 compression. GPUI and future foreign-language adapters can share this backend.
+The `sftp` module adds SFTP v3 channels using russh-sftp 3.0.1, reusing the
+authenticated SSH transport.
 
 The GPUI app remains a static preview. Local PTYs, terminal emulation/rendering,
-SFTP, SSH agents, keyboard-interactive authentication, certificates, and automatic
-reconnection are outside this implementation.
+desktop file-manager wiring, SSH agents, keyboard-interactive authentication,
+certificates, and automatic reconnection are outside this implementation.
 
 ## Use from an application
 
@@ -72,6 +74,72 @@ For private-key authentication, use
 OpenSSH/PEM key file. Passwords and passphrases are redacted from `Debug` output.
 The API performs one authentication attempt and returns an error on rejection.
 
+## SFTP client and file transfers
+
+Open an SFTP channel on an existing authenticated `SshSession`. It uses the same
+credentials, host verification, TCP connection and application-owned Tokio
+runtime; it does not request a second PTY or shell. The current SSH connection
+API still establishes its original terminal, so this entry point requires a
+server that allows that terminal as well as the SFTP subsystem.
+
+```no_run
+use iterm_core::{
+    sftp::{Overwrite, download_file, upload_file},
+    ssh::SshSession,
+};
+
+async fn files(ssh: &SshSession) -> Result<(), Box<dyn std::error::Error>> {
+    let sftp = ssh.open_sftp().await?;
+    let home = sftp.canonicalize(".").await?;
+    for entry in sftp.read_dir(home).await? {
+        println!("{}", entry.file_name());
+    }
+
+    // These paths name individual files, not destination directories.
+    let uploaded = upload_file(&sftp, "./archive.tar", "/tmp/archive.tar", Overwrite::Deny).await?;
+    let downloaded = download_file(&sftp, "/tmp/archive.tar", "./download.tar", Overwrite::Deny).await?;
+    println!("Uploaded {uploaded} bytes; downloaded {downloaded} bytes");
+
+    sftp.close().await?;
+    Ok(())
+}
+```
+
+`SftpSession`, `SftpError`, and `fs` are re-exported from russh-sftp, so callers
+can use its directory operations, metadata, rename/remove, and asynchronous
+remote file handles without a second client abstraction. `sftp.open(path)`
+returns a file implementing Tokio `AsyncRead`/`AsyncWrite`/`AsyncSeek`; writable
+opens require the appropriate upstream API, such as `sftp.create(path)`.
+
+- `open_sftp()` defaults to a 15-second total deadline for channel opening,
+  subsystem acknowledgement and protocol initialization, and 10 seconds for each
+  SFTP request. Use `open_sftp_with_options(SftpOptions { setup_timeout,
+  request_timeout_secs })` to override them; neither may be zero. A server's
+  subsystem rejection returns `SshError::RequestRejected("sftp")`; handshake
+  protocol failures retain the underlying `SshError::Sftp` error.
+- Each call creates an independent channel. Closing/dropping an SFTP client, or
+  cancelling/timing out its setup, does not disconnect the terminal or another
+  SFTP channel. Cleanup is best-effort asynchronous work; keep the runtime alive
+  to let it finish. Close remote files explicitly before closing their client.
+- Keep the SSH owner alive for every SFTP client and remote file. Dropping or
+  disconnecting `SshSession` closes its transport and ends all channels.
+- `upload_file` and `download_file` stream with bounded buffers and return byte
+  counts, including zero for empty files. Upload validates that its local source
+  is a regular file. Success requires remote CLOSE acknowledgement; downloads
+  also flush local writes. This is not a filesystem durability/fsync guarantee.
+- `Overwrite::Deny` uses exclusive creation at the destination. Replacing a file
+  requires explicit `Overwrite::Allow` and truncates it. Native local and remote
+  server path/symlink semantics apply; callers choose and authorize both paths.
+- Cancellation, timeout or an I/O error can leave partial output, including a
+  truncated old destination when overwrite was allowed. No rollback, automatic
+  retry, recursive transfer, progress queue or resume is implemented here.
+  Applications can use the remote file streams for their own progress/cancel
+  flow and apply a deadline to the entire transfer. `TransferError` retains the
+  local/stream I/O or remote open error without flattening it to a string.
+
+Local files use Tokio's normal filesystem access. Browsing local files or
+uploading/downloading them does **not** require a local SFTP server.
+
 ## Trust and lifecycle
 
 - `HostKeyPolicy::KnownHosts(path)` requires an existing matching OpenSSH
@@ -95,7 +163,7 @@ The API performs one authentication attempt and returns an error on rejection.
   Cancelling a write may leave a prefix sent; do not blindly retry it. Reads are
   cancellation-safe. Apply application-specific timeouts to established-session
   operations as needed; there is no default idle deadline.
-- Drop, disconnect, transport loss, and remote channel close cancel pending and
+- Drop, disconnect, transport loss, and remote terminal-channel close cancel pending and
   queued writer operations, including a write blocked on the remote flow-control
   window. Remote close invalidates writers even if event reading is paused.
 - `send_eof()` half-closes input and is idempotent. Read through `Eof`, exit

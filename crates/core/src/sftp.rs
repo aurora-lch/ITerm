@@ -4,14 +4,111 @@
 //! operations. It borrows the SSH transport's lifetime logically: the owning
 //! SSH session must remain alive. The application owns the Tokio runtime.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use russh::{Channel, ChannelMsg, client};
-use tokio::runtime::Handle;
+use tokio::{
+    fs::{File, OpenOptions},
+    io::{self, AsyncWriteExt},
+    runtime::Handle,
+};
 
 use crate::ssh::SshError;
 
 pub use russh_sftp::client::{SftpSession, error::Error as SftpError, fs};
+
+/// Explicit destination replacement policy for file transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overwrite {
+    /// Atomically refuse an existing destination at file-open time.
+    #[default]
+    Deny,
+    /// Create or truncate the requested destination, including an existing file.
+    Allow,
+}
+
+/// A local I/O error or a remote SFTP error, preserved without string conversion.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Sftp(#[from] SftpError),
+}
+
+/// Stream a regular local file to an explicit remote file path.
+///
+/// Returns only after all writes and the remote CLOSE are acknowledged. Memory
+/// is bounded by Tokio's copy buffer and the SFTP client's request pipeline.
+/// Errors/cancellation can leave a partial destination; existing files are
+/// truncated only with [`Overwrite::Allow`]. No retry or cleanup deletes files.
+pub async fn upload_file(
+    session: &SftpSession,
+    local_path: impl AsRef<Path>,
+    remote_path: impl Into<String>,
+    overwrite: Overwrite,
+) -> Result<u64, TransferError> {
+    let mut source = File::open(local_path).await?;
+    if !source.metadata().await?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "upload source must be a regular file",
+        )
+        .into());
+    }
+    let flags = russh_sftp::protocol::OpenFlags::WRITE
+        | russh_sftp::protocol::OpenFlags::CREATE
+        | match overwrite {
+            Overwrite::Deny => russh_sftp::protocol::OpenFlags::EXCLUDE,
+            Overwrite::Allow => russh_sftp::protocol::OpenFlags::TRUNCATE,
+        };
+    let mut destination = session.open_with_flags(remote_path, flags).await?;
+    let copied = io::copy(&mut source, &mut destination).await;
+    // Attempt handle cleanup even on copy failure; the primary error wins.
+    let closed = destination.close().await;
+    let bytes = copied?;
+    closed?;
+    Ok(bytes)
+}
+
+/// Stream a remote file to an explicit native local path.
+///
+/// The source is opened before the destination, so a missing remote source
+/// cannot truncate an existing local file. Local writes are flushed and the
+/// remote handle's CLOSE acknowledged before success. Cancellation/errors can
+/// leave partial output, with the same replacement policy as [`upload_file`].
+pub async fn download_file(
+    session: &SftpSession,
+    remote_path: impl Into<String>,
+    local_path: impl AsRef<Path>,
+    overwrite: Overwrite,
+) -> Result<u64, TransferError> {
+    let mut source = session.open(remote_path).await?;
+    let mut options = OpenOptions::new();
+    options.write(true);
+    match overwrite {
+        Overwrite::Deny => {
+            options.create_new(true);
+        }
+        Overwrite::Allow => {
+            options.create(true).truncate(true);
+        }
+    }
+    let mut destination = match options.open(local_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = source.close().await;
+            return Err(error.into());
+        }
+    };
+    let copied = io::copy(&mut source, &mut destination).await;
+    let closed = source.close().await;
+    let flushed = destination.flush().await;
+    let bytes = copied?;
+    closed?;
+    flushed?;
+    Ok(bytes)
+}
 
 /// Deadlines for opening and using one SFTP channel.
 #[derive(Clone, Debug)]

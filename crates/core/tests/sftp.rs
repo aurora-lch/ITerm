@@ -4,7 +4,7 @@ mod support;
 use std::time::Duration;
 
 use iterm_core::{
-    sftp::SftpOptions,
+    sftp::{Overwrite, SftpOptions, download_file, upload_file},
     ssh::{SshError, SshSession, TerminalEvent},
 };
 use support::{Behavior, DEADLINE, TestServer};
@@ -110,7 +110,7 @@ async fn cancelling_subsystem_setup_releases_the_channel_and_preserves_terminal(
 }
 
 #[tokio::test]
-async fn invalid_sftp_deadlines_are_rejected_without_opening_channels() {
+async fn invalid_sftp_deadlines_are_rejected() {
     let server = TestServer::start(Behavior::Normal).await;
     let ssh = server.connect().await;
     for options in [
@@ -135,15 +135,21 @@ async fn invalid_sftp_deadlines_are_rejected_without_opening_channels() {
 #[tokio::test]
 async fn owner_shutdown_and_transport_loss_end_sftp_requests() {
     for shutdown in ["drop", "disconnect", "transport"] {
-        let server = TestServer::start(Behavior::Normal).await;
+        let server = TestServer::start(Behavior::SilentRead).await;
         let ssh = server.connect().await;
         let sftp = ssh
             .open_sftp_with_options(SftpOptions {
-                request_timeout_secs: 1,
+                request_timeout_secs: 30,
                 ..Default::default()
             })
             .await
             .unwrap();
+        let mut pending = Box::pin(sftp.read("/hello.bin"));
+        assert!(
+            timeout(Duration::from_millis(20), pending.as_mut())
+                .await
+                .is_err()
+        );
         match shutdown {
             "drop" => drop(ssh),
             "disconnect" => ssh.disconnect().await.unwrap(),
@@ -152,12 +158,7 @@ async fn owner_shutdown_and_transport_loss_end_sftp_requests() {
                 drop(ssh);
             }
         }
-        assert!(
-            timeout(DEADLINE, sftp.read("/hello.bin"))
-                .await
-                .unwrap()
-                .is_err()
-        );
+        assert!(timeout(DEADLINE, pending).await.unwrap().is_err());
     }
 }
 
@@ -177,6 +178,224 @@ async fn request_timeout_is_applied_after_sftp_setup() {
             .await
             .unwrap()
             .is_err()
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_helpers_stream_large_binary_payloads_without_corruption() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.bin");
+    let output = dir.path().join("download.bin");
+    let bytes: Vec<u8> = (0..1_048_791).map(|i| (i % 251) as u8).collect();
+    tokio::fs::write(&input, &bytes).await.unwrap();
+    assert_eq!(
+        upload_file(&sftp, &input, "/uploaded.bin", Overwrite::Deny)
+            .await
+            .unwrap(),
+        1_048_791
+    );
+    assert_eq!(
+        server.files.lock().unwrap().get("/uploaded.bin").unwrap(),
+        &bytes
+    );
+    assert_eq!(
+        download_file(&sftp, "/uploaded.bin", &output, Overwrite::Deny)
+            .await
+            .unwrap(),
+        1_048_791
+    );
+    assert_eq!(tokio::fs::read(output).await.unwrap(), bytes);
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_files_are_created_and_report_zero_bytes() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source");
+    let output = dir.path().join("output");
+    tokio::fs::write(&input, []).await.unwrap();
+    assert_eq!(
+        upload_file(&sftp, &input, "/new-empty", Overwrite::Deny)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        server
+            .files
+            .lock()
+            .unwrap()
+            .get("/new-empty")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        download_file(&sftp, "/empty", &output, Overwrite::Deny)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(tokio::fs::read(output).await.unwrap().is_empty());
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn upload_refuses_existing_targets_unless_overwrite_is_explicit() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let input = tempfile::NamedTempFile::new().unwrap();
+    tokio::fs::write(input.path(), b"new").await.unwrap();
+    assert!(
+        upload_file(&sftp, input.path(), "/hello.bin", Overwrite::Deny)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        server.files.lock().unwrap().get("/hello.bin").unwrap(),
+        b"hello\0\xff\xfe"
+    );
+    assert_eq!(
+        upload_file(&sftp, input.path(), "/hello.bin", Overwrite::Allow)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        server.files.lock().unwrap().get("/hello.bin").unwrap(),
+        b"new"
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn download_refuses_existing_targets_unless_overwrite_is_explicit() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    tokio::fs::write(output.path(), b"keep this longer local file")
+        .await
+        .unwrap();
+    assert!(
+        download_file(&sftp, "/hello.bin", output.path(), Overwrite::Deny)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tokio::fs::read(output.path()).await.unwrap(),
+        b"keep this longer local file"
+    );
+    assert_eq!(
+        download_file(&sftp, "/hello.bin", output.path(), Overwrite::Allow)
+            .await
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        tokio::fs::read(output.path()).await.unwrap(),
+        b"hello\0\xff\xfe"
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_sources_do_not_create_or_truncate_destinations() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output");
+    tokio::fs::write(&output, b"keep").await.unwrap();
+    assert!(
+        download_file(&sftp, "/missing", &output, Overwrite::Allow)
+            .await
+            .is_err()
+    );
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), b"keep");
+    assert!(
+        upload_file(
+            &sftp,
+            dir.path().join("missing"),
+            "/hello.bin",
+            Overwrite::Allow
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        server.files.lock().unwrap().get("/hello.bin").unwrap(),
+        b"hello\0\xff\xfe"
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_directories_are_rejected_before_remote_truncation() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    assert!(
+        upload_file(&sftp, directory.path(), "/hello.bin", Overwrite::Allow)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        server.files.lock().unwrap().get("/hello.bin").unwrap(),
+        b"hello\0\xff\xfe"
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_write_or_close_acknowledgements_never_report_upload_success() {
+    for behavior in [Behavior::RejectWrite, Behavior::RejectClose] {
+        let server = TestServer::start(behavior).await;
+        let mut ssh = server.connect().await;
+        let sftp = ssh.open_sftp().await.unwrap();
+        let input = tempfile::NamedTempFile::new().unwrap();
+        tokio::fs::write(input.path(), b"sent to the server")
+            .await
+            .unwrap();
+        assert!(
+            upload_file(&sftp, input.path(), "/uploaded", Overwrite::Deny)
+                .await
+                .is_err()
+        );
+        if matches!(behavior, Behavior::RejectClose) {
+            assert_eq!(
+                server.files.lock().unwrap().get("/uploaded").unwrap(),
+                b"sent to the server"
+            );
+        }
+        terminal_roundtrip(&mut ssh).await;
+        ssh.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rejected_remote_close_is_reported_after_download() {
+    let server = TestServer::start(Behavior::RejectClose).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        download_file(
+            &sftp,
+            "/hello.bin",
+            dir.path().join("output"),
+            Overwrite::Deny
+        )
+        .await
+        .is_err()
     );
     ssh.disconnect().await.unwrap();
 }
