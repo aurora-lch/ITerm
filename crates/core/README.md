@@ -9,8 +9,8 @@ authenticated SSH transport. The `session` module manages connection reuse,
 terminal registration and background transfers.
 
 This implementation changes no frontend. Local PTYs, terminal emulation/rendering,
-desktop file-manager wiring, SSH agents, keyboard-interactive authentication,
-certificates, and automatic reconnection remain outside core.
+desktop file-manager wiring, certificates, configuration-file parsing, jump hosts,
+forwarding, and automatic reconnection remain outside this implementation.
 
 ## Use from an application
 
@@ -76,7 +76,106 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 For private-key authentication, use
 `Authentication::PrivateKey { path, passphrase: Option<String> }` with an
 OpenSSH/PEM key file. Passwords and passphrases are redacted from `Debug` output.
-The API performs one authentication attempt and returns an error on rejection.
+Each single method performs one authentication attempt. An explicitly ordered
+`Authentication::Methods` list supports fallback or multiple required factors on
+the same transport, following the server's remaining-method/partial-success replies.
+
+## First-use trust, keepalive and interactive authentication
+
+`HostKeyPolicy::KnownHosts` and `Sha256Fingerprint` remain strict. For first-use
+confirmation, choose `ConfirmUnknown(known_hosts_path)` and provide an
+`Arc<dyn ConnectionHandler>`. Its `confirm_host_key` receives host, port, key
+algorithm and SHA-256 fingerprint and returns `Reject`, `AcceptOnce` or
+`AcceptAndStore`. A matching stored key proceeds without prompting. Changed keys,
+certificates and files with unsupported marker rules are rejected without asking
+or sending credentials. `HostKeyRejected.reason` distinguishes these cases.
+
+`AcceptOnce` leaves the trust file untouched. `AcceptAndStore` rechecks it after
+confirmation and persists the actual handshake key before authentication. Core
+serializes its own file check/append operations and preserves existing entries;
+this does not lock out external programs editing that file. File I/O runs on
+Tokio's blocking pool and explicitly reports write/flush errors. Cancellation
+closes TCP and drops pending interaction, although an already-started blocking
+file operation may finish afterward. There is no automatic acceptance or key
+replacement. Without a handler, unknown-host confirmation returns
+`InteractionRequired`.
+
+Enable SSH-level keepalive with `config.keepalive = Some(KeepaliveConfig {
+interval, max_missed })`; both values must be nonzero. The default is `None`.
+These settings drive russh's keepalive/no-response detection and participate in
+connection reuse identity. Incoming traffic counts as liveness. Failure uses the
+existing connection/channel failure path and never reconnects or restores a shell.
+
+Additional authentication methods:
+
+- `Agent { socket, fingerprint }` uses a Unix SSH-agent socket; `None` resolves
+  `SSH_AUTH_SOCK`. An optional SHA-256 fingerprint selects a plain public key;
+  otherwise eligible identities are tried until success, partial success or the
+  server no longer permits public-key authentication. Private keys stay in the
+  agent. Core attempts OpenSSH session binding for destination-constrained keys;
+  agents rejecting that optional extension may still serve unrestricted keys.
+  Agent certificates and forwarding are deferred. Non-Unix platforms return
+  `UnsupportedPlatform` for agent authentication.
+- `KeyboardInteractive { identity }` uses a nonempty, nonsecret credential-profile
+  label for reuse. `answer_authentication` receives the server's name,
+  instructions and ordered prompts with echo flags. Return `Some(answers)` with
+  exactly one answer per prompt, including an empty vector for zero prompts.
+  Return `None` to cancel. No handler returns `InteractionRequired`.
+- `Methods(vec![...])` is an explicit, nonempty, nonnested list of at most 16
+  methods. Full success stops the list; rejection/partial success can proceed to
+  the next server-permitted method on the same connection. Transport, key-file
+  and agent errors remain errors rather than silently falling back.
+
+Interactive authentication is bounded to 64 rounds, 64 prompts and 64 KiB of
+server text per round. The existing total `connect_timeout` includes time spent
+waiting for confirmation/answers; raise it when human interaction needs longer.
+Core never caches or logs answers. Passwords/passphrases remain redacted from
+Debug and retained only as digests in reuse keys.
+
+The handler returns `InteractionFuture`, a boxed Send future. This keeps the
+trait object-safe and lets a Rust app or future FFI host implement a channel-based
+question/answer bridge without making core depend on UI types. A pending handler
+is cancelled on setup timeout, caller cancellation or manager shutdown.
+
+```no_run
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use iterm_core::{
+    session::{ConnectOptions, SessionError, SessionManager},
+    ssh::{Authentication, ConnectionHandler, HostKeyPolicy, KeepaliveConfig,
+          SshConfig, SshConnection},
+};
+
+async fn connect(
+    manager: &SessionManager,
+    mut config: SshConfig,
+    known_hosts: PathBuf,
+    handler: Arc<dyn ConnectionHandler>,
+) -> Result<SshConnection, SessionError> {
+    config.host_key = HostKeyPolicy::ConfirmUnknown(known_hosts);
+    config.connect_timeout = Duration::from_secs(120);
+    config.keepalive = Some(KeepaliveConfig {
+        interval: Duration::from_secs(30), max_missed: 3,
+    });
+    let auth = Authentication::Methods(vec![
+        Authentication::Agent { socket: None, fingerprint: None },
+        Authentication::KeyboardInteractive { identity: "work-account".into() },
+    ]);
+    manager.connect_with_options(config, auth, ConnectOptions {
+        handler: Some(handler), ..Default::default()
+    }).await
+}
+```
+
+The application implements the handler and supplies an available agent socket.
+`SshConnection::connect_with_handler` provides the same interaction without a
+manager. `ConnectOptions::reuse` retains the explicit independent-connection
+choice. Handlers are transient: reusing a live connection does not prompt or
+authenticate again. Agent identity uses normalized socket/selector; keyboard
+identity uses the supplied profile label; method order is significant. Live
+connections do not recheck changed agent contents or key/trust files. Disconnect
+or request an independent connection to apply those changes. Existing constructors
+remain available; code using a full SshConfig struct literal must supply the new
+`keepalive` field (normally `None`).
 
 ## Session ownership and connection reuse
 
@@ -93,7 +192,8 @@ required. Typed `ConnectionId`, `TerminalId` and `TransferId` identify resources
   made absolute. Private-key identity uses the configured key path and passphrase;
   changing a key/trust file does not re-authenticate an already live connection.
   Choose an independent connection or disconnect first to apply file changes.
-  Cache keys retain SHA-256 credential digests, never plaintext credentials, and
+  Agent socket/selectors, keyboard profile labels and method ordering also bound
+  reuse. Cache keys retain SHA-256 credential digests, never plaintext credentials, and
   are not exposed through Debug. Credentials are not persisted by the manager.
 - `SshConnection` clones, active terminals, SFTP channels and transfer tasks each
   retain a connection lease. The manager's connection/channel maps are weak:
@@ -254,7 +354,7 @@ uploading/downloading them does **not** require a local SFTP server.
 - `HostKeyPolicy::KnownHosts(path)` requires an existing matching OpenSSH
   known_hosts entry. Host and port are both checked, including `[host]:port`
   entries for nonstandard ports and hashed hostnames supported by russh. The core
-  never adds a key. Unknown or changed keys fail before authentication. Files
+  does not add a key under this policy. Unknown or changed keys fail before authentication. Files
   containing marker entries such as `@revoked` or `@cert-authority` are rejected
   in full: russh's matcher does not enforce those markers. Use a marker-free
   trust file or an independently verified fingerprint instead.
@@ -305,3 +405,6 @@ cargo doc --locked -p core --no-deps
 Tests start a real russh server on an ephemeral loopback port; they do not need
 an external SSH server or user credentials. CI runs these checks on Linux and
 macOS; the existing desktop workflow also tests the entire workspace on macOS.
+Unix agent tests additionally start an isolated foreground OpenSSH `ssh-agent`
+on a temporary socket and kill it afterward; the normal OpenSSH client tools must
+be installed. They never modify the user's agent or global SSH_AUTH_SOCK.

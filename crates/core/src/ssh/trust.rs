@@ -15,8 +15,11 @@ static TRUST_FILES: Mutex<()> = Mutex::new(());
 /// first-use keys; changed keys and unsupported trust rules always fail closed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostKeyPolicy {
+    /// Require an existing matching entry; unsupported marker rules fail closed.
     KnownHosts(PathBuf),
+    /// Require the exact canonical OpenSSH SHA-256 server fingerprint.
     Sha256Fingerprint(String),
+    /// Ask the handler only about an unknown key; optionally persist its decision.
     ConfirmUnknown(PathBuf),
 }
 

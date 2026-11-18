@@ -3,7 +3,7 @@ use std::{future::Future, pin::Pin};
 use super::{HostKeyDecision, HostKeyPrompt};
 
 /// Boxed futures keep the handler object-safe, so an application can supply an
-/// Arc<dyn ConnectionHandler> backed by a UI, a channel adapter or a CLI.
+/// `Arc<dyn ConnectionHandler>` backed by a UI, a channel adapter or a CLI.
 pub type InteractionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

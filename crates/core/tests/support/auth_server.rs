@@ -30,6 +30,9 @@ pub enum Mode {
     EmptyPrompts,
     KeyAndInteractive,
     PasswordAndInteractive,
+    EndlessPrompts,
+    TooManyPrompts,
+    TooMuchText,
 }
 
 pub struct TestServer {
@@ -174,6 +177,19 @@ impl server::Handler for Handler {
                 && matches!(self.mode, Mode::Password | Mode::PasswordAndInteractive)
             {
                 self.factor_result(matches!(self.mode, Mode::PasswordAndInteractive))
+            } else if matches!(self.mode, Mode::Password) {
+                // Explicitly allow another password credential on this same
+                // connection; russh otherwise removes a rejected method.
+                Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(
+                        &[
+                            MethodKind::Password,
+                            MethodKind::PublicKey,
+                            MethodKind::KeyboardInteractive,
+                        ][..],
+                    )),
+                    partial_success: false,
+                }
             } else {
                 Auth::reject()
             },
@@ -218,9 +234,36 @@ impl server::Handler for Handler {
     ) -> Result<Auth, Self::Error> {
         self.credentials.fetch_add(1, Ordering::SeqCst);
         if user != "tester"
-            || (!self.first_factor && !matches!(self.mode, Mode::Interactive | Mode::EmptyPrompts))
+            || (!self.first_factor
+                && !matches!(
+                    self.mode,
+                    Mode::Interactive
+                        | Mode::EmptyPrompts
+                        | Mode::EndlessPrompts
+                        | Mode::TooManyPrompts
+                        | Mode::TooMuchText
+                ))
         {
             return Ok(Auth::reject());
+        }
+        if matches!(
+            self.mode,
+            Mode::EndlessPrompts | Mode::TooManyPrompts | Mode::TooMuchText
+        ) {
+            let prompts = if matches!(self.mode, Mode::TooManyPrompts) {
+                vec![(Cow::Borrowed("question"), false); 65]
+            } else {
+                vec![]
+            };
+            return Ok(Auth::Partial {
+                name: "bounded".into(),
+                instructions: if matches!(self.mode, Mode::TooMuchText) {
+                    "x".repeat(65 * 1024).into()
+                } else {
+                    "again".into()
+                },
+                prompts: prompts.into(),
+            });
         }
         if matches!(self.mode, Mode::EmptyPrompts) {
             return Ok(if response.is_none() {

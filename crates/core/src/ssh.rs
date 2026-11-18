@@ -3,7 +3,9 @@
 //! The application supplies the Tokio runtime. Terminal emulation and rendering
 //! stay outside core; all terminal events preserve ordered raw bytes.
 
+mod auth;
 mod interaction;
+pub use auth::Authentication;
 mod terminal;
 mod trust;
 pub use crate::ids::{ConnectionId, TerminalId};
@@ -16,13 +18,12 @@ pub use trust::{HostKeyDecision, HostKeyPolicy, HostKeyPrompt, HostKeyRejection}
 
 use russh::{
     Channel, ChannelId, Disconnect, client,
-    keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, ssh_key::Fingerprint},
+    keys::{self, HashAlg, PublicKeyOrCertificate, ssh_key::Fingerprint},
 };
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
     net::Shutdown,
-    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -39,29 +40,7 @@ use tokio::{
 const SETUP_OUTPUT_LIMIT: usize = 1024 * 1024;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Credentials for one authentication attempt. Debug output redacts secrets.
-pub enum Authentication {
-    Password(String),
-    /// Load an OpenSSH/PEM private key off the async executor's worker thread.
-    PrivateKey {
-        path: PathBuf,
-        passphrase: Option<String>,
-    },
-}
-
-impl fmt::Debug for Authentication {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Password(_) => f.debug_tuple("Password").field(&"[REDACTED]").finish(),
-            Self::PrivateKey { path, .. } => f
-                .debug_struct("PrivateKey")
-                .field("path", path)
-                .field("passphrase", &"[REDACTED]")
-                .finish(),
-        }
-    }
-}
-
+/// SSH-level silent-peer detection. Incoming traffic also proves liveness.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeepaliveConfig {
     pub interval: Duration,
@@ -218,6 +197,18 @@ pub enum SshError {
     },
     #[error("SSH setup requires an interaction handler")]
     InteractionRequired,
+    #[error("SSH authentication was cancelled by the interaction handler")]
+    AuthenticationCancelled,
+    #[error("SSH authentication expected {expected} answers, received {received}")]
+    InvalidAuthenticationResponse { expected: usize, received: usize },
+    #[error("SSH authentication challenge exceeds the interaction limits")]
+    AuthenticationLimit,
+    #[error("SSH agent has no matching plain-key identity")]
+    AgentIdentityUnavailable,
+    #[error("unsupported platform: {0}")]
+    UnsupportedPlatform(&'static str),
+    #[error(transparent)]
+    Agent(#[from] russh::AgentAuthError),
     #[error("SSH authentication rejected")]
     AuthenticationRejected,
     #[error("server rejected {0} request")]
@@ -257,11 +248,15 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // russh asks about trust during initial key exchange. The callback is
+        // setup-only: retaining it for the transport lifetime could retain UI
+        // owners or application credential buffers after login has completed.
+        let interaction = self.interaction.take();
         let mut state = self.signals.state.subscribe();
         tokio::select! {
             biased;
             _ = state.wait_for(|state| !matches!(state, ConnectionState::Connecting | ConnectionState::Connected)) => Err(SshError::Closed),
-            result = trust::verify(&self.host, self.port, &self.policy, server_key, self.interaction.as_ref()) => result,
+            result = trust::verify(&self.host, self.port, &self.policy, server_key, interaction.as_ref()) => result,
         }
     }
 
@@ -453,12 +448,13 @@ impl SshConnection {
         Self::connect_options(config, auth, Some(handler)).await
     }
 
-    async fn connect_options(
+    pub(crate) async fn connect_options(
         config: SshConfig,
-        auth: Authentication,
+        mut auth: Authentication,
         handler: Option<Arc<dyn ConnectionHandler>>,
     ) -> Result<Self, SshError> {
         config.validate()?;
+        auth.normalize()?;
         timeout(
             config.connect_timeout,
             Self::connect_inner(config, auth, handler),
@@ -489,7 +485,7 @@ impl SshConnection {
             port: config.port,
             policy: config.host_key,
             signals: signals.clone(),
-            interaction,
+            interaction: interaction.clone(),
         };
         let mut client_config = client::Config::default();
         if let Some(keepalive) = config.keepalive {
@@ -498,29 +494,13 @@ impl SshConnection {
         }
         let mut connection =
             client::connect_stream(Arc::new(client_config), stream, handler).await?;
-        let authenticated = match auth {
-            Authentication::Password(password) => {
-                connection
-                    .authenticate_password(config.username, password)
-                    .await?
-            }
-            Authentication::PrivateKey { path, passphrase } => {
-                let key = tokio::task::spawn_blocking(move || {
-                    keys::load_secret_key(path, passphrase.as_deref())
-                })
-                .await??;
-                let hash = connection.best_supported_rsa_hash().await?.flatten();
-                connection
-                    .authenticate_publickey(
-                        config.username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                    )
-                    .await?
-            }
-        };
-        if !authenticated.success() {
-            return Err(SshError::AuthenticationRejected);
-        }
+        auth::authenticate(
+            &mut connection,
+            &config.username,
+            auth,
+            interaction.as_ref(),
+        )
+        .await?;
         signals.state.send_if_modified(|state| {
             if *state == ConnectionState::Connecting {
                 *state = ConnectionState::Connected;

@@ -8,9 +8,9 @@ pub use crate::ids::{ConnectionId, TerminalId, TransferId};
 use crate::{
     sftp::{self, Overwrite, SftpSession},
     ssh::{
-        Authentication, ConnectionInner, ConnectionState, HostKeyPolicy, SshConfig, SshConnection,
-        SshError, TerminalControl, TerminalOptions, TerminalSession, TerminalState, TerminalWriter,
-        locked,
+        Authentication, ConnectionHandler, ConnectionInner, ConnectionState, HostKeyPolicy,
+        SshConfig, SshConnection, SshError, TerminalControl, TerminalOptions, TerminalSession,
+        TerminalState, TerminalWriter, locked,
     },
 };
 use sha2::{Digest, Sha256};
@@ -33,6 +33,14 @@ pub enum ConnectionReuse {
     #[default]
     Reuse,
     Independent,
+}
+
+/// Options apply to new setup. Reusing a live connection does not call another
+/// handler or authenticate again; the handler is never part of a cache key.
+#[derive(Clone, Default)]
+pub struct ConnectOptions {
+    pub reuse: ConnectionReuse,
+    pub handler: Option<Arc<dyn ConnectionHandler>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +139,12 @@ enum AuthenticationIdentity {
         path: PathBuf,
         passphrase: Option<[u8; 32]>,
     },
+    Agent {
+        socket: Option<PathBuf>,
+        fingerprint: Option<String>,
+    },
+    KeyboardInteractive(String),
+    Methods(Vec<AuthenticationIdentity>),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -141,23 +155,39 @@ struct ReuseKey {
 
 fn reuse_key(config: &mut SshConfig, auth: &mut Authentication) -> Result<ReuseKey, SshError> {
     config.validate()?;
+    auth.normalize()?;
     match &mut config.host_key {
         HostKeyPolicy::KnownHosts(path) | HostKeyPolicy::ConfirmUnknown(path) => {
             *path = std::path::absolute(&*path)?
         }
         HostKeyPolicy::Sha256Fingerprint(_) => {}
     }
-    let digest = |secret: &str| -> [u8; 32] { Sha256::digest(secret.as_bytes()).into() };
-    let auth = match auth {
-        Authentication::Password(password) => AuthenticationIdentity::Password(digest(password)),
-        Authentication::PrivateKey { path, passphrase } => {
-            *path = std::path::absolute(&*path)?;
-            AuthenticationIdentity::PrivateKey {
+    fn identity(auth: &Authentication) -> AuthenticationIdentity {
+        let digest = |secret: &str| -> [u8; 32] { Sha256::digest(secret.as_bytes()).into() };
+        match auth {
+            Authentication::Password(password) => {
+                AuthenticationIdentity::Password(digest(password))
+            }
+            Authentication::PrivateKey { path, passphrase } => AuthenticationIdentity::PrivateKey {
                 path: path.clone(),
                 passphrase: passphrase.as_deref().map(digest),
+            },
+            Authentication::Agent {
+                socket,
+                fingerprint,
+            } => AuthenticationIdentity::Agent {
+                socket: socket.clone(),
+                fingerprint: fingerprint.clone(),
+            },
+            Authentication::KeyboardInteractive { identity } => {
+                AuthenticationIdentity::KeyboardInteractive(identity.clone())
+            }
+            Authentication::Methods(methods) => {
+                AuthenticationIdentity::Methods(methods.iter().map(identity).collect())
             }
         }
-    };
+    }
+    let auth = identity(auth);
     Ok(ReuseKey {
         config: config.clone(),
         auth,
@@ -261,10 +291,28 @@ impl SessionManager {
 
     pub async fn connect_with_reuse(
         &self,
-        mut config: SshConfig,
-        mut auth: Authentication,
+        config: SshConfig,
+        auth: Authentication,
         reuse: ConnectionReuse,
     ) -> Result<SshConnection, SessionError> {
+        self.connect_with_options(
+            config,
+            auth,
+            ConnectOptions {
+                reuse,
+                handler: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn connect_with_options(
+        &self,
+        mut config: SshConfig,
+        mut auth: Authentication,
+        options: ConnectOptions,
+    ) -> Result<SshConnection, SessionError> {
+        let reuse = options.reuse;
         locked(&self.inner.registry).ensure_running()?;
         let key = reuse_key(&mut config, &mut auth)?;
         let gate = if reuse == ConnectionReuse::Reuse {
@@ -304,7 +352,9 @@ impl SessionManager {
                 return Ok(connection);
             }
         }
-        let connection = self.create_connection(config, auth).await?;
+        let connection = self
+            .create_connection(config, auth, options.handler)
+            .await?;
         let mut registry = locked(&self.inner.registry);
         if registry.closed {
             connection.close_now();
@@ -324,11 +374,12 @@ impl SessionManager {
         &self,
         config: SshConfig,
         auth: Authentication,
+        handler: Option<Arc<dyn ConnectionHandler>>,
     ) -> Result<SshConnection, SessionError> {
         let mut waiter = {
             let mut registry = locked(&self.inner.registry);
             registry.ensure_running()?;
-            let worker = tokio::spawn(SshConnection::connect(config, auth));
+            let worker = tokio::spawn(SshConnection::connect_options(config, auth, handler));
             let id = worker.id();
             let (finished, receiver) = watch::channel(false);
             let setup = SetupHandle {
