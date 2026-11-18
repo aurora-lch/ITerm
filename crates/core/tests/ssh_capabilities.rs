@@ -1,9 +1,15 @@
+#[path = "support/sftp_server.rs"]
+mod sftp_support;
 #[path = "support/auth_server.rs"]
 mod support;
 
 use iterm_core::ssh::{
     Authentication, ConnectionHandler, HostKeyDecision, HostKeyPolicy, HostKeyPrompt,
     HostKeyRejection, InteractionFuture, SshConnection, SshError,
+};
+use iterm_core::{
+    session::SessionManager,
+    ssh::{ConnectionState, KeepaliveConfig, TerminalOptions},
 };
 use russh::keys::{HashAlg, PrivateKey, ssh_key::Algorithm};
 use std::{
@@ -14,7 +20,12 @@ use std::{
     time::Duration,
 };
 use support::{DEADLINE, Mode, TestServer};
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+    task::JoinHandle,
+    time::timeout,
+};
 
 fn password() -> Authentication {
     Authentication::Password("secret".into())
@@ -283,4 +294,141 @@ async fn missing_confirmation_handler_and_persistence_errors_stop_before_authent
     );
     server.wait_disconnected(2).await;
     assert_eq!(server.credentials.load(Ordering::SeqCst), 0);
+}
+
+struct Relay {
+    port: u16,
+    pause: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl Relay {
+    async fn start(port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let relay_port = listener.local_addr().unwrap().port();
+        let pause = Arc::new(Notify::new());
+        let task = tokio::spawn({
+            let pause = pause.clone();
+            async move {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut upstream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => return,
+                    _ = pause.notified() => {},
+                }
+                // Keep TCP open while discarding neither side: simulate a route
+                // that silently stops delivering packets, rather than EOF.
+                std::future::pending::<()>().await;
+                drop((client, upstream));
+            }
+        });
+        Self {
+            port: relay_port,
+            pause,
+            task,
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn invalid_keepalive_settings_fail_before_connecting() {
+    let server = TestServer::start(Mode::Password).await;
+    for keepalive in [
+        KeepaliveConfig {
+            interval: Duration::ZERO,
+            max_missed: 1,
+        },
+        KeepaliveConfig {
+            interval: Duration::from_secs(1),
+            max_missed: 0,
+        },
+    ] {
+        let mut config = server.config();
+        config.keepalive = Some(keepalive);
+        assert!(matches!(
+            SshConnection::connect(config, password()).await,
+            Err(SshError::InvalidConfig(_))
+        ));
+    }
+    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn responding_idle_peer_survives_keepalive_and_settings_bound_reuse() {
+    let server = TestServer::start(Mode::Password).await;
+    let manager = SessionManager::new();
+    let first = manager.connect(server.config(), password()).await.unwrap();
+    let mut config = server.config();
+    config.keepalive = Some(KeepaliveConfig {
+        interval: Duration::from_millis(50),
+        max_missed: 3,
+    });
+    let second = manager.connect(config.clone(), password()).await.unwrap();
+    let same = manager.connect(config, password()).await.unwrap();
+    assert_ne!(first.id(), second.id());
+    assert_eq!(second.id(), same.id());
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(second.state(), ConnectionState::Connected);
+    second
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn keepalive_detects_blackhole_and_invalidates_every_channel_without_reconnect() {
+    let server = sftp_support::TestServer::start(sftp_support::Behavior::SilentRead).await;
+    let mut config = server.config();
+    let relay = Relay::start(config.port).await;
+    config.port = relay.port;
+    config.keepalive = Some(KeepaliveConfig {
+        interval: Duration::from_millis(40),
+        max_missed: 2,
+    });
+    let manager = SessionManager::new();
+    let connection = manager.connect(config, password()).await.unwrap();
+    let first = manager
+        .open_terminal(connection.id(), TerminalOptions::default())
+        .await
+        .unwrap();
+    let second = manager
+        .open_terminal(connection.id(), TerminalOptions::default())
+        .await
+        .unwrap();
+    let sftp = manager.open_sftp(connection.id()).await.unwrap();
+    let mut reading = Box::pin(sftp.read("/hello.bin"));
+    tokio::select! {
+        result = &mut reading => panic!("request ended before blackhole: {result:?}"),
+        _ = server.read_started.notified() => {},
+    }
+    relay.pause.notify_one();
+    let mut state = connection.subscribe();
+    timeout(
+        DEADLINE,
+        state.wait_for(|state| matches!(state, ConnectionState::Failed { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        first.writer().write(b"late").await,
+        Err(SshError::Closed)
+    ));
+    assert!(matches!(
+        second.writer().write(b"late").await,
+        Err(SshError::Closed)
+    ));
+    assert!(timeout(DEADLINE, reading).await.unwrap().is_err());
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    manager.shutdown().await;
 }

@@ -63,6 +63,12 @@ impl fmt::Debug for Authentication {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeepaliveConfig {
+    pub interval: Duration,
+    pub max_missed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SshConfig {
     pub host: String,
     pub port: u16,
@@ -71,6 +77,9 @@ pub struct SshConfig {
     /// Bounds connection setup (DNS through authentication), and separately each
     /// terminal's PTY/shell setup. Legacy SshSession uses one combined deadline.
     pub connect_timeout: Duration,
+    /// Disabled by default. SSH keepalives detect a silent/unresponsive peer;
+    /// failure ends this connection and never triggers reconnection.
+    pub keepalive: Option<KeepaliveConfig>,
 }
 
 impl SshConfig {
@@ -86,6 +95,7 @@ impl SshConfig {
             username: username.into(),
             host_key,
             connect_timeout: Duration::from_secs(15),
+            keepalive: None,
         }
     }
 
@@ -105,6 +115,15 @@ impl SshConfig {
         }
         if self.connect_timeout.is_zero() {
             return Err(SshError::InvalidConfig("connect timeout must be nonzero"));
+        }
+        if self
+            .keepalive
+            .as_ref()
+            .is_some_and(|keepalive| keepalive.interval.is_zero() || keepalive.max_missed == 0)
+        {
+            return Err(SshError::InvalidConfig(
+                "keepalive interval and max_missed must be nonzero",
+            ));
         }
         if let HostKeyPolicy::Sha256Fingerprint(expected) = &self.host_key {
             let fingerprint = expected
@@ -472,8 +491,13 @@ impl SshConnection {
             signals: signals.clone(),
             interaction,
         };
+        let mut client_config = client::Config::default();
+        if let Some(keepalive) = config.keepalive {
+            client_config.keepalive_interval = Some(keepalive.interval);
+            client_config.keepalive_max = keepalive.max_missed;
+        }
         let mut connection =
-            client::connect_stream(Arc::new(client::Config::default()), stream, handler).await?;
+            client::connect_stream(Arc::new(client_config), stream, handler).await?;
         let authenticated = match auth {
             Authentication::Password(password) => {
                 connection
