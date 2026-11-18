@@ -1,7 +1,7 @@
 //! Frontend-owned Alacritty terminal emulation, independent of transport and UI.
 #![doc = include_str!("../README.md")]
 
-use std::{fmt, sync::mpsc};
+use std::{fmt, sync::mpsc, time::Instant};
 
 use alacritty_terminal::{
     event::EventListener,
@@ -11,7 +11,7 @@ use alacritty_terminal::{
 };
 
 pub use alacritty_terminal::{
-    event::Event,
+    event::{Event, WindowSize},
     grid::Scroll,
     term::{
         RenderableContent, TermMode,
@@ -110,7 +110,30 @@ impl Terminal {
     /// Feed ordered raw output bytes. UTF-8 and escape sequences may span feeds.
     /// Drain host events after each batch so reply and notification queues stay small.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.expire_synchronized_update(Instant::now());
         self.parser.advance(&mut self.term, bytes);
+    }
+
+    /// Deadline for an incomplete synchronized update (DEC mode 2026).
+    /// The host should schedule this on its existing event loop, including
+    /// while no output is arriving, and service it with `expire_synchronized_update`.
+    pub fn synchronized_update_deadline(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// Flush an overdue synchronized frame and its queued protocol replies.
+    /// Returns whether the host should repaint and drain events. No timer or
+    /// runtime is created by the adapter; the host supplies the current time.
+    pub fn expire_synchronized_update(&mut self, now: Instant) -> bool {
+        if self
+            .synchronized_update_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.parser.stop_sync(&mut self.term);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn size(&self) -> TerminalSize {

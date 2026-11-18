@@ -192,3 +192,73 @@ fn cursor_visibility_is_available_to_the_renderer() {
     terminal.feed(b"\x1b[?25h");
     assert_ne!(terminal.content().cursor.shape, CursorShape::Hidden);
 }
+
+#[test]
+fn a_host_can_answer_pixel_size_queries_using_only_the_adapter_api() {
+    use terminal_alacritty::WindowSize;
+
+    let mut terminal = terminal(80, 24, 0);
+    terminal.feed(b"\x1b[14t");
+    let mut replies = Vec::new();
+    for event in terminal.take_events() {
+        if let Event::TextAreaSizeRequest(format) = event {
+            replies.push(format(WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 8,
+                cell_height: 16,
+            }));
+        }
+    }
+    assert_eq!(replies, ["\x1b[4;384;640t"]);
+}
+
+#[test]
+fn an_idle_host_can_expire_an_interrupted_synchronized_update() {
+    use std::time::Duration;
+
+    let mut terminal = terminal(16, 2, 0);
+    terminal.feed(b"\x1b[?2026hready\x1b[6n");
+    assert_eq!(lines(&terminal), ["", ""]);
+    let deadline = terminal.synchronized_update_deadline().unwrap();
+    assert!(!terminal.expire_synchronized_update(deadline - Duration::from_nanos(1)));
+    assert!(terminal.expire_synchronized_update(deadline));
+    assert_eq!(lines(&terminal), ["ready", ""]);
+    assert!(
+        terminal
+            .take_events()
+            .iter()
+            .any(|event| { matches!(event, Event::PtyWrite(reply) if reply == "\x1b[1;6R") })
+    );
+    assert!(terminal.synchronized_update_deadline().is_none());
+    assert!(!terminal.expire_synchronized_update(deadline));
+}
+
+#[test]
+fn a_later_feed_flushes_an_overdue_synchronized_update_before_new_output() {
+    use std::time::{Duration, Instant};
+
+    let mut terminal = terminal(16, 2, 0);
+    terminal.feed(b"\x1b[?2026hold");
+    let deadline = terminal.synchronized_update_deadline().unwrap();
+    std::thread::sleep(
+        deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+    );
+    terminal.feed(b"new\x1b[6n");
+    assert_eq!(lines(&terminal), ["oldnew", ""]);
+    assert!(
+        terminal
+            .take_events()
+            .iter()
+            .any(|event| { matches!(event, Event::PtyWrite(reply) if reply == "\x1b[1;7R") })
+    );
+    assert!(terminal.synchronized_update_deadline().is_none());
+}
+
+#[test]
+fn a_completed_synchronized_frame_is_visible_without_waiting_for_a_timer() {
+    let mut terminal = terminal(16, 2, 0);
+    terminal.feed(b"\x1b[?2026hready\x1b[?2026l");
+    assert_eq!(lines(&terminal), ["ready", ""]);
+    assert!(terminal.synchronized_update_deadline().is_none());
+}

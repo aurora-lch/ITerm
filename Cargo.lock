@@ -1497,6 +1497,7 @@ name = "desktop-gpui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "terminal-alacritty",
 ]
 
 [[package]]

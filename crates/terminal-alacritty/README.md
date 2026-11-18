@@ -34,6 +34,16 @@ assert!(terminal.take_events().iter().any(|event| matches!(event, Event::PtyWrit
   replies through the same backend write path as user input. Other events,
   such as title/bell updates and color/size requests, belong to the frontend.
   The queue is in memory; the host is responsible for draining it regularly.
+- `Event::TextAreaSizeRequest` formatters accept the re-exported `WindowSize`.
+  The host supplies its grid dimensions and measured cell size to answer them.
+- Synchronized updates (DEC mode 2026) can buffer an incomplete frame. Schedule
+  the deadline returned by `synchronized_update_deadline()` on the host's
+  existing event loop, then call `expire_synchronized_update(now)` and refresh
+  the view if it returns `true`. This also releases any buffered protocol
+  replies, so drain events after expiry. `feed()` services an overdue deadline
+  before parsing new bytes. The adapter does not create its own timer/runtime.
+- Notify the frontend after feeding a batch or expiring an update; host-event
+  delivery does not replace the frontend's repaint scheduling.
 - OSC 52 is disabled. The adapter performs no clipboard, URL, filesystem,
   process, or network actions in response to output.
 - Resizing validates at least two columns and one row before changing the

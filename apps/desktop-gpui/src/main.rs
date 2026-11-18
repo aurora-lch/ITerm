@@ -1,4 +1,5 @@
 mod app;
+mod terminal_preview;
 
 use std::process::ExitCode;
 

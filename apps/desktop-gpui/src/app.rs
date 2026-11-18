@@ -8,6 +8,9 @@ use gpui_kit::{
     App, Context, Div, FocusHandle, KeyBinding, Menu, MenuItem, TitlebarOptions, Window,
     WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
+use terminal_alacritty::Terminal;
+
+use crate::terminal_preview::{demo_terminal, render_grid};
 
 actions!(desktop, [Quit, CloseWindow]);
 
@@ -68,6 +71,7 @@ pub fn run() {
 struct Desktop {
     focus: FocusHandle,
     open_sections: Vec<usize>,
+    terminal: Terminal,
 }
 
 impl Desktop {
@@ -77,6 +81,7 @@ impl Desktop {
         Self {
             focus,
             open_sections: vec![0],
+            terminal: demo_terminal(),
         }
     }
 }
@@ -137,14 +142,14 @@ impl Render for Desktop {
                                             .text_color(rgb(MUTED))
                                             .child("A quiet space for your terminal. Built with Rust and GPUI Kit."),
                                     )
-                                    .child(terminal_preview(_cx))
+                                    .child(terminal_preview(&self.terminal, _cx))
                                     .child(accordion(&self.open_sections, _cx))
                                     .child(
                                         div()
                                             .mt_5()
                                             .text_xs()
                                             .text_color(rgb(MUTED))
-                                            .child("Static UI preview · Shell input and sessions are coming later."),
+                                            .child("ANSI output preview · Live shell sessions are coming later."),
                                     ),
                             ),
                     ),
@@ -223,7 +228,7 @@ fn sidebar() -> Div {
         )
 }
 
-fn terminal_preview(cx: &App) -> Div {
+fn terminal_preview(terminal: &Terminal, cx: &mut Context<Desktop>) -> Div {
     div()
         .mt_8()
         .rounded_xl()
@@ -242,37 +247,24 @@ fn terminal_preview(cx: &App) -> Div {
                 .border_b_1()
                 .border_color(rgb(BORDER))
                 .child(label("~/Developer/ITerm", MUTED))
-                .child(badge("ZSH · DEMO")),
-        )
-        .child(
-            div()
-                .p_6()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_sm()
-                .child(label("❯  printf 'Hello, GPUI!\\n'", ACCENT))
-                .child(div().mt_3().child("Hello, GPUI!"))
-                .child(div().mt_6().child(label("❯  about this preview", ACCENT)))
-                .child(div().mt_3().child(label("Rust + GPUI Kit 0.10.0", GREEN)))
                 .child(
                     div()
-                        .mt_2()
-                        .child(label("Native macOS window · GPU-rendered UI", MUTED)),
-                )
-                .child(
-                    div()
-                        .mt_2()
-                        .child(label("Ready for the next chapter.", MUTED)),
-                )
-                .child(
-                    div()
-                        .mt_6()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(label("❯", ACCENT))
-                        .child(div().w_2().h_4().bg(rgb(ACCENT))),
+                        .gap_3()
+                        .child(badge("ANSI · DEMO"))
+                        .child(
+                            Button::new("replay-output")
+                                .label("Replay output")
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.terminal = demo_terminal();
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
+        .child(render_grid(terminal, cx))
 }
 
 fn label(text: &'static str, color: u32) -> Div {
@@ -290,8 +282,8 @@ fn badge(text: &'static str) -> Div {
 fn accordion(open: &[usize], cx: &mut Context<Desktop>) -> Div {
     div().mt_8().child(label("SESSION DETAILS", MUTED)).child(
         Accordion::new("session-details").h_auto()
-            .item(|item| item.title("Session details").open(open.contains(&0)).child("Local shell · zsh · UTF-8 · demo output"))
-            .item(|item| item.title("About this demo").open(open.contains(&1)).child("Built with GPUI Kit. Terminal output is static; shell and SFTP connections are not implemented."))
+            .item(|item| item.title("Session details").open(open.contains(&0)).child("80 × 10 terminal grid · UTF-8 · sample ANSI output"))
+            .item(|item| item.title("About this demo").open(open.contains(&1)).child("Built with GPUI Kit. Terminal output is emulated; live shell and file-transfer controls are coming later."))
             .on_toggle_click(cx.listener(|this, open: &[usize], _, cx| {
                 this.open_sections = open.to_vec();
                 cx.notify();
