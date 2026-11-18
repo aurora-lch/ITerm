@@ -1,8 +1,13 @@
-use gpui::{
-    App, Application, Context, Div, FocusHandle, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{
+    Theme, ThemeMode,
+    accordion::Accordion,
+    button::{Button, ButtonVariants},
 };
-use gpui_kit::component::accordion::Accordion;
+use gpui_kit::{
+    App, Context, Div, FocusHandle, KeyBinding, Menu, MenuItem, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+};
 
 actions!(desktop, [Quit, CloseWindow]);
 
@@ -15,53 +20,65 @@ const ACCENT: u32 = 0xa5b4fc;
 const GREEN: u32 = 0x91d7b0;
 
 pub fn run() {
-    Application::new().run(|cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus(vec![Menu {
-            name: "ITerm".into(),
-            items: vec![
-                MenuItem::action("Close Window", CloseWindow),
-                MenuItem::separator(),
-                MenuItem::action("Quit ITerm", Quit),
-            ],
-        }]);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-w", CloseWindow, None),
+            ]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.set_menus(vec![Menu {
+                name: "ITerm".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Close Window", CloseWindow),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit ITerm", Quit),
+                ],
+            }]);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
-                window_min_size: Some(size(px(800.), px(560.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("ITerm — GPUI Preview".into()),
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
+                    window_min_size: Some(size(px(800.), px(560.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("ITerm — GPUI Kit Demo".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    focus.focus(window);
-                    Desktop { focus }
-                })
-            },
-        )
-        .expect("failed to open the ITerm window");
+                },
+                cx,
+                |window, cx| cx.new(|cx| Desktop::new(window, cx)),
+            )
+            .expect("failed to open the ITerm window");
 
-        cx.activate(true);
-    });
+            cx.activate(true);
+        });
 }
 
 struct Desktop {
     focus: FocusHandle,
+    open_sections: Vec<usize>,
+}
+
+impl Desktop {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            focus,
+            open_sections: vec![0],
+        }
+    }
 }
 
 impl Render for Desktop {
@@ -74,7 +91,7 @@ impl Render for Desktop {
             .flex_col()
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
-            .font_family(".AppleSystemUIFont")
+            .font_family(_cx.theme().font_family.clone())
             .text_sm()
             .child(
                 div()
@@ -98,7 +115,7 @@ impl Render for Desktop {
                                     .border_b_1()
                                     .border_color(rgb(BORDER))
                                     .child("Terminal")
-                                    .child(badge("GPUI PREVIEW")),
+                                    .child(Button::new("reset-sections").label("Reset sections").ghost().on_click(_cx.listener(|this, _, _, cx| { this.open_sections = vec![0]; cx.notify(); }))),
                             )
                             .child(
                                 div()
@@ -118,9 +135,10 @@ impl Render for Desktop {
                                         div()
                                             .mt_3()
                                             .text_color(rgb(MUTED))
-                                            .child("A quiet space for your terminal. Built with Rust and GPUI."),
+                                            .child("A quiet space for your terminal. Built with Rust and GPUI Kit."),
                                     )
-                                    .child(terminal_preview())
+                                    .child(terminal_preview(_cx))
+                                    .child(accordion(&self.open_sections, _cx))
                                     .child(
                                         div()
                                             .mt_5()
@@ -143,7 +161,7 @@ impl Render for Desktop {
                     .border_color(rgb(BORDER))
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(label("●  GPUI renderer", GREEN))
+                    .child(label("●  GPUI Kit renderer", GREEN))
                     .child("UTF-8    /    macOS    /    v0.1.0"),
             )
     }
@@ -182,7 +200,7 @@ fn sidebar() -> Div {
             div()
                 .id("local-terminal")
                 .on_click(|_, _, _| {
-                    println!("点击了 local-terminal");
+                    println!("Selected the local terminal demo");
                 })
                 .mt_3()
                 .p_3()
@@ -205,7 +223,7 @@ fn sidebar() -> Div {
         )
 }
 
-fn terminal_preview() -> Div {
+fn terminal_preview(cx: &App) -> Div {
     div()
         .mt_8()
         .rounded_xl()
@@ -229,12 +247,12 @@ fn terminal_preview() -> Div {
         .child(
             div()
                 .p_6()
-                .font_family("Menlo")
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_sm()
                 .child(label("❯  printf 'Hello, GPUI!\\n'", ACCENT))
                 .child(div().mt_3().child("Hello, GPUI!"))
                 .child(div().mt_6().child(label("❯  about this preview", ACCENT)))
-                .child(div().mt_3().child(label("Rust + GPUI 0.2.2", GREEN)))
+                .child(div().mt_3().child(label("Rust + GPUI Kit 0.10.0", GREEN)))
                 .child(
                     div()
                         .mt_2()
@@ -269,10 +287,14 @@ fn badge(text: &'static str) -> Div {
         .bg(rgb(0x282d40))
 }
 
-fn accordion() -> Div {
-    div().mt_8().child(label("ACCORDION", MUTED)).child(
-        Accordion::new("my-accordion")
-            .item(|item| item.title("Section 1").child("Content for section 1"))
-            .item(|item| item.title("Section 2").child("Content for section 2")),
+fn accordion(open: &[usize], cx: &mut Context<Desktop>) -> Div {
+    div().mt_8().child(label("SESSION DETAILS", MUTED)).child(
+        Accordion::new("session-details").h_auto()
+            .item(|item| item.title("Session details").open(open.contains(&0)).child("Local shell · zsh · UTF-8 · demo output"))
+            .item(|item| item.title("About this demo").open(open.contains(&1)).child("Built with GPUI Kit. Terminal output is static; shell and SFTP connections are not implemented."))
+            .on_toggle_click(cx.listener(|this, open: &[usize], _, cx| {
+                this.open_sections = open.to_vec();
+                cx.notify();
+            })),
     )
 }
