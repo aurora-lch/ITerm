@@ -1,7 +1,12 @@
 #[path = "support/sftp_server.rs"]
 mod support;
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    future::{Future, poll_fn},
+    sync::atomic::Ordering,
+    task::Poll,
+    time::Duration,
+};
 
 use iterm_core::{
     session::{ConnectionReuse, SessionError, SessionManager, TransferState},
@@ -253,21 +258,18 @@ async fn shutdown_cancels_in_flight_authentication_and_channel_setup() {
     let manager = SessionManager::new();
     let mut config = server.config();
     config.port = listener.local_addr().unwrap().port();
-    let connecting = tokio::spawn({
-        let manager = manager.clone();
-        async move { manager.connect(config, password()).await }
-    });
-    let (mut socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    let mut connecting = Box::pin(manager.connect(config, password()));
+    let (mut socket, _) = tokio::select! {
+        result = &mut connecting => panic!("setup ended too soon: {result:?}"),
+        accepted = timeout(DEADLINE, listener.accept()) => accepted.unwrap().unwrap(),
+    };
     manager.shutdown().await;
-    assert!(matches!(
-        timeout(DEADLINE, connecting).await.unwrap().unwrap(),
-        Err(SessionError::ShuttingDown)
-    ));
     let mut bytes = vec![];
     timeout(DEADLINE, socket.read_to_end(&mut bytes))
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(connecting.await, Err(SessionError::ShuttingDown)));
 
     let server = TestServer::start(Behavior::DelayedOpen).await;
     let manager = SessionManager::new();
@@ -287,6 +289,39 @@ async fn shutdown_cancels_in_flight_authentication_and_channel_setup() {
     manager.shutdown().await;
     assert!(timeout(DEADLINE, opening).await.unwrap().unwrap().is_err());
     server.wait_disconnected(1).await;
+}
+
+#[tokio::test]
+async fn cancelled_manager_close_wakes_reader_before_peer_acknowledgement() {
+    let mut server = TestServer::start(Behavior::Normal).await;
+    let manager = SessionManager::new();
+    let connection = manager.connect(server.config(), password()).await.unwrap();
+    let mut terminal = manager
+        .open_terminal(connection.id(), TerminalOptions::default())
+        .await
+        .unwrap();
+    let id = terminal.id();
+    let mut reading = Box::pin(terminal.next_event());
+    assert!(
+        poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    let mut closing = Box::pin(manager.close_terminal(id));
+    // Poll once, then abandon the close caller without letting the server run.
+    poll_fn(|cx| {
+        let _ = closing.as_mut().poll(cx);
+        Poll::Ready(())
+    })
+    .await;
+    drop(closing);
+    assert!(matches!(
+        poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await,
+        Poll::Ready(Ok(Some(TerminalEvent::Closed)))
+    ));
+    server.channel_closed().await;
+    assert_eq!(connection.state(), ConnectionState::Connected);
+    manager.shutdown().await;
 }
 
 #[tokio::test]

@@ -1,7 +1,12 @@
 use super::*;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use std::future::Future;
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{Mutex, Notify},
+    task::{AbortHandle, JoinHandle},
+};
+
+const OUTPUT_BUFFER_LIMIT: usize = 1024 * 1024;
 
 pub(super) fn validate_options(options: &TerminalOptions) -> Result<(), SshError> {
     options.size.validate()?;
@@ -22,8 +27,8 @@ pub(crate) struct ChannelSignals {
 }
 
 impl ChannelSignals {
-    pub(super) fn retire(&self, state: TerminalState) {
-        self.state.send_if_modified(|current| {
+    pub(super) fn retire(&self, state: TerminalState) -> bool {
+        let changed = self.state.send_if_modified(|current| {
             if *current == TerminalState::Open {
                 *current = state.clone();
                 true
@@ -31,21 +36,110 @@ impl ChannelSignals {
                 false
             }
         });
-        if let Some(connection) = locked(&self.connection).take() {
+        let connection = locked(&self.connection).take();
+        if let Some(connection) = connection {
             locked(&connection.signals.terminals).remove(&self.channel_id);
         }
+        changed
+    }
+}
+
+struct EventQueue {
+    pending: VecDeque<TerminalEvent>,
+    bytes: usize,
+    done: bool,
+    overflow: bool,
+}
+
+struct Events {
+    queue: StdMutex<EventQueue>,
+    changed: Notify,
+}
+
+impl Events {
+    fn push(&self, event: TerminalEvent) -> Result<(), ()> {
+        let mut queue = locked(&self.queue);
+        if queue.done {
+            return Ok(());
+        }
+        let size = event_size(&event);
+        if queue.bytes + size > OUTPUT_BUFFER_LIMIT {
+            queue.overflow = true;
+            queue.done = true;
+            drop(queue);
+            self.changed.notify_one();
+            return Err(());
+        }
+        queue.bytes += size;
+        queue.pending.push_back(event);
+        drop(queue);
+        self.changed.notify_one();
+        Ok(())
     }
 
-    fn connection(&self) -> Option<Arc<ConnectionInner>> {
-        locked(&self.connection).clone()
+    fn finish(&self) {
+        locked(&self.queue).done = true;
+        self.changed.notify_one();
     }
+}
+
+struct ChannelClose {
+    channel: Arc<ChannelWriteHalf<client::Msg>>,
+    connection_state: watch::Receiver<ConnectionState>,
+    runtime: Handle,
+    started: AtomicBool,
+}
+
+impl ChannelClose {
+    fn request(&self) -> Option<JoinHandle<Result<(), SshError>>> {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let channel = self.channel.clone();
+        let state = self.connection_state.clone();
+        Some(self.runtime.spawn(async move {
+            match channel.close().await {
+                Err(_) if *state.borrow() != ConnectionState::Connected => Ok(()),
+                result => result.map_err(SshError::from),
+            }
+        }))
+    }
+}
+
+async fn read_output(
+    mut reader: ChannelReadHalf,
+    signals: Arc<ChannelSignals>,
+    events: Arc<Events>,
+    close: Arc<ChannelClose>,
+) {
+    // Always drain russh's bounded receiver so a paused consumer cannot block
+    // the shared SSH dispatcher. Overflow retires only this terminal; keep
+    // draining/discarding until the peer closes it or the transport ends.
+    while let Some(message) = reader.wait().await {
+        if let Some(event) = terminal_event(message) {
+            let closed = event == TerminalEvent::Closed;
+            if events.push(event).is_err() {
+                signals.retire(TerminalState::Failed {
+                    message: "terminal output buffer exceeded".into(),
+                });
+                drop(close.request());
+            }
+            if closed {
+                signals.retire(TerminalState::Closed);
+                break;
+            }
+        }
+    }
+    events.finish();
 }
 
 pub(crate) struct TerminalControl {
     signals: Arc<ChannelSignals>,
     channel: Arc<ChannelWriteHalf<client::Msg>>,
     input_eof: Mutex<bool>,
-    runtime: Handle,
+    close: Arc<ChannelClose>,
+    events: Arc<Events>,
+    reader: AbortHandle,
 }
 
 impl TerminalControl {
@@ -59,30 +153,31 @@ impl TerminalControl {
         self.signals.connection_id
     }
 
+    fn begin_close(&self) -> Option<JoinHandle<Result<(), SshError>>> {
+        let was_open = self.signals.retire(TerminalState::Closed);
+        self.events.finish();
+        if was_open { self.close.request() } else { None }
+    }
+
     fn close_now(&self) {
-        let was_open = self.state() == TerminalState::Open;
-        let lease = self.signals.connection();
-        self.signals.retire(TerminalState::Closed);
-        if was_open {
-            let channel = self.channel.clone();
-            self.runtime.spawn(async move {
-                let _lease = lease;
-                let _ = timeout(DISCONNECT_TIMEOUT, channel.close()).await;
-            });
-        }
+        drop(self.begin_close());
     }
 
     pub(crate) async fn close(&self) -> Result<(), SshError> {
-        let was_open = self.state() == TerminalState::Open;
-        let _lease = self.signals.connection();
-        self.signals.retire(TerminalState::Closed);
-        if !was_open {
-            return Ok(());
+        if let Some(task) = self.begin_close() {
+            // Cancellation/timeout detaches the owned request rather than
+            // abandoning an unqueued CLOSE. It retains no transport lease.
+            timeout(DISCONNECT_TIMEOUT, task)
+                .await
+                .map_err(|_| SshError::Timeout)???;
         }
-        timeout(DISCONNECT_TIMEOUT, self.channel.close())
-            .await
-            .map_err(|_| SshError::Timeout)??;
         Ok(())
+    }
+}
+
+impl Drop for TerminalControl {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
 }
 
@@ -163,9 +258,8 @@ impl TerminalWriter {
 /// One independent PTY/shell channel. Closing/dropping it never disconnects a
 /// sibling terminal or SFTP channel. Its reader remains cancellation-safe.
 pub struct TerminalSession {
-    reader: ChannelReadHalf,
+    events: Arc<Events>,
     writer: TerminalWriter,
-    pending: VecDeque<TerminalEvent>,
     finished: bool,
 }
 
@@ -233,17 +327,40 @@ impl TerminalSession {
                 .take()
                 .expect("acknowledged channel exists");
             let (reader, channel) = channel.split();
+            let channel = Arc::new(channel);
+            let close = Arc::new(ChannelClose {
+                channel: channel.clone(),
+                connection_state: connection.subscribe(),
+                runtime: Handle::current(),
+                started: AtomicBool::new(false),
+            });
+            let events = Arc::new(Events {
+                queue: StdMutex::new(EventQueue {
+                    pending,
+                    bytes: buffered,
+                    done: false,
+                    overflow: false,
+                }),
+                changed: Notify::new(),
+            });
+            let reader = tokio::spawn(read_output(
+                reader,
+                signals.clone(),
+                events.clone(),
+                close.clone(),
+            ));
             let control = Arc::new(TerminalControl {
                 signals,
-                channel: Arc::new(channel),
+                channel,
                 input_eof: Mutex::new(false),
-                runtime: Handle::current(),
+                close,
+                events: events.clone(),
+                reader: reader.abort_handle(),
             });
             opening.1 = false;
             Ok(Self {
-                reader,
+                events,
                 writer: TerminalWriter { control },
-                pending,
                 finished: false,
             })
         })
@@ -271,41 +388,44 @@ impl TerminalSession {
     }
 
     pub async fn next_event(&mut self) -> Result<Option<TerminalEvent>, SshError> {
-        if let Some(event) = self.pending.pop_front() {
-            return Ok(Some(event));
-        }
         if self.finished {
             return Ok(None);
         }
         loop {
-            match self.reader.wait().await {
-                Some(message) => {
-                    if let Some(event) = terminal_event(message) {
-                        if event == TerminalEvent::Closed {
-                            self.finished = true;
-                            self.writer.control.signals.retire(TerminalState::Closed);
-                        }
-                        return Ok(Some(event));
-                    }
+            let changed = self.events.changed.notified();
+            let (event, done, overflow) = {
+                let mut queue = locked(&self.events.queue);
+                let event = queue.pending.pop_front();
+                if let Some(event) = &event {
+                    queue.bytes -= event_size(event);
                 }
-                None => {
-                    // The channel receiver can close before russh's disconnect
-                    // callback. Wait for the channel signal before classifying
-                    // transport failure; cancellation must not swallow it.
-                    let mut state = self.subscribe();
-                    state
-                        .wait_for(|state| *state != TerminalState::Open)
-                        .await
-                        .map_err(|_| SshError::Closed)?;
+                (event, queue.done, queue.overflow)
+            };
+            if let Some(event) = event {
+                if event == TerminalEvent::Closed {
                     self.finished = true;
-                    return match self.state() {
-                        TerminalState::Failed { message } => {
-                            Err(SshError::ConnectionLost { message })
-                        }
-                        _ => Ok(Some(TerminalEvent::Closed)),
-                    };
                 }
+                return Ok(Some(event));
             }
+            if done {
+                // The channel receiver can close before russh's disconnect
+                // callback. Wait for the channel signal before classifying
+                // transport failure; cancellation must not swallow it.
+                let mut state = self.subscribe();
+                state
+                    .wait_for(|state| *state != TerminalState::Open)
+                    .await
+                    .map_err(|_| SshError::Closed)?;
+                self.finished = true;
+                if overflow {
+                    return Err(SshError::TerminalOutputLimit);
+                }
+                return match self.state() {
+                    TerminalState::Failed { message } => Err(SshError::ConnectionLost { message }),
+                    _ => Ok(Some(TerminalEvent::Closed)),
+                };
+            }
+            changed.await;
         }
     }
 
@@ -333,15 +453,7 @@ async fn wait_success(
             Some(message) => {
                 if let Some(event) = terminal_event(message) {
                     // Bound count as well as payload, including zero-length events.
-                    *buffered += match &event {
-                        TerminalEvent::Data(data) | TerminalEvent::ExtendedData { data, .. } => {
-                            data.len() + 64
-                        }
-                        TerminalEvent::ExitSignal {
-                            signal, message, ..
-                        } => signal.len() + message.len() + 64,
-                        _ => 64,
-                    };
+                    *buffered += event_size(&event);
                     if *buffered > SETUP_OUTPUT_LIMIT {
                         return Err(SshError::SetupOutputLimit);
                     }
@@ -349,6 +461,16 @@ async fn wait_success(
                 }
             }
         }
+    }
+}
+
+fn event_size(event: &TerminalEvent) -> usize {
+    match event {
+        TerminalEvent::Data(data) | TerminalEvent::ExtendedData { data, .. } => data.len() + 64,
+        TerminalEvent::ExitSignal {
+            signal, message, ..
+        } => signal.len() + message.len() + 64,
+        _ => 64,
     }
 }
 

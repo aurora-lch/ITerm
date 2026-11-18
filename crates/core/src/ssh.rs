@@ -211,6 +211,8 @@ pub enum SshError {
     ConnectionLost { message: String },
     #[error("SSH setup output exceeds the 1 MiB buffer limit")]
     SetupOutputLimit,
+    #[error("SSH terminal output exceeds the 1 MiB buffer limit")]
+    TerminalOutputLimit,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

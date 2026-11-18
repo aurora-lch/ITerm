@@ -41,6 +41,7 @@ pub enum Behavior {
     DelayedOpen,
     ZeroWindow,
     DelayedFileOpen,
+    BurstTerminal,
 }
 
 pub struct TestServer {
@@ -337,7 +338,13 @@ impl server::Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.terminals.contains(&channel) {
-            session.data(channel, bytes.to_vec())?;
+            if matches!(self.behavior, Behavior::BurstTerminal) && bytes == b"burst" {
+                for _ in 0..200 {
+                    session.data(channel, vec![b'x'; 8 * 1024])?;
+                }
+            } else {
+                session.data(channel, bytes.to_vec())?;
+            }
         }
         Ok(())
     }

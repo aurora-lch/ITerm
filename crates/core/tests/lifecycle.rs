@@ -108,10 +108,88 @@ async fn dropping_the_last_terminal_closes_transport_despite_writer_clones() {
         .await
         .unwrap();
     let writer = terminal.writer();
+    let state = connection.subscribe();
     drop(connection);
     drop(terminal);
+    assert_eq!(*state.borrow(), ConnectionState::Disconnected);
     server.wait_disconnected(1).await;
     assert!(matches!(writer.write(b"late").await, Err(SshError::Closed)));
+}
+
+#[tokio::test]
+async fn paused_terminal_overflow_preserves_siblings_and_bounds_output() {
+    let server = TestServer::start(Behavior::BurstTerminal).await;
+    let connection = connect(&server).await;
+    let mut noisy = connection
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap();
+    let mut sibling = connection
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap();
+    let sftp = connection.open_sftp().await.unwrap();
+    noisy.writer().write(b"burst").await.unwrap();
+    let mut state = noisy.subscribe();
+    timeout(
+        DEADLINE,
+        state.wait_for(|state| matches!(state, TerminalState::Failed { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    echo(&mut sibling, b"not blocked").await;
+    assert_eq!(sftp.read("/hello.bin").await.unwrap(), b"hello\0\xff\xfe");
+    let mut buffered = 0;
+    loop {
+        match timeout(DEADLINE, noisy.next_event()).await.unwrap() {
+            Ok(Some(TerminalEvent::Data(bytes))) => buffered += bytes.len(),
+            Err(_) => break,
+            other => panic!("expected overflow failure, got {other:?}"),
+        }
+    }
+    assert!(buffered > 0 && buffered <= 1024 * 1024);
+    assert_eq!(noisy.next_event().await.unwrap(), None);
+    server.break_transport();
+    let mut state = sibling.subscribe();
+    timeout(
+        DEADLINE,
+        state.wait_for(|state| matches!(state, TerminalState::Failed { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        sibling.writer().write(b"late").await,
+        Err(SshError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn active_consumer_reads_more_than_the_terminal_buffer_limit() {
+    let server = TestServer::start(Behavior::BurstTerminal).await;
+    let connection = connect(&server).await;
+    let mut terminal = connection
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap();
+    terminal.writer().write(b"burst").await.unwrap();
+    timeout(DEADLINE, async {
+        let mut received = 0;
+        while received < 200 * 8 * 1024 {
+            match terminal.next_event().await.unwrap() {
+                Some(TerminalEvent::Data(bytes)) => {
+                    assert!(bytes.iter().all(|byte| *byte == b'x'));
+                    received += bytes.len();
+                }
+                other => panic!("output ended early: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(terminal.state(), TerminalState::Open);
+    connection.disconnect().await.unwrap();
 }
 
 #[tokio::test]

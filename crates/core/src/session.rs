@@ -22,8 +22,8 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Mutex as AsyncMutex, watch},
-    task::{AbortHandle, JoinError},
+    sync::{Mutex as AsyncMutex, oneshot, watch},
+    task::{AbortHandle, Id, JoinError},
 };
 
 /// Reuse requires the same configuration and authentication identity, not only
@@ -174,6 +174,7 @@ struct Registry {
     reuse: HashMap<ReuseKey, ReuseSlot>,
     terminals: HashMap<TerminalId, Weak<TerminalControl>>,
     transfers: HashMap<TransferId, TransferHandle>,
+    setups: HashMap<Id, SetupHandle>,
 }
 
 impl Registry {
@@ -212,6 +213,9 @@ impl Drop for ManagerInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for transfer in registry.transfers.values() {
             transfer.cancel();
+        }
+        for setup in registry.setups.values() {
+            setup.task.abort();
         }
         for inner in registry.connections.values().filter_map(Weak::upgrade) {
             SshConnection::from_inner(inner).close_now();
@@ -297,14 +301,13 @@ impl SessionManager {
                 return Ok(connection);
             }
         }
-        let connection = self
-            .until_shutdown(SshConnection::connect(config, auth))
-            .await?;
+        let connection = self.create_connection(config, auth).await?;
         let mut registry = locked(&self.inner.registry);
         if registry.closed {
             connection.close_now();
             return Err(SessionError::ShuttingDown);
         }
+        registry.prune();
         registry
             .connections
             .insert(connection.id(), connection.downgrade());
@@ -312,6 +315,43 @@ impl SessionManager {
             registry.reuse.entry(key).or_default().connection = connection.downgrade();
         }
         Ok(connection)
+    }
+
+    async fn create_connection(
+        &self,
+        config: SshConfig,
+        auth: Authentication,
+    ) -> Result<SshConnection, SessionError> {
+        let mut waiter = {
+            let mut registry = locked(&self.inner.registry);
+            registry.ensure_running()?;
+            let worker = tokio::spawn(SshConnection::connect(config, auth));
+            let id = worker.id();
+            let (finished, receiver) = watch::channel(false);
+            let setup = SetupHandle {
+                task: worker.abort_handle(),
+                finished: receiver,
+            };
+            let (sender, result) = oneshot::channel();
+            let monitor = SetupMonitor {
+                id,
+                owner: Arc::downgrade(&self.inner),
+                task: worker.abort_handle(),
+                finished,
+                result: Some(sender),
+            };
+            tokio::spawn(async move {
+                monitor.finish(worker.await);
+            });
+            registry.setups.insert(id, setup.clone());
+            SetupWaiter { setup, result }
+        };
+        let mut closing = self.inner.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => Err(SessionError::ShuttingDown),
+            result = &mut waiter.result => result.map_err(|_| SshError::Closed)?,
+        }
     }
 
     async fn until_shutdown<T>(
@@ -521,7 +561,7 @@ impl SessionManager {
     /// Reject new work, cancel transfers and close transports, then wait for the
     /// cancelled workers to release resources. Safe to call more than once.
     pub async fn shutdown(&self) {
-        let (connections, transfers) = {
+        let (connections, transfers, setups) = {
             let mut registry = locked(&self.inner.registry);
             registry.closed = true;
             self.inner.closing.send_replace(true);
@@ -532,8 +572,12 @@ impl SessionManager {
                 .map(SshConnection::from_inner)
                 .collect();
             let transfers: Vec<_> = registry.transfers.values().cloned().collect();
-            (connections, transfers)
+            let setups: Vec<_> = registry.setups.values().cloned().collect();
+            (connections, transfers, setups)
         };
+        for setup in &setups {
+            setup.task.abort();
+        }
         for transfer in &transfers {
             transfer.cancel();
         }
@@ -542,6 +586,77 @@ impl SessionManager {
         }
         for transfer in transfers {
             transfer.wait().await;
+        }
+        for mut setup in setups {
+            let _ = setup.finished.wait_for(|finished| *finished).await;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SetupHandle {
+    task: AbortHandle,
+    finished: watch::Receiver<bool>,
+}
+
+struct SetupWaiter {
+    setup: SetupHandle,
+    result: oneshot::Receiver<Result<SshConnection, SessionError>>,
+}
+
+impl Drop for SetupWaiter {
+    fn drop(&mut self) {
+        self.setup.task.abort();
+    }
+}
+
+struct SetupMonitor {
+    id: Id,
+    owner: Weak<ManagerInner>,
+    task: AbortHandle,
+    finished: watch::Sender<bool>,
+    result: Option<oneshot::Sender<Result<SshConnection, SessionError>>>,
+}
+
+impl SetupMonitor {
+    fn finish(mut self, result: Result<Result<SshConnection, SshError>, JoinError>) {
+        let result = match result {
+            Ok(Ok(connection)) => {
+                // Register before handing the lease to a possibly parked caller,
+                // so shutdown can close even an unread successful setup result.
+                if let Some(owner) = self.owner.upgrade() {
+                    let mut registry = locked(&owner.registry);
+                    if registry.closed {
+                        connection.close_now();
+                        Err(SessionError::ShuttingDown)
+                    } else {
+                        registry.prune();
+                        registry
+                            .connections
+                            .insert(connection.id(), connection.downgrade());
+                        Ok(connection)
+                    }
+                } else {
+                    connection.close_now();
+                    Err(SessionError::ShuttingDown)
+                }
+            }
+            Ok(Err(error)) => Err(error.into()),
+            Err(error) if error.is_cancelled() => Err(SessionError::ShuttingDown),
+            Err(error) => Err(SshError::Task(error).into()),
+        };
+        if let Some(sender) = self.result.take() {
+            let _ = sender.send(result);
+        }
+    }
+}
+
+impl Drop for SetupMonitor {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.finished.send_replace(true);
+        if let Some(owner) = self.owner.upgrade() {
+            locked(&owner.registry).setups.remove(&self.id);
         }
     }
 }

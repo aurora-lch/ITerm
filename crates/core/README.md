@@ -104,6 +104,11 @@ required. Typed `ConnectionId`, `TerminalId` and `TransferId` identify resources
   and SFTP work continue. Retained writer clones do not keep closed channels alive.
   Dropping a UI view alone need not close a terminal: its owner can retain the
   `TerminalSession` in a reader task. `close_terminal(id)` explicitly closes it.
+- A per-terminal reader task drains the SSH channel independently of event
+  consumers, preserving ordered events in a 1 MiB buffer including event overhead.
+  If a consumer falls behind that limit, core reports `TerminalOutputLimit`,
+  fails/closes only that terminal and preserves the already buffered prefix.
+  Sibling terminal and SFTP channels continue; memory never grows without bound.
 - `connection`, `writer`, `connections`, `terminals` and `transfers` provide core
   lookup/snapshots without UI types. Lists contain registered live resources;
   terminal and transfer lists contain only active entries. Connection, terminal
@@ -112,8 +117,10 @@ required. Typed `ConnectionId`, `TerminalId` and `TransferId` identify resources
 - `disconnect(connection_id)` closes every channel on that transport. Connection
   loss reports failure and never reconnects, replays commands or retries files.
   A later explicit `connect` may create a new connection.
-- `shutdown().await` rejects new work, cancels background transfers, closes all
-  managed transports and waits for transfer workers to finish. The last manager
+- `shutdown().await` rejects new work, cancels pending connection setup and
+  background transfers, closes all managed transports and waits for their workers
+  to finish. It can close a pending setup even when its caller stops polling.
+  The last manager
   drop also requests cancellation and synchronously closes TCP, even if external
   connection handles remain. Keep the runtime alive for asynchronous cleanup.
   Sessions live only inside this application process; there is no daemon.
@@ -281,6 +288,10 @@ uploading/downloading them does **not** require a local SFTP server.
   `TerminalSession::close(self)` ends only that terminal. Keep its owner alive
   while using its writer. The legacy `SshSession::disconnect(self)` still consumes
   the combined owner and closes the entire transport.
+- Terminal close releases its lease and wakes local readers immediately. Its
+  channel-close request is owned asynchronous cleanup; cancelling the caller or
+  exceeding the five-second wait does not abandon an unqueued request. That
+  cleanup retains no connection lease and ends when sent or the transport closes.
 
 ## Verification
 
