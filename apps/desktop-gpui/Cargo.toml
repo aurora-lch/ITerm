@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = "=0.10.0"
+terminal-alacritty = { path = "../../crates/terminal-alacritty" }
