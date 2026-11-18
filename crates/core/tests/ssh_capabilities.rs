@@ -218,7 +218,13 @@ async fn trust_file_is_rechecked_after_user_confirmation() {
         _ = handler.entered.notified() => {},
         result = &mut connecting => panic!("setup ended before confirmation: {result:?}"),
     }
-    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let other = PrivateKey::random(
+        &mut rand::rng(),
+        Algorithm::Ecdsa {
+            curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+        },
+    )
+    .unwrap();
     let contents = format!(
         "[127.0.0.1]:{} {}\n",
         config.port,
@@ -299,6 +305,7 @@ async fn missing_confirmation_handler_and_persistence_errors_stop_before_authent
 struct Relay {
     port: u16,
     pause: Arc<Notify>,
+    paused: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -307,8 +314,10 @@ impl Relay {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let relay_port = listener.local_addr().unwrap().port();
         let pause = Arc::new(Notify::new());
+        let paused = Arc::new(Notify::new());
         let task = tokio::spawn({
             let pause = pause.clone();
+            let paused = paused.clone();
             async move {
                 let (mut client, _) = listener.accept().await.unwrap();
                 let mut upstream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -316,6 +325,7 @@ impl Relay {
                     _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => return,
                     _ = pause.notified() => {},
                 }
+                paused.notify_one();
                 // Keep TCP open while discarding neither side: simulate a route
                 // that silently stops delivering packets, rather than EOF.
                 std::future::pending::<()>().await;
@@ -325,9 +335,190 @@ impl Relay {
         Self {
             port: relay_port,
             pause,
+            paused,
             task,
         }
     }
+}
+
+#[tokio::test]
+async fn known_host_with_different_algorithm_or_tabs_is_never_first_use() {
+    for format in 0..4 {
+        let server = TestServer::start(Mode::Password).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("known_hosts");
+        let mut config = server.config();
+        let algorithm = if format == 0 {
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+            }
+        } else {
+            Algorithm::Ed25519
+        };
+        let key = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+        let host = match format {
+            2 => format!("[127.0.0.?]:{}", config.port),
+            3 => format!("![elsewhere]:{},[127.0.0.1]:{}", config.port, config.port),
+            _ => format!("[127.0.0.1]:{}", config.port),
+        };
+        let contents = format!(
+            "{host}{}{}\n",
+            if format == 1 { "\t" } else { " " },
+            key.public_key().to_openssh().unwrap()
+        );
+        std::fs::write(&path, &contents).unwrap();
+        config.host_key = HostKeyPolicy::ConfirmUnknown(path.clone());
+        let handler = Handler::new(HostKeyDecision::AcceptAndStore);
+        let result = SshConnection::connect_with_handler(config, password(), handler.clone()).await;
+        let expected = if format < 2 {
+            HostKeyRejection::Changed
+        } else {
+            HostKeyRejection::UnsupportedKnownHosts
+        };
+        assert!(
+            matches!(result, Err(SshError::HostKeyRejected { reason, .. }) if reason == expected)
+        );
+        server.wait_disconnected(1).await;
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(server.credentials.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_trust_accepts_tab_records_and_openssh_hashed_hostnames() {
+    for hashed in [false, true] {
+        let server = TestServer::start(Mode::Password).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("known_hosts");
+        let mut config = server.config();
+        let key = server.host_key.public_key().to_openssh().unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[127.0.0.1]:{}{}{}\n",
+                config.port,
+                if hashed { " " } else { "\t" },
+                if hashed { key } else { key.replace(' ', "\t") }
+            ),
+        )
+        .unwrap();
+        if hashed {
+            assert!(
+                std::process::Command::new("ssh-keygen")
+                    .args(["-q", "-H", "-f"])
+                    .arg(&path)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        config.host_key = HostKeyPolicy::KnownHosts(path);
+        SshConnection::connect(config, password())
+            .await
+            .unwrap()
+            .disconnect()
+            .await
+            .unwrap();
+        server.wait_disconnected(1).await;
+        assert_eq!(server.credentials.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trust_inspection_never_mixes_marker_and_key_snapshots() {
+    use std::io::Write;
+    let server = TestServer::start(Mode::Password).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("known_hosts");
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut config = server.config();
+    let replacement = format!(
+        "[127.0.0.1]:{} {}\n@revoked [127.0.0.1]:{} {}\n",
+        config.port,
+        server.host_key.public_key().to_openssh().unwrap(),
+        config.port,
+        server.host_key.public_key().to_openssh().unwrap()
+    );
+    let writer = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"# initial snapshot\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all(replacement.as_bytes())
+                .unwrap();
+        }
+    });
+    config.host_key = HostKeyPolicy::ConfirmUnknown(path);
+    let result = SshConnection::connect_with_handler(
+        config,
+        password(),
+        Handler::new(HostKeyDecision::AcceptOnce),
+    )
+    .await;
+    writer.join().unwrap();
+    assert!(matches!(
+        result,
+        Err(SshError::HostKeyRejected {
+            reason: HostKeyRejection::UnsupportedKnownHosts,
+            ..
+        })
+    ));
+    server.wait_disconnected(1).await;
+    assert_eq!(server.credentials.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn keepalive_also_ends_an_already_backpressured_transport_write() {
+    let server = TestServer::start_with_window(Mode::Password, 64 * 1024 * 1024).await;
+    let mut config = server.config();
+    let relay = Relay::start(config.port).await;
+    config.port = relay.port;
+    config.keepalive = Some(KeepaliveConfig {
+        interval: Duration::from_millis(40),
+        max_missed: 2,
+    });
+    let connection = SshConnection::connect(config, password()).await.unwrap();
+    let first = connection
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap();
+    let sibling = connection
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap();
+    relay.pause.notify_one();
+    timeout(DEADLINE, relay.paused.notified()).await.unwrap();
+    let writer = first.writer();
+    let writing = tokio::spawn(async move { writer.write(&vec![7; 32 * 1024 * 1024]).await });
+    let mut state = connection.subscribe();
+    timeout(
+        Duration::from_secs(2),
+        state.wait_for(|state| matches!(state, ConnectionState::Failed { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(timeout(DEADLINE, writing).await.unwrap().unwrap().is_err());
+    assert!(matches!(
+        sibling.writer().resize(Default::default()).await,
+        Err(SshError::Closed)
+    ));
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
 }
 
 impl Drop for Relay {

@@ -93,6 +93,10 @@ or sending credentials. `HostKeyRejected.reason` distinguishes these cases.
 `AcceptOnce` leaves the trust file untouched. `AcceptAndStore` rechecks it after
 confirmation and persists the actual handshake key before authentication. Core
 serializes its own file check/append operations and preserves existing entries;
+each inspection evaluates keys and marker rules from one file snapshot. A host
+with stored keys but no matching presented key is Changed even when the algorithm
+differs. Spaces/tabs and OpenSSH hashed hostnames are supported; files containing
+glob/negated host patterns are conservatively rejected alongside unsupported markers.
 this does not lock out external programs editing that file. File I/O runs on
 Tokio's blocking pool and explicitly reports write/flush errors. Cancellation
 closes TCP and drops pending interaction, although an already-started blocking
@@ -105,6 +109,10 @@ interval, max_missed })`; both values must be nonzero. The default is `None`.
 These settings drive russh's keepalive/no-response detection and participate in
 connection reuse identity. Incoming traffic counts as liveness. Failure uses the
 existing connection/channel failure path and never reconnects or restores a shell.
+Once authentication completes, a continuously blocked TCP write is also bounded by
+`interval * (max_missed + 1)` so socket backpressure cannot suspend keepalive
+failure detection indefinitely. Settings must represent this duration without
+overflow. This established-write bound does not shorten authentication interaction.
 
 Additional authentication methods:
 
@@ -126,7 +134,8 @@ Additional authentication methods:
   the next server-permitted method on the same connection. Transport, key-file
   and agent errors remain errors rather than silently falling back.
 
-Interactive authentication is bounded to 64 rounds, 64 prompts and 64 KiB of
+Interactive authentication is bounded to 64 rounds across the entire method list,
+64 prompts and 64 KiB of
 server text per round. The existing total `connect_timeout` includes time spent
 waiting for confirmation/answers; raise it when human interaction needs longer.
 Core never caches or logs answers. Passwords/passphrases remain redacted from
@@ -358,6 +367,7 @@ uploading/downloading them does **not** require a local SFTP server.
   containing marker entries such as `@revoked` or `@cert-authority` are rejected
   in full: russh's matcher does not enforce those markers. Use a marker-free
   trust file or an independently verified fingerprint instead.
+  Glob and negated hostname patterns are likewise rejected conservatively.
 - `HostKeyPolicy::Sha256Fingerprint(value)` requires the exact canonical
   `SHA256:…` public-key fingerprint. MD5 fingerprints and certificates are
   rejected. There is no accept-all policy.

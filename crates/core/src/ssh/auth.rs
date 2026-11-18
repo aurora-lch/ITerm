@@ -143,12 +143,12 @@ async fn keyboard(
     connection: &mut client::Handle<ClientHandler>,
     user: &str,
     handler: Option<&Arc<dyn ConnectionHandler>>,
+    rounds: &mut usize,
 ) -> Result<AuthResult, SshError> {
     let handler = handler.ok_or(SshError::InteractionRequired)?;
     let mut response = connection
         .authenticate_keyboard_interactive_start(user, None)
         .await?;
-    let mut rounds = 0;
     loop {
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(AuthResult::Success),
@@ -175,10 +175,10 @@ async fn keyboard(
                             .map(|prompt| prompt.prompt.len())
                             .sum::<usize>(),
                     );
-                if rounds >= 64 || prompts.len() > 64 || text > 64 * 1024 {
+                if *rounds >= 64 || prompts.len() > 64 || text > 64 * 1024 {
                     return Err(SshError::AuthenticationLimit);
                 }
-                rounds += 1;
+                *rounds += 1;
                 let expected = prompts.len();
                 let challenge = AuthenticationChallenge {
                     name,
@@ -269,6 +269,7 @@ pub(super) async fn authenticate(
         single => vec![single],
     };
     let mut remaining: Option<MethodSet> = None;
+    let mut interaction_rounds = 0;
     for method in methods {
         if remaining
             .as_ref()
@@ -291,7 +292,7 @@ pub(super) async fn authenticate(
                     .await?
             }
             Authentication::KeyboardInteractive { .. } => {
-                keyboard(connection, user, handler).await?
+                keyboard(connection, user, handler, &mut interaction_rounds).await?
             }
             Authentication::Agent {
                 socket,

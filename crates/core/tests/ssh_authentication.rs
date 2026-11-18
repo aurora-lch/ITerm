@@ -172,6 +172,21 @@ async fn empty_prompts_are_answered_and_unbounded_challenges_are_rejected() {
 }
 
 #[tokio::test]
+async fn interactive_round_budget_is_shared_across_partial_authentication_methods() {
+    let server = TestServer::start(Mode::PartialInteractive).await;
+    let handler = Handler::new(vec![Some(vec![]); 100]);
+    let result = SshConnection::connect_with_handler(
+        server.config(),
+        Authentication::Methods(vec![keyboard("one"), keyboard("two")]),
+        handler.clone(),
+    )
+    .await;
+    assert!(matches!(result, Err(SshError::AuthenticationLimit)));
+    assert_eq!(handler.challenges.lock().unwrap().len(), 64);
+    server.wait_disconnected(1).await;
+}
+
+#[tokio::test]
 async fn missing_cancelled_invalid_and_rejected_interactive_answers_close_setup() {
     for case in 0..4 {
         let server = TestServer::start(Mode::Interactive).await;
@@ -315,6 +330,10 @@ async fn interactive_setup_cancellation_and_deadline_drop_the_pending_handler() 
         let mut config = server.config();
         if expires {
             config.connect_timeout = Duration::from_millis(150);
+            config.keepalive = Some(iterm_core::ssh::KeepaliveConfig {
+                interval: Duration::from_millis(10),
+                max_missed: 1,
+            });
         }
         let mut connecting = Box::pin(SshConnection::connect_with_handler(
             config,

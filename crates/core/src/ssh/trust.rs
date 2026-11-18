@@ -5,7 +5,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use hmac::{Hmac, KeyInit, Mac};
+use russh::keys::ssh_key::known_hosts::HostPatterns;
 use russh::keys::{self, HashAlg, PublicKey, PublicKeyOrCertificate};
+use sha1::Sha1;
 
 use super::{ConnectionHandler, SshError, locked};
 
@@ -68,19 +71,67 @@ fn check_file(
         }
         Err(error) => return Err(error.into()),
     };
-    // russh's matcher does not implement revoked/CA marker semantics.
-    if contents
-        .lines()
-        .any(|line| line.trim_start().starts_with('@'))
-    {
-        return Ok(Trust::Rejected(HostKeyRejection::UnsupportedKnownHosts));
+    // Evaluate markers and keys from one snapshot, not two separately opened
+    // inodes. Normalize record whitespace while preserving hashed-host support.
+    let host = host.to_ascii_lowercase();
+    let endpoint = if port == 22 {
+        host
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let mut known_host = false;
+    let mut known_key = false;
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let hosts = fields.next().expect("nonempty line has a field");
+        if hosts.starts_with('@') {
+            return Ok(Trust::Rejected(HostKeyRejection::UnsupportedKnownHosts));
+        }
+        let patterns = hosts.parse::<HostPatterns>().map_err(keys::Error::from)?;
+        let matches = match patterns {
+            HostPatterns::Patterns(patterns) => {
+                // Unimplemented matching rules must never become first use.
+                if patterns
+                    .iter()
+                    .any(|pattern| pattern.contains(['*', '?', '!']))
+                {
+                    return Ok(Trust::Rejected(HostKeyRejection::UnsupportedKnownHosts));
+                }
+                patterns
+                    .iter()
+                    .any(|pattern| pattern.eq_ignore_ascii_case(&endpoint))
+            }
+            HostPatterns::HashedName { salt, hash } => {
+                let mac = Hmac::<Sha1>::new_from_slice(&salt)
+                    .map_err(|_| SshError::InvalidConfig("invalid known_hosts hash salt"))?;
+                mac.chain_update(endpoint.as_bytes())
+                    .verify_slice(&hash)
+                    .is_ok()
+            }
+        };
+        if matches {
+            let algorithm = fields
+                .next()
+                .ok_or(SshError::InvalidConfig("known_hosts entry has no key type"))?;
+            let encoded = fields.next().ok_or(SshError::InvalidConfig(
+                "known_hosts entry has no public key",
+            ))?;
+            let recorded = PublicKey::from_openssh(&format!("{algorithm} {encoded}"))
+                .map_err(keys::Error::from)?;
+            known_host = true;
+            known_key |= recorded.key_data() == key.key_data();
+        }
     }
-    match keys::check_known_hosts_path(host, port, key, path) {
-        Ok(true) => Ok(Trust::Known),
-        Ok(false) => Ok(Trust::Unknown),
-        Err(keys::Error::KeyChanged { .. }) => Ok(Trust::Rejected(HostKeyRejection::Changed)),
-        Err(error) => Err(error.into()),
-    }
+    Ok(if known_key {
+        Trust::Known
+    } else if known_host {
+        Trust::Rejected(HostKeyRejection::Changed)
+    } else {
+        Trust::Unknown
+    })
 }
 
 fn append_key(host: &str, port: u16, key: &PublicKey, path: &Path) -> Result<(), SshError> {

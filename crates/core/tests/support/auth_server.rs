@@ -33,6 +33,7 @@ pub enum Mode {
     EndlessPrompts,
     TooManyPrompts,
     TooMuchText,
+    PartialInteractive,
 }
 
 pub struct TestServer {
@@ -48,11 +49,16 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start(mode: Mode) -> Self {
+        Self::start_with_window(mode, 2_097_152).await
+    }
+
+    pub async fn start_with_window(mode: Mode, window_size: u32) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let config = Arc::new(server::Config {
+            window_size,
             keys: vec![host_key.clone()],
             methods: MethodSet::from(
                 &[
@@ -242,9 +248,29 @@ impl server::Handler for Handler {
                         | Mode::EndlessPrompts
                         | Mode::TooManyPrompts
                         | Mode::TooMuchText
+                        | Mode::PartialInteractive
                 ))
         {
             return Ok(Auth::reject());
+        }
+        if matches!(self.mode, Mode::PartialInteractive) {
+            if response.is_some() {
+                self.round += 1;
+                if self.round == 64 {
+                    self.round = 0;
+                    return Ok(Auth::Reject {
+                        proceed_with_methods: Some(MethodSet::from(
+                            &[MethodKind::KeyboardInteractive][..],
+                        )),
+                        partial_success: true,
+                    });
+                }
+            }
+            return Ok(Auth::Partial {
+                name: "partial".into(),
+                instructions: "continue".into(),
+                prompts: vec![].into(),
+            });
         }
         if matches!(
             self.mode,

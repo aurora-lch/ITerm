@@ -7,6 +7,7 @@ mod auth;
 mod interaction;
 pub use auth::Authentication;
 mod terminal;
+mod transport;
 mod trust;
 pub use crate::ids::{ConnectionId, TerminalId};
 pub use interaction::{
@@ -45,6 +46,28 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct KeepaliveConfig {
     pub interval: Duration,
     pub max_missed: usize,
+}
+
+impl KeepaliveConfig {
+    fn write_timeout(&self) -> Result<Duration, SshError> {
+        let invalid = || {
+            SshError::InvalidConfig(
+                "keepalive requires nonzero, representable interval and max_missed",
+            )
+        };
+        if self.interval.is_zero() || self.max_missed == 0 {
+            return Err(invalid());
+        }
+        let attempts = u32::try_from(self.max_missed)
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(invalid)?;
+        let timeout = self.interval.checked_mul(attempts).ok_or_else(invalid)?;
+        std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(invalid)?;
+        Ok(timeout)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -95,14 +118,8 @@ impl SshConfig {
         if self.connect_timeout.is_zero() {
             return Err(SshError::InvalidConfig("connect timeout must be nonzero"));
         }
-        if self
-            .keepalive
-            .as_ref()
-            .is_some_and(|keepalive| keepalive.interval.is_zero() || keepalive.max_missed == 0)
-        {
-            return Err(SshError::InvalidConfig(
-                "keepalive interval and max_missed must be nonzero",
-            ));
+        if let Some(keepalive) = &self.keepalive {
+            keepalive.write_timeout()?;
         }
         if let HostKeyPolicy::Sha256Fingerprint(expected) = &self.host_key {
             let fingerprint = expected
@@ -479,7 +496,17 @@ impl SshConnection {
             socket: socket.try_clone()?,
             signals: signals.clone(),
         };
-        let stream = TcpStream::from_std(socket)?;
+        let active = Arc::new(AtomicBool::new(false));
+        let write_timeout = config
+            .keepalive
+            .as_ref()
+            .map(KeepaliveConfig::write_timeout)
+            .transpose()?;
+        let stream = transport::EstablishedStream::new(
+            TcpStream::from_std(socket)?,
+            active.clone(),
+            write_timeout,
+        );
         let handler = ClientHandler {
             host: config.host,
             port: config.port,
@@ -501,6 +528,7 @@ impl SshConnection {
             interaction.as_ref(),
         )
         .await?;
+        active.store(true, Ordering::Release);
         signals.state.send_if_modified(|state| {
             if *state == ConnectionState::Connecting {
                 *state = ConnectionState::Connected;
