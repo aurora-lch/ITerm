@@ -4,7 +4,7 @@ mod support;
 use std::time::Duration;
 
 use iterm_core::{
-    sftp::{Overwrite, SftpOptions, download_file, upload_file},
+    sftp::{Overwrite, SftpError, SftpOptions, TransferError, download_file, upload_file},
     ssh::{SshError, SshSession, TerminalEvent},
 };
 use support::{Behavior, DEADLINE, TestServer};
@@ -145,17 +145,19 @@ async fn owner_shutdown_and_transport_loss_end_sftp_requests() {
             .await
             .unwrap();
         let mut pending = Box::pin(sftp.read("/hello.bin"));
-        assert!(
-            timeout(Duration::from_millis(20), pending.as_mut())
-                .await
-                .is_err()
-        );
+        timeout(DEADLINE, async {
+            tokio::select! {
+                result = pending.as_mut() => panic!("read finished before shutdown: {result:?}"),
+                _ = server.read_started.notified() => {},
+            }
+        })
+        .await
+        .unwrap();
         match shutdown {
             "drop" => drop(ssh),
             "disconnect" => ssh.disconnect().await.unwrap(),
             _ => {
                 server.break_transport();
-                drop(ssh);
             }
         }
         assert!(timeout(DEADLINE, pending).await.unwrap().is_err());
@@ -397,5 +399,175 @@ async fn rejected_remote_close_is_reported_after_download() {
         .await
         .is_err()
     );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_channel_acceptance_after_timeout_or_cancellation_is_closed() {
+    for cancel in [false, true] {
+        let mut server = TestServer::start(Behavior::DelayedOpen).await;
+        let mut ssh = server.connect().await;
+        let options = SftpOptions {
+            setup_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mut setup = Box::pin(ssh.open_sftp_with_options(options));
+        timeout(DEADLINE, async {
+            tokio::select! {
+                _ = setup.as_mut() => panic!("open completed before server accepted"),
+                _ = server.open_started.notified() => {},
+            }
+        })
+        .await
+        .unwrap();
+        if !cancel {
+            assert!(matches!(setup.as_mut().await, Err(SshError::Timeout)));
+        }
+        drop(setup);
+        server.allow_open.notify_one();
+        server.channel_closed().await;
+        terminal_roundtrip(&mut ssh).await;
+        terminal_roundtrip(&mut ssh).await;
+        ssh.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn zero_window_sftp_initialization_timeout_releases_channel() {
+    let mut server = TestServer::start(Behavior::ZeroWindow).await;
+    let mut ssh = server.connect().await;
+    let options = SftpOptions {
+        setup_timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ssh.open_sftp_with_options(options).await,
+        Err(SshError::Timeout)
+    ));
+    server.channel_closed().await;
+    ssh.writer().resize(Default::default()).await.unwrap();
+    assert_eq!(
+        timeout(DEADLINE, ssh.next_event()).await.unwrap().unwrap(),
+        Some(TerminalEvent::Data(b"resized".to_vec()))
+    );
+    ssh.writer().resize(Default::default()).await.unwrap();
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_transfer_with_pending_remote_open_retires_only_its_sftp_channel() {
+    let mut server = TestServer::start(Behavior::DelayedFileOpen).await;
+    let mut ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut transfer = Box::pin(download_file(
+        &sftp,
+        "/hello.bin",
+        dir.path().join("out"),
+        Overwrite::Deny,
+    ));
+    timeout(DEADLINE, async {
+        tokio::select! {
+            _ = transfer.as_mut() => panic!("OPEN completed before server replied"),
+            _ = server.file_open_started.notified() => {},
+        }
+    })
+    .await
+    .unwrap();
+    drop(transfer);
+    server.channel_closed().await;
+    server.allow_file_open.notify_one();
+    terminal_roundtrip(&mut ssh).await;
+    terminal_roundtrip(&mut ssh).await;
+    assert!(!dir.path().join("out").exists());
+    ssh.disconnect().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_upload_is_rejected_without_waiting_for_a_writer() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = timeout(
+        Duration::from_millis(200),
+        upload_file(&sftp, &fifo, "/hello.bin", Overwrite::Allow),
+    )
+    .await;
+    if result.is_err() {
+        // Unblock the old implementation's blocking-pool reader before failing.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+    }
+    assert!(result.expect("upload blocked opening a FIFO").is_err());
+    assert_eq!(
+        server.files.lock().unwrap().get("/hello.bin").unwrap(),
+        b"hello\0\xff\xfe"
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn regression_failed_first_remote_read_preserves_existing_local_file() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let sftp = ssh.open_sftp().await.unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    tokio::fs::write(output.path(), b"keep this local content")
+        .await
+        .unwrap();
+    assert!(
+        download_file(&sftp, "/directory", output.path(), Overwrite::Allow)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tokio::fs::read(output.path()).await.unwrap(),
+        b"keep this local content"
+    );
+    ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn regression_remote_open_timeout_retires_channel_without_dropping_ssh() {
+    let mut server = TestServer::start(Behavior::DelayedFileOpen).await;
+    let mut ssh = server.connect().await;
+    let sftp = ssh
+        .open_sftp_with_options(SftpOptions {
+            request_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut operation = Box::pin(download_file(
+        &sftp,
+        "/hello.bin",
+        dir.path().join("out"),
+        Overwrite::Deny,
+    ));
+    timeout(DEADLINE, async {
+        tokio::select! {
+            _ = operation.as_mut() => panic!("OPEN completed before server replied"),
+            _ = server.file_open_started.notified() => {},
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        timeout(DEADLINE, operation).await.unwrap(),
+        Err(TransferError::Sftp(SftpError::Timeout))
+    ));
+    server.channel_closed().await;
+    server.allow_file_open.notify_one();
+    terminal_roundtrip(&mut ssh).await;
     ssh.disconnect().await.unwrap();
 }

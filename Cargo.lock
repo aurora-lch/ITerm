@@ -1061,6 +1061,7 @@ dependencies = [
 name = "core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rand 0.10.4",
  "russh",
  "russh-sftp",

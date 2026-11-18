@@ -16,3 +16,6 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sy
 rand = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -105,9 +105,10 @@ async fn files(ssh: &SshSession) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`SftpSession`, `SftpError`, and `fs` are re-exported from russh-sftp, so callers
-can use its directory operations, metadata, rename/remove, and asynchronous
-remote file handles without a second client abstraction. `sftp.open(path)`
+`SftpSession` manages channel teardown and dereferences to russh-sftp's client;
+`SftpError`, `fs`, and `protocol` are re-exported. Callers can use the upstream directory
+operations, metadata, rename/remove, and asynchronous remote file handles.
+Keep both the SFTP and SSH owners alive while using those handles. `sftp.open(path)`
 returns a file implementing Tokio `AsyncRead`/`AsyncWrite`/`AsyncSeek`; writable
 opens require the appropriate upstream API, such as `sftp.create(path)`.
 
@@ -120,12 +121,21 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
 - Each call creates an independent channel. Closing/dropping an SFTP client, or
   cancelling/timing out its setup, does not disconnect the terminal or another
   SFTP channel. Cleanup is best-effort asynchronous work; keep the runtime alive
-  to let it finish. Close remote files explicitly before closing their client.
+  to let it finish. If channel acceptance is delayed, an owned waiter drains
+  and closes the late confirmation, or ends when the SSH transport closes.
+  Close remote files explicitly before closing their client.
+- Cancelling `upload_file`/`download_file`, or a remote OPEN timeout in either
+  helper, retires that SFTP channel to release potentially unreturned server file
+  handles. Open a fresh SFTP channel to continue; the SSH terminal and other
+  SFTP clients remain usable. Other concurrent work on the retired channel ends.
+  Direct calls to the upstream filesystem API inherit its cancellation limits:
+  if an OPEN/OPENDIR is abandoned, close that SFTP client before continuing.
 - Keep the SSH owner alive for every SFTP client and remote file. Dropping or
   disconnecting `SshSession` closes its transport and ends all channels.
 - `upload_file` and `download_file` stream with bounded buffers and return byte
   counts, including zero for empty files. Upload validates that its local source
-  is a regular file. Success requires remote CLOSE acknowledgement; downloads
+  is a regular file without blocking on Unix FIFOs. Downloads complete their
+  first remote read before touching local output. Success requires remote CLOSE acknowledgement; downloads
   also flush local writes. This is not a filesystem durability/fsync guarantee.
 - `Overwrite::Deny` uses exclusive creation at the destination. Replacing a file
   requires explicit `Overwrite::Allow` and truncates it. Native local and remote
@@ -135,7 +145,10 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
   retry, recursive transfer, progress queue or resume is implemented here.
   Applications can use the remote file streams for their own progress/cancel
   flow and apply a deadline to the entire transfer. `TransferError` retains the
-  local/stream I/O or remote open error without flattening it to a string.
+  local/stream I/O or remote open error as returned by the SDK. Remote OPEN
+  errors retain SFTP status codes; russh-sftp 3.0.1 can reduce rejected READ,
+  WRITE and CLOSE statuses to a message-only I/O error, including an empty
+  message. Those stream status codes cannot be recovered by this wrapper.
 
 Local files use Tokio's normal filesystem access. Browsing local files or
 uploading/downloading them does **not** require a local SFTP server.

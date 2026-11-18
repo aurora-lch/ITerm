@@ -13,7 +13,12 @@ use russh::{
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
 
 pub const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -27,11 +32,19 @@ pub enum Behavior {
     RejectWrite,
     RejectClose,
     SilentRead,
+    DelayedOpen,
+    ZeroWindow,
+    DelayedFileOpen,
 }
 
 pub struct TestServer {
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub closed: mpsc::UnboundedReceiver<ChannelId>,
+    pub open_started: Arc<Notify>,
+    pub allow_open: Arc<Notify>,
+    pub read_started: Arc<Notify>,
+    pub file_open_started: Arc<Notify>,
+    pub allow_file_open: Arc<Notify>,
     port: u16,
     key: PrivateKey,
     task: JoinHandle<()>,
@@ -51,9 +64,19 @@ impl TestServer {
             keys: vec![key.clone()],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
+            window_size: if matches!(behavior, Behavior::ZeroWindow) {
+                0
+            } else {
+                2_097_152
+            },
             ..Default::default()
         });
         let (tx, closed) = mpsc::unbounded_channel();
+        let open_started = Arc::new(Notify::new());
+        let allow_open = Arc::new(Notify::new());
+        let read_started = Arc::new(Notify::new());
+        let file_open_started = Arc::new(Notify::new());
+        let allow_file_open = Arc::new(Notify::new());
         let handler = SshHandler {
             files: files.clone(),
             behavior,
@@ -62,6 +85,11 @@ impl TestServer {
             closed: tx,
             ended: BTreeSet::new(),
             tasks: vec![],
+            open_started: open_started.clone(),
+            allow_open: allow_open.clone(),
+            read_started: read_started.clone(),
+            file_open_started: file_open_started.clone(),
+            allow_file_open: allow_file_open.clone(),
         };
         let transport = Arc::new(Mutex::new(None));
         let socket_copy = transport.clone();
@@ -81,6 +109,11 @@ impl TestServer {
             key,
             task,
             transport,
+            open_started,
+            allow_open,
+            read_started,
+            file_open_started,
+            allow_file_open,
         }
     }
 
@@ -135,6 +168,11 @@ struct SshHandler {
     closed: mpsc::UnboundedSender<ChannelId>,
     ended: BTreeSet<ChannelId>,
     tasks: Vec<JoinHandle<()>>,
+    open_started: Arc<Notify>,
+    allow_open: Arc<Notify>,
+    read_started: Arc<Notify>,
+    file_open_started: Arc<Notify>,
+    allow_file_open: Arc<Notify>,
 }
 
 impl Drop for SshHandler {
@@ -163,7 +201,16 @@ impl server::Handler for SshHandler {
         _: &mut Session,
     ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
-        reply.accept().await;
+        if matches!(self.behavior, Behavior::DelayedOpen) && self.terminal.is_some() {
+            self.open_started.notify_one();
+            let gate = self.allow_open.clone();
+            self.tasks.push(tokio::spawn(async move {
+                gate.notified().await;
+                reply.accept().await;
+            }));
+        } else {
+            reply.accept().await;
+        }
         Ok(())
     }
 
@@ -211,6 +258,9 @@ impl server::Handler for SshHandler {
                         behavior: self.behavior,
                         handles: BTreeMap::new(),
                         next: 0,
+                        read_started: self.read_started.clone(),
+                        file_open_started: self.file_open_started.clone(),
+                        allow_file_open: self.allow_file_open.clone(),
                     };
                     self.tasks.push(tokio::spawn(async move {
                         russh_sftp::server::run(stream, handler).await;
@@ -230,6 +280,19 @@ impl server::Handler for SshHandler {
         if Some(channel) == self.terminal {
             session.data(channel, bytes.to_vec())?;
         }
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.data(channel, b"resized".to_vec())?;
         Ok(())
     }
 
@@ -269,6 +332,9 @@ struct Protocol {
     behavior: Behavior,
     handles: BTreeMap<String, OpenHandle>,
     next: usize,
+    read_started: Arc<Notify>,
+    file_open_started: Arc<Notify>,
+    allow_file_open: Arc<Notify>,
 }
 
 fn attrs(size: usize) -> FileAttributes {
@@ -354,6 +420,10 @@ impl russh_sftp::server::Handler for Protocol {
         flags: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        // POSIX servers can accept a directory OPEN and reject its first READ.
+        if path == "/directory" {
+            return Ok(self.handle(id, path));
+        }
         {
             let mut files = self.files.lock().unwrap();
             if flags.contains(OpenFlags::EXCLUDE) && files.contains_key(&path) {
@@ -367,7 +437,12 @@ impl russh_sftp::server::Handler for Protocol {
                 contents.clear();
             }
         }
-        Ok(self.handle(id, path))
+        let handle = self.handle(id, path);
+        if matches!(self.behavior, Behavior::DelayedFileOpen) {
+            self.file_open_started.notify_one();
+            self.allow_file_open.notified().await;
+        }
+        Ok(handle)
     }
 
     async fn read(
@@ -378,6 +453,7 @@ impl russh_sftp::server::Handler for Protocol {
         len: u32,
     ) -> Result<Data, Self::Error> {
         if matches!(self.behavior, Behavior::SilentRead) {
+            self.read_started.notify_one();
             std::future::pending::<()>().await;
         }
         let handle = self.handles.get(&handle).ok_or(StatusCode::Failure)?;

@@ -20,7 +20,7 @@ use russh::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{Mutex, watch},
+    sync::{Mutex, oneshot, watch},
     time::timeout,
 };
 
@@ -383,7 +383,8 @@ impl TerminalWriter {
 /// One SSH connection and one PTY shell. Dropping this value closes the TCP
 /// connection immediately and invalidates all writer clones.
 pub struct SshSession {
-    connection: client::Handle<ClientHandler>,
+    connection: Arc<client::Handle<ClientHandler>>,
+    channel_open_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     _transport: TransportGuard,
     reader: ChannelReadHalf,
     writer: TerminalWriter,
@@ -488,7 +489,8 @@ impl SshSession {
         wait_success(&mut channel, "shell", &mut pending, &mut buffered).await?;
         let (reader, channel) = channel.split();
         Ok(Self {
-            connection,
+            connection: Arc::new(connection),
+            channel_open_tasks: std::sync::Mutex::new(Vec::new()),
             _transport: transport,
             reader,
             writer: TerminalWriter {
@@ -514,7 +516,8 @@ impl SshSession {
     }
 
     /// Like [`Self::open_sftp`], with bounded subsystem setup and request times.
-    /// Cancelling setup releases its channel while the Tokio runtime is alive.
+    /// Cancellation closes confirmed channels; late open confirmations are
+    /// drained and closed while the Tokio runtime is alive.
     pub async fn open_sftp_with_options(
         &self,
         options: crate::sftp::SftpOptions,
@@ -524,7 +527,28 @@ impl SshSession {
             return Err(SshError::Closed);
         }
         timeout(options.setup_timeout, async {
-            let channel = self.connection.channel_open_session().await?;
+            // russh ignores a late confirmation if its caller was cancelled.
+            // An owned waiter retains the receiver; the guarded reply closes
+            // the channel even if cancellation happens after oneshot delivery.
+            let connection = self.connection.clone();
+            let (sender, receiver) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let result = connection
+                    .channel_open_session()
+                    .await
+                    .map(crate::sftp::PendingChannel::new);
+                drop(connection);
+                let _ = sender.send(result);
+            });
+            {
+                let mut tasks = self
+                    .channel_open_tasks
+                    .lock()
+                    .expect("channel task lock poisoned");
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(task);
+            }
+            let channel = receiver.await.map_err(|_| SshError::Closed)??;
             crate::sftp::initialize(channel, options).await
         })
         .await
@@ -555,7 +579,7 @@ impl SshSession {
                 None => {
                     // Do not mark finished until the connection future resolves:
                     // cancelling this read must not swallow its transport error.
-                    let result = (&mut self.connection).await;
+                    let result = self.wait_connection().await;
                     self.finished = true;
                     self.writer.closed.send_replace(true);
                     result?;
@@ -578,7 +602,7 @@ impl SshSession {
                 .await?;
             // russh reports its local disconnect path as Error::Disconnect even
             // after successfully flushing our SSH disconnect packet.
-            match (&mut self.connection).await {
+            match self.wait_connection().await {
                 Ok(()) | Err(SshError::Ssh(russh::Error::Disconnect)) => Ok(()),
                 Err(error) => Err(error),
             }
@@ -586,6 +610,22 @@ impl SshSession {
         .await
         .map_err(|_| SshError::Timeout)??;
         Ok(())
+    }
+
+    /// Drain owned open waiters before polling the connection's join handle.
+    /// Await the handles in place so cancelling next_event preserves the wait.
+    async fn wait_connection(&mut self) -> Result<(), SshError> {
+        let tasks = self
+            .channel_open_tasks
+            .get_mut()
+            .expect("channel task lock poisoned");
+        while let Some(task) = tasks.last_mut() {
+            task.await?;
+            tasks.pop();
+        }
+        Arc::get_mut(&mut self.connection)
+            .expect("completed open tasks released the connection")
+            .await
     }
 }
 
