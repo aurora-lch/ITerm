@@ -141,8 +141,11 @@ struct ReuseKey {
 
 fn reuse_key(config: &mut SshConfig, auth: &mut Authentication) -> Result<ReuseKey, SshError> {
     config.validate()?;
-    if let HostKeyPolicy::KnownHosts(path) = &mut config.host_key {
-        *path = std::path::absolute(&*path)?;
+    match &mut config.host_key {
+        HostKeyPolicy::KnownHosts(path) | HostKeyPolicy::ConfirmUnknown(path) => {
+            *path = std::path::absolute(&*path)?
+        }
+        HostKeyPolicy::Sha256Fingerprint(_) => {}
     }
     let digest = |secret: &str| -> [u8; 32] { Sha256::digest(secret.as_bytes()).into() };
     let auth = match auth {

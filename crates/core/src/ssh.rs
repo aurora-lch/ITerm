@@ -3,10 +3,16 @@
 //! The application supplies the Tokio runtime. Terminal emulation and rendering
 //! stay outside core; all terminal events preserve ordered raw bytes.
 
+mod interaction;
 mod terminal;
+mod trust;
 pub use crate::ids::{ConnectionId, TerminalId};
+pub use interaction::{
+    AuthenticationChallenge, AuthenticationPrompt, ConnectionHandler, InteractionFuture,
+};
 pub(crate) use terminal::TerminalControl;
 pub use terminal::{TerminalSession, TerminalWriter};
+pub use trust::{HostKeyDecision, HostKeyPolicy, HostKeyPrompt, HostKeyRejection};
 
 use russh::{
     Channel, ChannelId, Disconnect, client,
@@ -32,17 +38,6 @@ use tokio::{
 
 const SETUP_OUTPUT_LIMIT: usize = 1024 * 1024;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Trust must be established out of band. No policy accepts arbitrary keys.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum HostKeyPolicy {
-    /// Require a matching entry in this OpenSSH known_hosts file, including port.
-    /// Unknown/changed keys and files containing marker entries (`@revoked`,
-    /// `@cert-authority`, etc.) fail; the file is never modified.
-    KnownHosts(PathBuf),
-    /// Require the exact OpenSSH `SHA256:…` fingerprint of the server public key.
-    Sha256Fingerprint(String),
-}
 
 /// Credentials for one authentication attempt. Debug output redacts secrets.
 pub enum Authentication {
@@ -200,7 +195,10 @@ pub enum SshError {
         host: String,
         port: u16,
         fingerprint: String,
+        reason: HostKeyRejection,
     },
+    #[error("SSH setup requires an interaction handler")]
+    InteractionRequired,
     #[error("SSH authentication rejected")]
     AuthenticationRejected,
     #[error("server rejected {0} request")]
@@ -230,6 +228,7 @@ struct ClientHandler {
     port: u16,
     policy: HostKeyPolicy,
     signals: Arc<ConnectionSignals>,
+    interaction: Option<Arc<dyn ConnectionHandler>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -239,46 +238,12 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let key = server_key.public_key();
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        // CA/principal/validity verification is not part of these trust policies.
-        let trusted = if server_key.certificate().is_some() {
-            false
-        } else {
-            match &self.policy {
-                HostKeyPolicy::Sha256Fingerprint(expected) => *expected == fingerprint,
-                HostKeyPolicy::KnownHosts(path) => {
-                    let (host, port, path) = (self.host.clone(), self.port, path.clone());
-                    match tokio::task::spawn_blocking(move || {
-                        // russh's known_hosts parser ignores OpenSSH markers,
-                        // including revoked keys. Fail closed on these files
-                        // rather than silently downgrading their trust policy.
-                        let contents = std::fs::read_to_string(&path)?;
-                        if contents
-                            .lines()
-                            .any(|line| line.trim_start().starts_with('@'))
-                        {
-                            return Ok(false);
-                        }
-                        keys::check_known_hosts_path(&host, port, &key, path)
-                    })
-                    .await?
-                    {
-                        Ok(trusted) => trusted,
-                        Err(keys::Error::KeyChanged { .. }) => false,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-        };
-        if !trusted {
-            return Err(SshError::HostKeyRejected {
-                host: self.host.clone(),
-                port: self.port,
-                fingerprint,
-            });
+        let mut state = self.signals.state.subscribe();
+        tokio::select! {
+            biased;
+            _ = state.wait_for(|state| !matches!(state, ConnectionState::Connecting | ConnectionState::Connected)) => Err(SshError::Closed),
+            result = trust::verify(&self.host, self.port, &self.policy, server_key, self.interaction.as_ref()) => result,
         }
-        Ok(true)
     }
 
     async fn disconnected(
@@ -457,13 +422,37 @@ impl fmt::Debug for SshConnection {
 impl SshConnection {
     /// Connect and authenticate without requesting a terminal or SFTP channel.
     pub async fn connect(config: SshConfig, auth: Authentication) -> Result<Self, SshError> {
-        config.validate()?;
-        timeout(config.connect_timeout, Self::connect_inner(config, auth))
-            .await
-            .map_err(|_| SshError::Timeout)?
+        Self::connect_options(config, auth, None).await
     }
 
-    async fn connect_inner(config: SshConfig, auth: Authentication) -> Result<Self, SshError> {
+    /// Connect with an application-owned asynchronous trust/authentication handler.
+    pub async fn connect_with_handler(
+        config: SshConfig,
+        auth: Authentication,
+        handler: Arc<dyn ConnectionHandler>,
+    ) -> Result<Self, SshError> {
+        Self::connect_options(config, auth, Some(handler)).await
+    }
+
+    async fn connect_options(
+        config: SshConfig,
+        auth: Authentication,
+        handler: Option<Arc<dyn ConnectionHandler>>,
+    ) -> Result<Self, SshError> {
+        config.validate()?;
+        timeout(
+            config.connect_timeout,
+            Self::connect_inner(config, auth, handler),
+        )
+        .await
+        .map_err(|_| SshError::Timeout)?
+    }
+
+    async fn connect_inner(
+        config: SshConfig,
+        auth: Authentication,
+        interaction: Option<Arc<dyn ConnectionHandler>>,
+    ) -> Result<Self, SshError> {
         let signals = Arc::new(ConnectionSignals {
             state: watch::channel(ConnectionState::Connecting).0,
             closing: AtomicBool::new(false),
@@ -481,6 +470,7 @@ impl SshConnection {
             port: config.port,
             policy: config.host_key,
             signals: signals.clone(),
+            interaction,
         };
         let mut connection =
             client::connect_stream(Arc::new(client::Config::default()), stream, handler).await?;
