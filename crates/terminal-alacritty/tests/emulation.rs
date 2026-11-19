@@ -1,6 +1,6 @@
 use terminal_alacritty::{
-    Cell, Color, CursorShape, Event, Flags, NamedColor, Scroll, TermMode, Terminal, TerminalSize,
-    point_to_viewport,
+    Cell, Color, CursorShape, Event, Flags, NamedColor, Scroll, SelectionType, Side, TermMode,
+    Terminal, TerminalSize, point_to_viewport,
 };
 
 fn terminal(columns: u16, rows: u16, history: usize) -> Terminal {
@@ -134,13 +134,142 @@ fn resize_changes_the_grid_without_discarding_short_output() {
 #[test]
 fn scrollback_limit_and_viewport_coordinates_are_preserved() {
     let mut terminal = terminal(8, 2, 2);
+    assert_eq!(terminal.history_size(), 0);
     terminal.feed(b"a\r\nb\r\nc\r\nd\r\ne");
+    assert_eq!(terminal.history_size(), 2);
     assert_eq!(lines(&terminal), ["d", "e"]);
     terminal.scroll_display(Scroll::Top);
     assert_eq!(terminal.content().display_offset, 2);
     assert_eq!(lines(&terminal), ["b", "c"]);
     terminal.scroll_display(Scroll::Bottom);
     assert_eq!(lines(&terminal), ["d", "e"]);
+}
+
+#[test]
+fn selection_anchors_follow_scrollback_as_the_viewport_and_output_move() {
+    let mut terminal = terminal(5, 2, 4);
+    terminal.feed(b"one\r\ntwo\r\nthree\r\nfour");
+    terminal.scroll_display(Scroll::Top);
+    terminal.start_selection(SelectionType::Simple, 0, 0, Side::Left);
+    terminal.scroll_display(Scroll::Delta(-1));
+    terminal.update_selection(usize::MAX, usize::MAX, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some("one\ntwo\nthree"));
+
+    terminal.feed(b"\r\nfive");
+    assert_eq!(terminal.content().display_offset, 2);
+    assert_eq!(terminal.selected_text().as_deref(), Some("one\ntwo\nthree"));
+    terminal.scroll_display(Scroll::Bottom);
+    assert_eq!(terminal.selected_text().as_deref(), Some("one\ntwo\nthree"));
+}
+
+#[test]
+fn reverse_selection_preserves_wide_and_combining_characters_at_cell_boundaries() {
+    let mut terminal = terminal(8, 1, 0);
+    terminal.feed("x界e\u{301}z".as_bytes());
+    terminal.start_selection(SelectionType::Simple, 0, 4, Side::Left);
+    assert!(terminal.selected_text().is_none());
+    terminal.update_selection(0, 2, Side::Left);
+    assert_eq!(terminal.selected_text().as_deref(), Some("界e\u{301}"));
+    assert!(terminal.content().selection.is_some());
+
+    terminal.clear_selection();
+    terminal.update_selection(0, 0, Side::Left);
+    assert!(terminal.selected_text().is_none());
+    assert!(terminal.content().selection.is_none());
+}
+
+#[test]
+fn multiline_selection_preserves_hard_newlines_and_joins_soft_wraps() {
+    let mut terminal = terminal(5, 3, 0);
+    terminal.feed(b"abcde12\r\nxy");
+    terminal.start_selection(SelectionType::Simple, 0, 1, Side::Left);
+    terminal.update_selection(2, 1, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some("bcde12\nxy"));
+}
+
+#[test]
+fn selecting_a_wrap_placeholder_copies_and_highlights_the_following_wide_glyph() {
+    for prefix in ["", "A\r\n"] {
+        let mut terminal = terminal(5, 3, 2);
+        terminal.feed(prefix.as_bytes());
+        terminal.feed("abcd界\u{301}".as_bytes());
+        let row = usize::from(!prefix.is_empty());
+        terminal.start_selection(SelectionType::Simple, row, 0, Side::Left);
+        terminal.update_selection(row, 4, Side::Right);
+        assert_eq!(terminal.selected_text().as_deref(), Some("abcd界\u{301}"));
+        let content = terminal.content();
+        let end =
+            point_to_viewport(content.display_offset, content.selection.unwrap().end).unwrap();
+        assert_eq!(end.line, row + 1);
+
+        terminal.feed(b"\r\nnext\r\nlast");
+        terminal.scroll_display(Scroll::Top);
+        assert_eq!(terminal.selected_text().as_deref(), Some("abcd界\u{301}"));
+    }
+}
+
+#[test]
+fn a_wrap_placeholder_with_a_missing_glyph_never_copies_an_unrelated_cell() {
+    let mut terminal = terminal(5, 2, 0);
+    terminal.feed("abcd界".as_bytes());
+    // Erasing the glyph leaves the placeholder in the preceding row.
+    terminal.feed(b"\x1b[2;1H\x1b[2Kx");
+    assert!(
+        cell(&terminal, 0, 4)
+            .flags
+            .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+    );
+    terminal.start_selection(SelectionType::Simple, 0, 0, Side::Left);
+    terminal.update_selection(0, 4, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some("abcd"));
+
+    // Scrolling down can leave the placeholder on the very last grid row.
+    terminal.feed(b"\x1b[T");
+    assert!(
+        cell(&terminal, 1, 4)
+            .flags
+            .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+    );
+    terminal.start_selection(SelectionType::Simple, 1, 0, Side::Left);
+    terminal.update_selection(1, 4, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some("abcd"));
+}
+
+#[test]
+fn copying_across_a_row_with_an_orphan_wide_spacer_preserves_its_remaining_text() {
+    let mut terminal = terminal(5, 3, 0);
+    terminal.feed("a\r\n界b\r\nc\x1b[2;1H\x1b[P".as_bytes());
+    assert_eq!(terminal.content().cursor.point.column.0, 0);
+    assert!(
+        cell(&terminal, 1, 0)
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+    );
+    terminal.start_selection(SelectionType::Simple, 0, 0, Side::Left);
+    terminal.update_selection(2, 0, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some("a\nb\nc"));
+    terminal.start_selection(SelectionType::Simple, 1, 0, Side::Left);
+    terminal.update_selection(1, 0, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some(""));
+}
+
+#[test]
+fn copying_preserves_a_wrap_marker_shifted_by_a_terminal_edit() {
+    let mut terminal = terminal(5, 2, 0);
+    terminal.feed(b"abcde12\x1b[1;1H\x1b[P");
+    terminal.start_selection(SelectionType::Simple, 0, 0, Side::Left);
+    terminal.update_selection(1, 1, Side::Right);
+    assert_eq!(terminal.selected_text().as_deref(), Some("bcde12"));
+}
+
+#[test]
+fn semantic_and_line_selections_expand_across_soft_wraps() {
+    let mut terminal = terminal(5, 3, 0);
+    terminal.feed(b"aa words\r\nlast");
+    terminal.start_selection(SelectionType::Semantic, 1, 0, Side::Left);
+    assert_eq!(terminal.selected_text().as_deref(), Some("words"));
+    terminal.start_selection(SelectionType::Lines, 1, 0, Side::Left);
+    assert_eq!(terminal.selected_text().as_deref(), Some("aa words\n"));
 }
 
 #[test]

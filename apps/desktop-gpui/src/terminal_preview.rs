@@ -7,6 +7,7 @@ use terminal_alacritty::{
 const FOREGROUND: u32 = 0xe4e7ef;
 const BACKGROUND: u32 = 0x15181e;
 const CURSOR: u32 = 0xa5b4fc;
+const SELECTION_BACKGROUND: u32 = 0x394e70;
 #[derive(Clone, Copy)]
 pub struct CellMetrics {
     pub width: f32,
@@ -109,6 +110,12 @@ fn project_cells(terminal: &Terminal) -> Vec<Vec<DisplayCell>> {
         }
         if indexed.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut foreground, &mut background);
+        }
+        if content.selection.is_some_and(|range| {
+            range.contains_cell(indexed, content.cursor.point, content.cursor.shape)
+        }) {
+            background = SELECTION_BACKGROUND;
+            foreground = 0xffffff;
         }
         let cursor = (indexed.point == content.cursor.point
             && content.cursor.shape != CursorShape::Hidden)
@@ -356,6 +363,30 @@ mod tests {
         assert_eq!(rows[0][0].foreground, 0x8aadf4);
         assert_eq!(rows[0][0].background, 0x123456);
         assert_eq!(rows[0][1].text, "");
+    }
+
+    #[test]
+    fn selection_highlights_wide_glyphs_spaces_and_visible_history() {
+        use terminal_alacritty::{SelectionType, Side};
+        let mut terminal = Terminal::new(
+            TerminalSize {
+                columns: 8,
+                rows: 2,
+            },
+            4,
+        )
+        .unwrap();
+        terminal.feed("a界 b\r\nnext\r\nlast".as_bytes());
+        terminal.scroll_display(Scroll::Top);
+        terminal.start_selection(SelectionType::Simple, 0, 2, Side::Left);
+        terminal.update_selection(0, 3, Side::Right);
+        let rows = project_cells(&terminal);
+        assert_eq!(rows[0][1].text, "界");
+        assert_eq!(rows[0][1].columns, 2);
+        assert_eq!(rows[0][1].background, super::SELECTION_BACKGROUND);
+        assert_eq!(rows[0][2].background, super::SELECTION_BACKGROUND);
+        assert_eq!(rows[0][3].background, super::BACKGROUND);
+        assert_eq!(rows[1][0].background, super::BACKGROUND);
     }
 
     #[test]

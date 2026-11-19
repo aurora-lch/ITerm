@@ -12,7 +12,7 @@ use tokio::runtime::{Builder, Handle};
 
 use crate::{
     connection_dialog::{ConnectionDialog, DialogEvent},
-    terminal_view::{Notice, Paste, SendBacktab, SendTab, TerminalView},
+    terminal_view::{CopySelection, Notice, Paste, SendBacktab, SendTab, TerminalView},
 };
 
 actions!(desktop, [Quit, CloseWindow, NewConnection]);
@@ -24,6 +24,7 @@ pub(crate) fn init_app(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-n", NewConnection, None),
+        KeyBinding::new("cmd-c", CopySelection, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         KeyBinding::new("tab", SendTab, Some("Terminal")),
         KeyBinding::new("shift-tab", SendBacktab, Some("Terminal")),
