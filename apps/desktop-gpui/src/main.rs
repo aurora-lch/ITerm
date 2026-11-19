@@ -1,5 +1,10 @@
 mod app;
+mod connection;
+mod connection_dialog;
+mod input;
+mod session;
 mod terminal_preview;
+mod terminal_view;
 
 use std::process::ExitCode;
 
