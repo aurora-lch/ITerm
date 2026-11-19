@@ -1,21 +1,26 @@
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{App, Div, FontWeight, div, prelude::*, px, rgb};
 use terminal_alacritty::{
-    Color, Colors, CursorShape, Flags, NamedColor, Rgb, Terminal, TerminalSize, point_to_viewport,
+    Color, Colors, CursorShape, Flags, NamedColor, Rgb, Terminal, point_to_viewport,
 };
 
 const FOREGROUND: u32 = 0xe4e7ef;
 const BACKGROUND: u32 = 0x15181e;
 const CURSOR: u32 = 0xa5b4fc;
-const CELL_WIDTH: f32 = 8.4;
-const CELL_HEIGHT: f32 = 20.;
+#[derive(Clone, Copy)]
+pub struct CellMetrics {
+    pub width: f32,
+    pub height: f32,
+}
 const ANSI_COLORS: [u32; 16] = [
     0x24273a, 0xed8796, 0xa6da95, 0xeed49f, 0x8aadf4, 0xc6a0f6, 0x8bd5ca, 0xcad3f5, 0x6e738d,
     0xf5a9b8, 0xb8e6a7, 0xf5e0b5, 0xa6bff7, 0xd4b8fa, 0xa5e3d9, 0xffffff,
 ];
 
 /// Sample bytes exercise the same feed API used by a future PTY/SSH consumer.
+#[cfg(test)]
 pub(super) fn demo_terminal() -> Terminal {
+    use terminal_alacritty::TerminalSize;
     let mut terminal = Terminal::new(
         TerminalSize {
             columns: 80,
@@ -169,27 +174,51 @@ fn resolve_color(color: Color, colors: &Colors) -> u32 {
     }
 }
 
-pub(super) fn render_grid(terminal: &Terminal, cx: &App) -> Div {
+pub(super) fn query_color(index: usize, colors: &Colors) -> Rgb {
+    let color = if index <= 255 {
+        resolve_color(Color::Indexed(index as u8), colors)
+    } else if index == NamedColor::Background as usize {
+        resolve_color(Color::Named(NamedColor::Background), colors)
+    } else if index == NamedColor::Cursor as usize {
+        resolve_color(Color::Named(NamedColor::Cursor), colors)
+    } else {
+        resolve_color(Color::Named(NamedColor::Foreground), colors)
+    };
+    Rgb {
+        r: (color >> 16) as u8,
+        g: (color >> 8) as u8,
+        b: color as u8,
+    }
+}
+
+pub(super) fn render_grid(terminal: &Terminal, metrics: CellMetrics, cx: &App) -> Div {
     let rows = project_cells(terminal);
-    div().p_6().child(
-        div().id("terminal-grid-scroll").overflow_x_scroll().child(
+    div().absolute().top_0().left_0().child(
+        div().child(
             div()
-                .w(px(CELL_WIDTH * f32::from(terminal.size().columns)))
+                .w(px(metrics.width * f32::from(terminal.size().columns)))
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(px(14.))
-                .line_height(px(CELL_HEIGHT))
+                .line_height(px(metrics.height))
                 .children(rows.into_iter().map(|row| {
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(CELL_HEIGHT))
-                        .children(row.into_iter().map(render_cell))
+                    div().relative().w_full().h(px(metrics.height)).children(
+                        row.into_iter()
+                            .filter(|cell| {
+                                cell.cursor.is_some()
+                                    || cell.background != BACKGROUND
+                                    || !cell.text.trim().is_empty()
+                                    || cell
+                                        .flags
+                                        .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+                            })
+                            .map(move |cell| render_cell(cell, metrics)),
+                    )
                 })),
         ),
     )
 }
 
-fn render_cell(cell: DisplayCell) -> Div {
+fn render_cell(cell: DisplayCell, metrics: CellMetrics) -> Div {
     let (foreground, background) = if cell.cursor == Some(CursorShape::Block) {
         (cell.background, cell.cursor_color)
     } else {
@@ -197,9 +226,9 @@ fn render_cell(cell: DisplayCell) -> Div {
     };
     let mut element = div()
         .absolute()
-        .left(px(CELL_WIDTH * cell.column as f32))
-        .w(px(CELL_WIDTH * f32::from(cell.columns)))
-        .h(px(CELL_HEIGHT))
+        .left(px(metrics.width * cell.column as f32))
+        .w(px(metrics.width * f32::from(cell.columns)))
+        .h(px(metrics.height))
         .flex_shrink_0()
         .overflow_hidden()
         .whitespace_nowrap()

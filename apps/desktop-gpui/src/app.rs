@@ -1,292 +1,306 @@
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::{
-    Theme, ThemeMode,
-    accordion::Accordion,
-    button::{Button, ButtonVariants},
-};
+use std::{cell::Cell, time::Duration};
+
 use gpui_kit::{
-    App, Context, Div, FocusHandle, KeyBinding, Menu, MenuItem, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    App, Context, Entity, KeyBinding, Menu, MenuItem, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions,
+    component::{ActiveTheme, Theme, ThemeMode, WindowExt},
+    div,
+    prelude::*,
+    px, size,
 };
-use terminal_alacritty::Terminal;
+use tokio::runtime::{Builder, Handle};
 
-use crate::terminal_preview::{demo_terminal, render_grid};
+use crate::{
+    connection_dialog::{ConnectionDialog, DialogEvent},
+    terminal_view::{Notice, Paste, SendBacktab, SendTab, TerminalView},
+};
 
-actions!(desktop, [Quit, CloseWindow]);
+actions!(desktop, [Quit, CloseWindow, NewConnection]);
 
-const BACKGROUND: u32 = 0x111318;
-const PANEL: u32 = 0x191c23;
-const BORDER: u32 = 0x2a2e38;
-const TEXT: u32 = 0xe4e7ef;
-const MUTED: u32 = 0x9098aa;
-const ACCENT: u32 = 0xa5b4fc;
-const GREEN: u32 = 0x91d7b0;
+pub(crate) fn init_app(cx: &mut App) {
+    gpui_kit::init(cx);
+    Theme::change(ThemeMode::Dark, None, cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-n", NewConnection, None),
+        KeyBinding::new("cmd-v", Paste, Some("Terminal")),
+        KeyBinding::new("tab", SendTab, Some("Terminal")),
+        KeyBinding::new("shift-tab", SendBacktab, Some("Terminal")),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(window) = cx.active_window() {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+    });
+    cx.set_menus(vec![Menu {
+        name: "ITerm".into(),
+        disabled: false,
+        items: vec![
+            MenuItem::action("New Connection…", NewConnection),
+            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::separator(),
+            MenuItem::action("Quit ITerm", Quit),
+        ],
+    }]);
+}
 
 pub fn run() {
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start SSH runtime");
+    let handle = runtime.handle().clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
-            gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-w", CloseWindow, None),
-            ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus(vec![Menu {
-                name: "ITerm".into(),
-                disabled: false,
-                items: vec![
-                    MenuItem::action("Close Window", CloseWindow),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit ITerm", Quit),
-                ],
-            }]);
+        .run(move |cx: &mut App| {
+            init_app(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
             })
             .detach();
-
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
-                    window_min_size: Some(size(px(800.), px(560.))),
+                    window_min_size: Some(size(px(640.), px(480.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("ITerm — GPUI Kit Demo".into()),
+                        title: Some("ITerm — SSH".into()),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| Desktop::new(window, cx)),
+                |window, cx| cx.new(|cx| Desktop::new(handle.clone(), window, cx)),
             )
-            .expect("failed to open the ITerm window");
-
+            .expect("failed to open ITerm window");
             cx.activate(true);
         });
+    // Window release cancels its bridge; let managed shutdown finish before
+    // retiring Tokio. Never block the UI thread on network operations.
+    runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
 struct Desktop {
-    focus: FocusHandle,
-    open_sections: Vec<usize>,
-    terminal: Terminal,
+    terminal: Entity<TerminalView>,
+    form: Option<Entity<ConnectionDialog>>,
+    _terminal_subscription: Subscription,
+    _form_subscription: Option<Subscription>,
 }
 
 impl Desktop {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
+    fn new(runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let terminal = cx.new(|cx| TerminalView::new(runtime, cx));
+        terminal.read(cx).focus.clone().focus(window, cx);
+        let subscription = cx.subscribe_in(
+            &terminal,
+            window,
+            |this, terminal, notice, window, cx| match notice {
+                Notice::Connected => {
+                    if this.form.is_some() {
+                        let focus = terminal.read(cx).focus.clone();
+                        this.dismiss_connection(window, cx);
+                        window.defer(cx, move |window, cx| {
+                            focus.focus(window, cx);
+                        });
+                    }
+                }
+                Notice::Failed(error) => {
+                    if let Some(form) = &this.form {
+                        form.update(cx, |form, cx| {
+                            form.busy = false;
+                            form.error = Some(error.clone());
+                            cx.notify();
+                        });
+                    }
+                }
+                Notice::Ended => {
+                    if let Some(form) = &this.form {
+                        form.update(cx, |form, cx| {
+                            form.busy = false;
+                            cx.notify();
+                        });
+                    }
+                }
+            },
+        );
+        cx.defer_in(window, |this, window, cx| this.open_connection(window, cx));
         Self {
-            focus,
-            open_sections: vec![0],
-            terminal: demo_terminal(),
+            terminal,
+            form: None,
+            _terminal_subscription: subscription,
+            _form_subscription: None,
         }
+    }
+
+    fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let form = cx.new(|cx| ConnectionDialog::new(window, cx));
+        self._form_subscription = Some(cx.subscribe_in(
+            &form,
+            window,
+            |this, form, event: &DialogEvent, window, cx| {
+                if matches!(event, DialogEvent::Cancel) {
+                    this.dismiss_connection(window, cx);
+                    return;
+                }
+                let request = form.update(cx, |form, _| form.request.take());
+                if let Some(request) = request {
+                    window.set_window_title(&format!(
+                        "ITerm — {}@{}:{}",
+                        request.config.username, request.config.host, request.config.port
+                    ));
+                    this.terminal
+                        .update(cx, |terminal, cx| terminal.connect(request, window, cx));
+                }
+            },
+        ));
+        self.form = Some(form.clone());
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                form.update(cx, |form, cx| form.focus(window, cx));
+            }
+            let confirm_form = form.clone();
+            let cancel_form = form.clone();
+            dialog
+                .title("Connect to SSH")
+                .centered()
+                .width(px(480.))
+                .overlay_closable(false)
+                .child(form.clone())
+                .on_ok(move |_, window, cx| {
+                    confirm_form.update(cx, |form, cx| form.submit(window, cx));
+                    false
+                })
+                .on_cancel(move |_, _, cx| {
+                    cancel_form.update(cx, |_, cx| cx.emit(DialogEvent::Cancel));
+                    false
+                })
+        });
+    }
+
+    fn dismiss_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.form.take() {
+            form.update(cx, |form, cx| form.clear_password(window, cx));
+        }
+        self._form_subscription = None;
+        self.terminal.update(cx, |terminal, cx| {
+            if terminal.connecting {
+                terminal.disconnect(cx);
+            }
+        });
+        window.defer(cx, |window, cx| window.close_dialog(cx));
     }
 }
 
 impl Render for Desktop {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .track_focus(&self.focus)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .font_family(_cx.theme().font_family.clone())
-            .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(sidebar())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .h(px(56.))
-                                    .px_6()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(rgb(BORDER))
-                                    .child("Terminal")
-                                    .child(Button::new("reset-sections").label("Reset sections").ghost().on_click(_cx.listener(|this, _, _, cx| { this.open_sections = vec![0]; cx.notify(); }))),
-                            )
-                            .child(
-                                div()
-                                    .id("workspace")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .p_8()
-                                    .child(label("WORKSPACE / LOCAL", MUTED))
-                                    .child(
-                                        div()
-                                            .mt_4()
-                                            .text_3xl()
-                                            .child("Your next command starts here."),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_3()
-                                            .text_color(rgb(MUTED))
-                                            .child("A quiet space for your terminal. Built with Rust and GPUI Kit."),
-                                    )
-                                    .child(terminal_preview(&self.terminal, _cx))
-                                    .child(accordion(&self.open_sections, _cx))
-                                    .child(
-                                        div()
-                                            .mt_5()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child("ANSI output preview · Live shell sessions are coming later."),
-                                    ),
-                            ),
-                    ),
+            .font_family(cx.theme().font_family.clone())
+            .on_action(
+                cx.listener(|this, _: &NewConnection, window, cx| this.open_connection(window, cx)),
             )
-            .child(
-                div()
-                    .h_8()
-                    .flex_shrink_0()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(label("●  GPUI Kit renderer", GREEN))
-                    .child("UTF-8    /    macOS    /    v0.1.0"),
-            )
+            .child(self.terminal.clone())
     }
 }
 
-fn sidebar() -> Div {
-    div()
-        .w_56()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .p_5()
-        .bg(rgb(PANEL))
-        .border_r_1()
-        .border_color(rgb(BORDER))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .size_9()
-                        .rounded_lg()
-                        .bg(rgb(0x30364f))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(rgb(ACCENT))
-                        .child(">_"),
-                )
-                .child(div().text_lg().child("ITerm")),
-        )
-        .child(div().mt_8().child(label("WORKSPACE", MUTED)))
-        .child(
-            div()
-                .id("local-terminal")
-                .on_click(|_, _, _| {
-                    println!("Selected the local terminal demo");
-                })
-                .mt_3()
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(0x282d40))
-                .text_color(rgb(ACCENT))
-                .cursor_pointer()
-                .child("⌘  Local terminal"),
-        )
-        .child(div().mt_8().child(label("SESSIONS", MUTED)))
-        .child(div().mt_4().child("●  zsh"))
-        .child(div().mt_2().pl_4().child(label("~/Developer/ITerm", MUTED)))
-        .child(div().flex_1())
-        .child(label("NATIVE BY DESIGN", MUTED))
-        .child(
-            div()
-                .mt_2()
-                .text_color(rgb(MUTED))
-                .child("One window. A fresh start."),
-        )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, test::TestWindowExt};
 
-fn terminal_preview(terminal: &Terminal, cx: &mut Context<Desktop>) -> Div {
-    div()
-        .mt_8()
-        .rounded_xl()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(0x15181e))
-        .overflow_hidden()
-        .child(
-            div()
-                .h_11()
-                .px_5()
-                .flex()
-                .items_center()
-                .justify_between()
-                .bg(rgb(PANEL))
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .child(label("~/Developer/ITerm", MUTED))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(badge("ANSI · DEMO"))
-                        .child(
-                            Button::new("replay-output")
-                                .label("Replay output")
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.terminal = demo_terminal();
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .child(render_grid(terminal, cx))
-}
+    #[gpui_kit::test]
+    fn command_w_closes_the_window_while_a_dialog_is_focused(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.update(init_app);
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Desktop::new(runtime.handle().clone(), window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.press("cmd-w", cx);
+            })
+            .unwrap();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
 
-fn label(text: &'static str, color: u32) -> Div {
-    div().text_xs().text_color(rgb(color)).child(text)
-}
+    #[gpui_kit::test]
+    fn cancel_button_dismisses_dialog_and_cancels_pending_connection(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.update(gpui_kit::init);
+        let (window, desktop) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Desktop::new(runtime.handle().clone(), window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                // The cancel path must also tear down a pending attempt, even if
+                // the window's programmatic close API does not invoke on_close.
+                desktop
+                    .read(cx)
+                    .terminal
+                    .clone()
+                    .update(cx, |terminal, _| terminal.connecting = true);
+                window.click("cancel-connection", cx);
+            })
+            .unwrap();
+        // Emitted application events flush when the window update completes.
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                assert!(!desktop.read(cx).terminal.read(cx).connecting);
+                assert!(desktop.read(cx).form.is_none());
+            })
+            .unwrap();
+    }
 
-fn badge(text: &'static str) -> Div {
-    label(text, ACCENT)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(0x282d40))
-}
-
-fn accordion(open: &[usize], cx: &mut Context<Desktop>) -> Div {
-    div().mt_8().child(label("SESSION DETAILS", MUTED)).child(
-        Accordion::new("session-details").h_auto()
-            .item(|item| item.title("Session details").open(open.contains(&0)).child("80 × 10 terminal grid · UTF-8 · sample ANSI output"))
-            .item(|item| item.title("About this demo").open(open.contains(&1)).child("Built with GPUI Kit. Terminal output is emulated; live shell and file-transfer controls are coming later."))
-            .on_toggle_click(cx.listener(|this, open: &[usize], _, cx| {
-                this.open_sections = open.to_vec();
-                cx.notify();
-            })),
-    )
+    #[gpui_kit::test]
+    fn enter_validates_form_and_escape_dismisses_it(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+        cx.update(gpui_kit::init);
+        let (window, desktop) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Desktop::new(runtime.handle().clone(), window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                assert!(window.has_active_dialog(cx));
+                let form = desktop.read(cx).form.as_ref().unwrap().read(cx);
+                assert!(form.error.is_some());
+                assert!(!form.busy);
+                window.press("escape", cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                assert!(desktop.read(cx).form.is_none());
+            })
+            .unwrap();
+    }
 }

@@ -1,0 +1,925 @@
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
+    KeyDownEvent, Pixels, Point, ScrollDelta, Task, UTF16Selection, Window,
+    component::{
+        ActiveTheme,
+        button::{Button, ButtonVariants},
+    },
+    div, point,
+    prelude::*,
+    px, rgb, size,
+};
+use iterm_core::ssh::{TerminalEvent, TerminalSize as RemoteSize};
+use terminal_alacritty::{Event, Scroll, TermMode, Terminal, TerminalSize, WindowSize};
+use tokio::runtime::Handle;
+
+use crate::{
+    app::NewConnection,
+    connection::ConnectRequest,
+    input,
+    session::{Command, InputError, Session, SessionEvent},
+    terminal_preview::{self, CellMetrics},
+};
+
+pub enum Notice {
+    Connected,
+    Failed(String),
+    Ended,
+}
+
+pub struct TerminalView {
+    runtime: Handle,
+    pub focus: FocusHandle,
+    terminal: Terminal,
+    session: Option<Session>,
+    _reader: Option<Task<()>>,
+    _sync_timer: Option<Task<()>>,
+    pub connecting: bool,
+    connected: bool,
+    status: String,
+    exit: Option<String>,
+    metrics: CellMetrics,
+    bounds: Bounds<Pixels>,
+    composition: String,
+    composition_selection: std::ops::Range<usize>,
+    scroll_pixels: f32,
+}
+
+impl EventEmitter<Notice> for TerminalView {}
+
+impl TerminalView {
+    pub fn new(runtime: Handle, cx: &mut Context<Self>) -> Self {
+        Self {
+            runtime,
+            focus: cx.focus_handle(),
+            terminal: Terminal::new(
+                TerminalSize {
+                    columns: 80,
+                    rows: 24,
+                },
+                10_000,
+            )
+            .expect("valid initial size"),
+            session: None,
+            _reader: None,
+            _sync_timer: None,
+            connecting: false,
+            connected: false,
+            status: "Connect to an SSH host".into(),
+            exit: None,
+            metrics: CellMetrics {
+                width: 8.4,
+                height: 20.,
+            },
+            bounds: Bounds::default(),
+            composition: String::new(),
+            composition_selection: 0..0,
+            scroll_pixels: 0.,
+        }
+    }
+
+    pub fn connect(
+        &mut self,
+        request: ConnectRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect(cx);
+        self.terminal = Terminal::new(self.terminal.size(), 10_000).expect("valid existing size");
+        self.connecting = true;
+        self.status = "Connecting…".into();
+        self.exit = None;
+        self.composition.clear();
+        self.composition_selection = 0..0;
+        let session = Session::start(&self.runtime, request, self.remote_size());
+        let events = session.events.clone();
+        self.session = Some(session);
+        self._reader = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let mut batch = vec![event];
+                for _ in 0..63 {
+                    match events.try_recv() {
+                        Ok(event) => batch.push(event),
+                        Err(_) => break,
+                    }
+                }
+                if cx
+                    .update(|window, cx| {
+                        this.update(cx, |this, cx| {
+                            for event in batch {
+                                this.event(event, window, cx);
+                            }
+                            this.schedule_sync(window, cx);
+                            cx.notify();
+                        })
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                // Yield under continuous output, batching repaints at most once
+                // per 8 ms while preserving every byte and lifecycle event.
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+            }
+        }));
+        cx.notify();
+    }
+
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self._reader = None;
+        self._sync_timer = None;
+        self.session = None;
+        self.connected = false;
+        self.connecting = false;
+        self.composition.clear();
+        self.composition_selection = 0..0;
+        self.status = "Disconnected".into();
+        cx.notify();
+    }
+
+    fn remote_size(&self) -> RemoteSize {
+        let size = self.terminal.size();
+        RemoteSize {
+            columns: u32::from(size.columns),
+            rows: u32::from(size.rows),
+            pixel_width: (f32::from(size.columns) * self.metrics.width) as u32,
+            pixel_height: (f32::from(size.rows) * self.metrics.height) as u32,
+        }
+    }
+
+    fn event(&mut self, event: SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SessionEvent::Ready => {
+                self.connecting = false;
+                self.connected = true;
+                // A resize may have occurred while SSH was authenticating.
+                self.send(Command::Resize(self.remote_size()), cx);
+                cx.emit(Notice::Connected);
+            }
+            SessionEvent::Terminal(
+                TerminalEvent::Data(bytes) | TerminalEvent::ExtendedData { data: bytes, .. },
+            ) => {
+                self.terminal.feed(&bytes);
+                self.host_events(window, cx);
+            }
+            SessionEvent::Terminal(TerminalEvent::ExitStatus(code)) => {
+                self.exit = Some(format!("Remote shell exited with status {code}"))
+            }
+            SessionEvent::Terminal(TerminalEvent::ExitSignal { signal, .. }) => {
+                self.exit = Some(format!("Remote shell ended: {signal}"))
+            }
+            SessionEvent::Failed(error) => {
+                self.exit = None;
+                self.connected = false;
+                self.connecting = false;
+                self.status = error.clone();
+                cx.emit(Notice::Failed(error));
+            }
+            SessionEvent::Ended => {
+                self.connected = false;
+                self.connecting = false;
+                if let Some(exit) = self.exit.take() {
+                    self.status = exit;
+                } else if self.status == "Connecting…" {
+                    self.status = "Connection closed".into();
+                }
+                self.session = None;
+                self.host_events(window, cx);
+                cx.emit(Notice::Ended);
+            }
+            _ => {}
+        }
+    }
+
+    fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session
+            && let Err(error) = session.send(command)
+        {
+            // Ready and final output can still be queued after the worker has
+            // ended. Let its ordered lifecycle events finish instead of
+            // inventing an input failure or cancelling their delivery.
+            if error == InputError::Closed {
+                return;
+            }
+            self.session = None;
+            self.connected = false;
+            self.connecting = false;
+            self.status = error.message().into();
+            self.exit = None;
+            cx.emit(Notice::Failed(error.message().into()));
+            cx.notify();
+        }
+    }
+
+    fn write_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.connected && !text.is_empty() {
+            self.terminal.scroll_display(Scroll::Bottom);
+            self.send(Command::Write(text.as_bytes().to_vec()), cx);
+            cx.notify();
+        }
+    }
+
+    fn update_composition(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        selected: Option<std::ops::Range<usize>>,
+    ) {
+        let length = self.composition.encode_utf16().count();
+        let (bytes, actual) = utf16_range(&self.composition, range.unwrap_or(0..length));
+        self.composition.replace_range(bytes, text);
+        let inserted = text.encode_utf16().count();
+        let selection = selected
+            .map(|range| utf16_range(text, range).1)
+            .unwrap_or(inserted..inserted);
+        self.composition_selection = actual.start + selection.start..actual.start + selection.end;
+    }
+
+    fn commit_composition(&mut self, cx: &mut Context<Self>) {
+        let text = std::mem::take(&mut self.composition);
+        self.composition_selection = 0..0;
+        self.write_text(&text, cx);
+    }
+
+    fn host_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for event in self.terminal.take_events() {
+            match event {
+                Event::PtyWrite(text) => self.send(Command::Write(text.into_bytes()), cx),
+                Event::TextAreaSizeRequest(format) => {
+                    let size = self.terminal.size();
+                    let reply = format(WindowSize {
+                        num_lines: size.rows,
+                        num_cols: size.columns,
+                        cell_width: self.metrics.width as u16,
+                        cell_height: self.metrics.height as u16,
+                    });
+                    self.send(Command::Write(reply.into_bytes()), cx);
+                }
+                Event::ColorRequest(index, format) => {
+                    let color =
+                        terminal_preview::query_color(index, self.terminal.content().colors);
+                    self.send(Command::Write(format(color).into_bytes()), cx);
+                }
+                Event::Title(title) => window.set_window_title(&format!(
+                    "ITerm — {}",
+                    title
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(160)
+                        .collect::<String>()
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    fn schedule_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self._sync_timer = self
+            .terminal
+            .synchronized_update_deadline()
+            .map(|deadline| {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(deadline.saturating_duration_since(Instant::now()))
+                        .await;
+                    let _ = cx.update(|window, cx| {
+                        this.update(cx, |this, cx| {
+                            if this.terminal.expire_synchronized_update(Instant::now()) {
+                                this.host_events(window, cx);
+                                cx.notify();
+                            }
+                        })
+                    });
+                })
+            });
+    }
+
+    fn resize(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        metrics: CellMetrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bounds = bounds;
+        self.metrics = metrics;
+        let size = input::grid_size(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            metrics.width,
+            metrics.height,
+        );
+        if size != self.terminal.size() {
+            self.terminal
+                .resize(size)
+                .expect("grid_size returns valid dimensions");
+            if self.connected {
+                self.send(Command::Resize(self.remote_size()), cx);
+            }
+            self.host_events(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected || !self.composition.is_empty() {
+            return;
+        }
+        if let Some(bytes) = input::encode_key(&event.keystroke, self.terminal.content().mode) {
+            self.terminal.scroll_display(Scroll::Bottom);
+            self.send(Command::Write(bytes), cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let family = cx.theme().mono_font_family.clone();
+        let font_id = window
+            .text_system()
+            .resolve_font(&gpui_kit::font(family.clone()));
+        let metrics = CellMetrics {
+            width: window
+                .text_system()
+                .advance(font_id, px(14.), 'm')
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(8.4)
+                .max(1.),
+            height: 20.,
+        };
+        let view = cx.entity();
+        let paint_view = view.clone();
+        let focus = self.focus.clone();
+        let cursor = self.terminal.content().cursor;
+        let terminal_area = div()
+            .id("ssh-terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(0x15181e))
+            .text_color(rgb(0xe4e7ef))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+            )
+            .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|this, _: &SendTab, window, cx| {
+                this.key_down(
+                    &KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke::parse("tab").expect("valid key"),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SendBacktab, window, cx| {
+                this.key_down(
+                    &KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke::parse("shift-tab").expect("valid key"),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| {
+                if this.connected
+                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                {
+                    this.terminal.scroll_display(Scroll::Bottom);
+                    let bytes = input::paste(&text, this.terminal.content().mode);
+                    this.send(Command::Write(bytes), cx);
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
+                let pixels = match event.delta {
+                    ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                    ScrollDelta::Lines(delta) => delta.y * this.metrics.height,
+                };
+                this.scroll_pixels += pixels;
+                let lines = (this.scroll_pixels / this.metrics.height) as i32;
+                if lines != 0 {
+                    this.scroll_pixels -= lines as f32 * this.metrics.height;
+                    if this.terminal.content().mode.contains(TermMode::ALT_SCREEN) {
+                        if !this
+                            .terminal
+                            .content()
+                            .mode
+                            .contains(TermMode::ALTERNATE_SCROLL)
+                        {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        let key = if lines > 0 { "up" } else { "down" };
+                        let stroke = gpui_kit::Keystroke {
+                            key: key.into(),
+                            ..Default::default()
+                        };
+                        if let Some(bytes) =
+                            input::encode_key(&stroke, this.terminal.content().mode)
+                        {
+                            this.send(
+                                Command::Write(bytes.repeat(lines.unsigned_abs().min(64) as usize)),
+                                cx,
+                            );
+                        }
+                    } else {
+                        this.terminal.scroll_display(Scroll::Delta(lines));
+                    }
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .child(terminal_preview::render_grid(&self.terminal, metrics, cx))
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, window, cx| {
+                        // Mutate only after layout/paint has released entity borrows.
+                        let next = view.clone();
+                        window.defer(cx, move |window, cx| {
+                            next.update(cx, |this, cx| this.resize(bounds, metrics, window, cx))
+                        });
+                    },
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, paint_view),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .when(!self.composition.is_empty(), |view| {
+                view.child(
+                    div()
+                        .absolute()
+                        .left(px(f32::from(cursor.point.column.0 as u16) * metrics.width))
+                        .top(px((cursor.point.line.0.max(0) as f32) * metrics.height))
+                        .bg(rgb(0x282d40))
+                        .font_family(family)
+                        .text_size(px(14.))
+                        .underline()
+                        .child(self.composition.clone()),
+                )
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(terminal_area)
+            .when(!self.connected && !self.connecting, |view| {
+                view.child(
+                    div()
+                        .flex_shrink_0()
+                        .p_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .bg(rgb(0x191c23))
+                        .text_sm()
+                        .child(self.status.clone())
+                        .child(
+                            Button::new("new-connection")
+                                .label("Connect · ⌘N")
+                                .ghost()
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(NewConnection), cx)
+                                }),
+                        ),
+                )
+            })
+    }
+}
+
+gpui_kit::actions!(terminal, [Paste, SendTab, SendBacktab]);
+
+/// Convert native UTF-16 ranges to UTF-8 boundaries without splitting a scalar.
+/// Native text services may ask for a subrange inside a surrogate pair.
+fn utf16_range(
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let total = text.encode_utf16().count();
+    let start = range.start.min(total);
+    let end = range.end.clamp(start, total);
+    let boundary = |offset, round_up| {
+        let mut units = 0;
+        for (byte, ch) in text.char_indices() {
+            if offset == units {
+                return (byte, units);
+            }
+            let next = units + ch.len_utf16();
+            if offset < next {
+                return if round_up {
+                    (byte + ch.len_utf8(), next)
+                } else {
+                    (byte, units)
+                };
+            }
+            units = next;
+        }
+        (text.len(), total)
+    };
+    let (byte_start, utf16_start) = boundary(start, false);
+    let (byte_end, utf16_end) = boundary(end, end != start);
+    (byte_start..byte_end, utf16_start..utf16_end)
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let (bytes, actual) = utf16_range(&self.composition, range);
+        *adjusted = Some(actual);
+        Some(self.composition[bytes].to_string())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composition_selection.clone(),
+            reversed: false,
+        })
+    }
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        (!self.composition.is_empty()).then(|| 0..self.composition.encode_utf16().count())
+    }
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_composition(cx);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_composition(range, text, None);
+        self.commit_composition(cx);
+        window.notify_text_input_changed(&self.focus);
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        selection: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_composition(range, text, selection);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        element: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cursor = self.terminal.content().cursor.point;
+        Some(Bounds::new(
+            point(
+                element.left() + px(cursor.column.0 as f32 * self.metrics.width),
+                element.top() + px(cursor.line.0.max(0) as f32 * self.metrics.height),
+            ),
+            size(px(self.metrics.width), px(self.metrics.height)),
+        ))
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.connected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{AppContext, TestAppContext, WindowOptions, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn replaying_a_completed_session_does_not_report_a_queue_failure(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (session, _observed, server) = runtime.block_on(crate::session::tests::start());
+        let batch = runtime.block_on(async {
+            let mut batch = vec![session.events.recv().await.unwrap()];
+            session.send(Command::Write(b"exit\r".to_vec())).unwrap();
+            loop {
+                let event = session.events.recv().await.unwrap();
+                let done = matches!(event, SessionEvent::Ended);
+                batch.push(event);
+                if done {
+                    break;
+                }
+            }
+            server.await.unwrap();
+            batch
+        });
+        cx.update(crate::app::init_app);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        let failures = Rc::new(RefCell::new(Vec::new()));
+        let observed = failures.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if let Notice::Failed(error) = event {
+                    observed.borrow_mut().push(error.clone());
+                }
+            })
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.session = Some(session);
+                    for event in batch {
+                        view.event(event, window, cx);
+                    }
+                    assert_eq!(view.status, "Remote shell exited with status 7");
+                })
+            })
+            .unwrap();
+        assert!(failures.borrow().is_empty(), "{:?}", failures.borrow());
+    }
+
+    #[gpui_kit::test]
+    fn tab_bindings_and_native_text_reach_the_remote_shell(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (session, mut observed, server) = runtime.block_on(crate::session::tests::start());
+        runtime.block_on(async {
+            assert!(matches!(
+                session.events.recv().await.unwrap(),
+                SessionEvent::Ready
+            ));
+        });
+        cx.update(crate::app::init_app);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.session = Some(session);
+                    view.connected = true;
+                    view.focus.focus(window, cx);
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.press("tab", cx);
+                window.press("shift-tab", cx);
+                window.input("界", cx);
+            })
+            .unwrap();
+        runtime.block_on(async {
+            for expected in [b"\t".as_slice(), b"\x1b[Z", "界".as_bytes()] {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let actual = observed.recv().await.unwrap();
+                        if actual.starts_with(b"resize:") {
+                            continue;
+                        }
+                        assert_eq!(actual, expected);
+                        break;
+                    }
+                })
+                .await
+                .expect("terminal key did not reach SSH");
+            }
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.event(
+                        SessionEvent::Terminal(TerminalEvent::Data(
+                            b"\x1b[?1049h\x1b[?1007l".to_vec(),
+                        )),
+                        window,
+                        cx,
+                    )
+                });
+                window.render_frame(cx);
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: point(px(10.), px(10.)),
+                        delta: ScrollDelta::Lines(point(0., 2.)),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.input("!", cx);
+            })
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), observed.recv()).await.unwrap().unwrap(), b"!",
+                "a remote application disabling alternate scroll must not receive wheel-generated arrows");
+        });
+        window
+            .update(cx, |_, _, cx| {
+                view.update(cx, |view, cx| view.disconnect(cx))
+            })
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn native_composition_preserves_partial_updates_and_commits_on_unmark(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (session, mut observed, server) = runtime.block_on(crate::session::tests::start());
+        runtime.block_on(async {
+            assert!(matches!(
+                session.events.recv().await.unwrap(),
+                SessionEvent::Ready
+            ));
+        });
+        cx.update(crate::app::init_app);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.session = Some(session);
+                    view.connected = true;
+                    view.replace_and_mark_text_in_range(None, "a😀", Some(1..3), window, cx);
+                    view.replace_and_mark_text_in_range(Some(1..3), "文", Some(0..1), window, cx);
+                    let mut range = None;
+                    assert_eq!(
+                        view.text_for_range(0..2, &mut range, window, cx).unwrap(),
+                        "a文"
+                    );
+                    assert_eq!(
+                        view.selected_text_range(false, window, cx).unwrap().range,
+                        1..2
+                    );
+                    view.unmark_text(window, cx);
+                    view.unmark_text(window, cx);
+                    view.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                    view.replace_text_in_range(None, "你", window, cx);
+                    view.unmark_text(window, cx);
+                    view.replace_text_in_range(None, "end", window, cx);
+                })
+            })
+            .unwrap();
+        runtime.block_on(async {
+            for expected in ["a文", "你", "end"] {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), observed.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    expected.as_bytes()
+                );
+            }
+        });
+        window
+            .update(cx, |_, _, cx| {
+                view.update(cx, |view, cx| view.disconnect(cx))
+            })
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn disconnected_status_does_not_cover_the_last_terminal_row(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    view.read(cx).bounds.size.height < window.viewport_size().height,
+                    "disconnected status must reserve space outside the terminal viewport"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn transport_failure_is_not_hidden_by_an_earlier_exit_status(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.event(
+                        SessionEvent::Terminal(TerminalEvent::ExitStatus(0)),
+                        window,
+                        cx,
+                    );
+                    view.event(SessionEvent::Failed("Transport lost".into()), window, cx);
+                    view.event(SessionEvent::Ended, window, cx);
+                    assert_eq!(view.status, "Transport lost");
+                })
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn terminal_uses_the_window_content_area_and_measured_cell_grid(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, _| view.connected = true);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let view = view.read(cx);
+                assert_eq!(view.bounds.size, window.viewport_size());
+                assert_eq!(
+                    view.terminal.size(),
+                    input::grid_size(
+                        f32::from(view.bounds.size.width),
+                        f32::from(view.bounds.size.height),
+                        view.metrics.width,
+                        view.metrics.height
+                    )
+                );
+            })
+            .unwrap();
+    }
+}

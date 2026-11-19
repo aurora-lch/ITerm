@@ -1,0 +1,128 @@
+use std::path::PathBuf;
+
+use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig};
+
+pub struct ConnectionForm {
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub password: String,
+    pub fingerprint: String,
+}
+
+// Intentionally no Debug/Clone implementation: requests own temporary credentials.
+pub struct ConnectRequest {
+    pub config: SshConfig,
+    pub auth: Authentication,
+}
+
+impl ConnectionForm {
+    pub fn connect_request(&self, known_hosts: Option<PathBuf>) -> Result<ConnectRequest, String> {
+        let host = self.host.trim();
+        let username = self.username.trim();
+        if host.is_empty() || host.contains('\0') {
+            return Err("Enter a valid hostname or IP address.".into());
+        }
+        if username.is_empty() || username.contains('\0') {
+            return Err("Enter a username.".into());
+        }
+        if self.password.is_empty() {
+            return Err("Enter a password.".into());
+        }
+        let port = self
+            .port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or("Port must be a number between 1 and 65535.")?;
+        let fingerprint = self.fingerprint.trim();
+        let host_key = if fingerprint.is_empty() {
+            HostKeyPolicy::KnownHosts(
+                known_hosts
+                    .ok_or("No home directory found. Enter the server's SHA-256 fingerprint.")?,
+            )
+        } else {
+            HostKeyPolicy::Sha256Fingerprint(fingerprint.into())
+        };
+        let mut config = SshConfig::new(host, username, host_key);
+        config.port = port;
+        Ok(ConnectRequest {
+            config,
+            auth: Authentication::Password(self.password.clone()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iterm_core::ssh::{Authentication, HostKeyPolicy};
+    use std::path::PathBuf;
+
+    fn form() -> ConnectionForm {
+        ConnectionForm {
+            host: " example.com ".into(),
+            port: "22".into(),
+            username: " alice ".into(),
+            password: " secret ".into(),
+            fingerprint: String::new(),
+        }
+    }
+
+    #[test]
+    fn normalizes_addresses_but_preserves_password_and_uses_known_hosts() {
+        let request = form()
+            .connect_request(Some(PathBuf::from("/trust/known_hosts")))
+            .unwrap();
+        assert_eq!(request.config.host, "example.com");
+        assert_eq!(request.config.username, "alice");
+        assert_eq!(request.config.port, 22);
+        assert_eq!(
+            request.config.host_key,
+            HostKeyPolicy::KnownHosts("/trust/known_hosts".into())
+        );
+        assert!(matches!(request.auth, Authentication::Password(value) if value == " secret "));
+    }
+
+    #[test]
+    fn rejects_empty_password_without_trimming_password_whitespace() {
+        let mut form = form();
+        form.password.clear();
+        assert!(form.connect_request(Some("/trust".into())).is_err());
+        form.password = " ".into();
+        assert!(form.connect_request(Some("/trust".into())).is_ok());
+    }
+
+    #[test]
+    fn rejects_blank_address_user_and_invalid_ports() {
+        for port in ["", "0", "65536", "22x", "-1"] {
+            let mut form = form();
+            form.port = port.into();
+            assert!(
+                form.connect_request(Some("/trust".into())).is_err(),
+                "{port}"
+            );
+        }
+        for (host, user) in [(" ", "alice"), ("host", " "), ("a\0b", "alice")] {
+            let mut form = form();
+            form.host = host.into();
+            form.username = user.into();
+            assert!(form.connect_request(Some("/trust".into())).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_fingerprint_overrides_known_hosts_and_absent_trust_is_an_error() {
+        let mut form = form();
+        assert!(form.connect_request(None).is_err());
+        form.fingerprint = " SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG ".into();
+        let request = form.connect_request(None).unwrap();
+        assert_eq!(
+            request.config.host_key,
+            HostKeyPolicy::Sha256Fingerprint(
+                "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into()
+            )
+        );
+    }
+}
