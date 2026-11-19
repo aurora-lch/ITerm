@@ -3,20 +3,28 @@
 //! The application supplies the Tokio runtime. Terminal emulation and rendering
 //! stay outside core; all terminal events preserve ordered raw bytes.
 
+mod auth;
+mod interaction;
+pub use auth::Authentication;
 mod terminal;
+mod transport;
+mod trust;
 pub use crate::ids::{ConnectionId, TerminalId};
+pub use interaction::{
+    AuthenticationChallenge, AuthenticationPrompt, ConnectionHandler, InteractionFuture,
+};
 pub(crate) use terminal::TerminalControl;
 pub use terminal::{TerminalSession, TerminalWriter};
+pub use trust::{HostKeyDecision, HostKeyPolicy, HostKeyPrompt, HostKeyRejection};
 
 use russh::{
     Channel, ChannelId, Disconnect, client,
-    keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, ssh_key::Fingerprint},
+    keys::{self, HashAlg, PublicKeyOrCertificate, ssh_key::Fingerprint},
 };
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
     net::Shutdown,
-    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -33,37 +41,32 @@ use tokio::{
 const SETUP_OUTPUT_LIMIT: usize = 1024 * 1024;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Trust must be established out of band. No policy accepts arbitrary keys.
+/// SSH-level silent-peer detection. Incoming traffic also proves liveness.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum HostKeyPolicy {
-    /// Require a matching entry in this OpenSSH known_hosts file, including port.
-    /// Unknown/changed keys and files containing marker entries (`@revoked`,
-    /// `@cert-authority`, etc.) fail; the file is never modified.
-    KnownHosts(PathBuf),
-    /// Require the exact OpenSSH `SHA256:…` fingerprint of the server public key.
-    Sha256Fingerprint(String),
+pub struct KeepaliveConfig {
+    pub interval: Duration,
+    pub max_missed: usize,
 }
 
-/// Credentials for one authentication attempt. Debug output redacts secrets.
-pub enum Authentication {
-    Password(String),
-    /// Load an OpenSSH/PEM private key off the async executor's worker thread.
-    PrivateKey {
-        path: PathBuf,
-        passphrase: Option<String>,
-    },
-}
-
-impl fmt::Debug for Authentication {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Password(_) => f.debug_tuple("Password").field(&"[REDACTED]").finish(),
-            Self::PrivateKey { path, .. } => f
-                .debug_struct("PrivateKey")
-                .field("path", path)
-                .field("passphrase", &"[REDACTED]")
-                .finish(),
+impl KeepaliveConfig {
+    fn write_timeout(&self) -> Result<Duration, SshError> {
+        let invalid = || {
+            SshError::InvalidConfig(
+                "keepalive requires nonzero, representable interval and max_missed",
+            )
+        };
+        if self.interval.is_zero() || self.max_missed == 0 {
+            return Err(invalid());
         }
+        let attempts = u32::try_from(self.max_missed)
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(invalid)?;
+        let timeout = self.interval.checked_mul(attempts).ok_or_else(invalid)?;
+        std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(invalid)?;
+        Ok(timeout)
     }
 }
 
@@ -76,6 +79,9 @@ pub struct SshConfig {
     /// Bounds connection setup (DNS through authentication), and separately each
     /// terminal's PTY/shell setup. Legacy SshSession uses one combined deadline.
     pub connect_timeout: Duration,
+    /// Disabled by default. SSH keepalives detect a silent/unresponsive peer;
+    /// failure ends this connection and never triggers reconnection.
+    pub keepalive: Option<KeepaliveConfig>,
 }
 
 impl SshConfig {
@@ -91,6 +97,7 @@ impl SshConfig {
             username: username.into(),
             host_key,
             connect_timeout: Duration::from_secs(15),
+            keepalive: None,
         }
     }
 
@@ -110,6 +117,9 @@ impl SshConfig {
         }
         if self.connect_timeout.is_zero() {
             return Err(SshError::InvalidConfig("connect timeout must be nonzero"));
+        }
+        if let Some(keepalive) = &self.keepalive {
+            keepalive.write_timeout()?;
         }
         if let HostKeyPolicy::Sha256Fingerprint(expected) = &self.host_key {
             let fingerprint = expected
@@ -200,7 +210,22 @@ pub enum SshError {
         host: String,
         port: u16,
         fingerprint: String,
+        reason: HostKeyRejection,
     },
+    #[error("SSH setup requires an interaction handler")]
+    InteractionRequired,
+    #[error("SSH authentication was cancelled by the interaction handler")]
+    AuthenticationCancelled,
+    #[error("SSH authentication expected {expected} answers, received {received}")]
+    InvalidAuthenticationResponse { expected: usize, received: usize },
+    #[error("SSH authentication challenge exceeds the interaction limits")]
+    AuthenticationLimit,
+    #[error("SSH agent has no matching plain-key identity")]
+    AgentIdentityUnavailable,
+    #[error("unsupported platform: {0}")]
+    UnsupportedPlatform(&'static str),
+    #[error(transparent)]
+    Agent(#[from] russh::AgentAuthError),
     #[error("SSH authentication rejected")]
     AuthenticationRejected,
     #[error("server rejected {0} request")]
@@ -230,6 +255,7 @@ struct ClientHandler {
     port: u16,
     policy: HostKeyPolicy,
     signals: Arc<ConnectionSignals>,
+    interaction: Option<Arc<dyn ConnectionHandler>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -239,46 +265,16 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let key = server_key.public_key();
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        // CA/principal/validity verification is not part of these trust policies.
-        let trusted = if server_key.certificate().is_some() {
-            false
-        } else {
-            match &self.policy {
-                HostKeyPolicy::Sha256Fingerprint(expected) => *expected == fingerprint,
-                HostKeyPolicy::KnownHosts(path) => {
-                    let (host, port, path) = (self.host.clone(), self.port, path.clone());
-                    match tokio::task::spawn_blocking(move || {
-                        // russh's known_hosts parser ignores OpenSSH markers,
-                        // including revoked keys. Fail closed on these files
-                        // rather than silently downgrading their trust policy.
-                        let contents = std::fs::read_to_string(&path)?;
-                        if contents
-                            .lines()
-                            .any(|line| line.trim_start().starts_with('@'))
-                        {
-                            return Ok(false);
-                        }
-                        keys::check_known_hosts_path(&host, port, &key, path)
-                    })
-                    .await?
-                    {
-                        Ok(trusted) => trusted,
-                        Err(keys::Error::KeyChanged { .. }) => false,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-        };
-        if !trusted {
-            return Err(SshError::HostKeyRejected {
-                host: self.host.clone(),
-                port: self.port,
-                fingerprint,
-            });
+        // russh asks about trust during initial key exchange. The callback is
+        // setup-only: retaining it for the transport lifetime could retain UI
+        // owners or application credential buffers after login has completed.
+        let interaction = self.interaction.take();
+        let mut state = self.signals.state.subscribe();
+        tokio::select! {
+            biased;
+            _ = state.wait_for(|state| !matches!(state, ConnectionState::Connecting | ConnectionState::Connected)) => Err(SshError::Closed),
+            result = trust::verify(&self.host, self.port, &self.policy, server_key, interaction.as_ref()) => result,
         }
-        Ok(true)
     }
 
     async fn disconnected(
@@ -457,13 +453,38 @@ impl fmt::Debug for SshConnection {
 impl SshConnection {
     /// Connect and authenticate without requesting a terminal or SFTP channel.
     pub async fn connect(config: SshConfig, auth: Authentication) -> Result<Self, SshError> {
-        config.validate()?;
-        timeout(config.connect_timeout, Self::connect_inner(config, auth))
-            .await
-            .map_err(|_| SshError::Timeout)?
+        Self::connect_options(config, auth, None).await
     }
 
-    async fn connect_inner(config: SshConfig, auth: Authentication) -> Result<Self, SshError> {
+    /// Connect with an application-owned asynchronous trust/authentication handler.
+    pub async fn connect_with_handler(
+        config: SshConfig,
+        auth: Authentication,
+        handler: Arc<dyn ConnectionHandler>,
+    ) -> Result<Self, SshError> {
+        Self::connect_options(config, auth, Some(handler)).await
+    }
+
+    pub(crate) async fn connect_options(
+        config: SshConfig,
+        mut auth: Authentication,
+        handler: Option<Arc<dyn ConnectionHandler>>,
+    ) -> Result<Self, SshError> {
+        config.validate()?;
+        auth.normalize()?;
+        timeout(
+            config.connect_timeout,
+            Self::connect_inner(config, auth, handler),
+        )
+        .await
+        .map_err(|_| SshError::Timeout)?
+    }
+
+    async fn connect_inner(
+        config: SshConfig,
+        auth: Authentication,
+        interaction: Option<Arc<dyn ConnectionHandler>>,
+    ) -> Result<Self, SshError> {
         let signals = Arc::new(ConnectionSignals {
             state: watch::channel(ConnectionState::Connecting).0,
             closing: AtomicBool::new(false),
@@ -475,38 +496,39 @@ impl SshConnection {
             socket: socket.try_clone()?,
             signals: signals.clone(),
         };
-        let stream = TcpStream::from_std(socket)?;
+        let active = Arc::new(AtomicBool::new(false));
+        let write_timeout = config
+            .keepalive
+            .as_ref()
+            .map(KeepaliveConfig::write_timeout)
+            .transpose()?;
+        let stream = transport::EstablishedStream::new(
+            TcpStream::from_std(socket)?,
+            active.clone(),
+            write_timeout,
+        );
         let handler = ClientHandler {
             host: config.host,
             port: config.port,
             policy: config.host_key,
             signals: signals.clone(),
+            interaction: interaction.clone(),
         };
-        let mut connection =
-            client::connect_stream(Arc::new(client::Config::default()), stream, handler).await?;
-        let authenticated = match auth {
-            Authentication::Password(password) => {
-                connection
-                    .authenticate_password(config.username, password)
-                    .await?
-            }
-            Authentication::PrivateKey { path, passphrase } => {
-                let key = tokio::task::spawn_blocking(move || {
-                    keys::load_secret_key(path, passphrase.as_deref())
-                })
-                .await??;
-                let hash = connection.best_supported_rsa_hash().await?.flatten();
-                connection
-                    .authenticate_publickey(
-                        config.username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                    )
-                    .await?
-            }
-        };
-        if !authenticated.success() {
-            return Err(SshError::AuthenticationRejected);
+        let mut client_config = client::Config::default();
+        if let Some(keepalive) = config.keepalive {
+            client_config.keepalive_interval = Some(keepalive.interval);
+            client_config.keepalive_max = keepalive.max_missed;
         }
+        let mut connection =
+            client::connect_stream(Arc::new(client_config), stream, handler).await?;
+        auth::authenticate(
+            &mut connection,
+            &config.username,
+            auth,
+            interaction.as_ref(),
+        )
+        .await?;
+        active.store(true, Ordering::Release);
         signals.state.send_if_modified(|state| {
             if *state == ConnectionState::Connecting {
                 *state = ConnectionState::Connected;
