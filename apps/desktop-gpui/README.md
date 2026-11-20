@@ -51,10 +51,11 @@ port, username, or host fingerprint requires entering a password for the new
 target. Connection and authentication errors appear in the dialog for retry.
 Cancel also cancels an in-flight SSH connection.
 
-Host keys are verified against `~/.ssh/known_hosts`. For a server not already
-trusted there, enter its independently verified `SHA256:…` public-key fingerprint
-in the optional field. The app never accepts unknown/changed keys automatically
-and never modifies known_hosts. There is no SSH agent, private-key, or
+Host keys are verified against `~/.ssh/known_hosts`. For a new host, the connection dialog
+shows the server's fingerprint. Verify it independently, then choose **Accept
+once** for this connection or **Accept and save** to add it to the trust file.
+**Reject** stops the connection. A changed key is rejected. An explicitly
+configured fingerprint must match the server key. There is no SSH agent, private-key, or
 keyboard-interactive authentication UI in this first version.
 
 ## Interaction
@@ -93,6 +94,34 @@ application-owned Tokio runtime with bounded output and ordered input/resize
 queues, using core's `SessionManager`. Terminal host replies use that same writer;
 synchronized-update deadlines are serviced even while output is idle.
 
+### Output under load
+
+The desktop session parses raw SSH data and extended data on the application-owned
+Tokio runtime, directly into a frontend-owned shared terminal model. Each feed
+accepts at most 64 KiB of new bytes under Alacritty's fair mutex. The reader yields
+after its byte budget or 64 small/control packets; there is no fixed sleep in the
+byte-consumption loop. UTF-8 and ANSI parser state persists across packets.
+
+The UI receives ordered lifecycle events separately from a capacity-one repaint
+channel. Duplicate repaint notifications and intermediate window titles coalesce;
+output bytes do not. The first available repaint is processed immediately, with
+a 4 ms frontend interval between updates under sustained output. A frame projects
+the visible grid under the lock, then shapes text and paints owned rows after
+unlocking. Selection, scrolling and input-mode reads use that same model.
+
+Cursor, color and size replies are generated in the background. Replies from one
+feed are combined into one ordered write, using bounded writer backpressure rather
+than disconnecting on a burst of queries. Synchronized-update expiry runs on Tokio,
+including while the UI is delayed; stream completion commits the final buffered
+frame. The 64 KiB budget bounds **new input**, not elapsed lock time: the pinned
+VTE parser can replay a synchronized frame of up to approximately 2 MiB on commit.
+
+Core's existing 1 MiB unread-output overflow protection remains in force. A peer
+flooding the 64-slot non-coalescible lifecycle queue causes an explicit failure;
+transport cleanup completes before waiting for the UI to receive that error.
+Each replacement connection gets its own model, so an old worker cannot write
+into the replacement terminal.
+
 The app imports GPUI types through `gpui-kit` only. Do not add legacy GPUI 0.2.2.
 `core` stays independent of the emulator and frontend. Local PTYs,
 multiple tabs, file-transfer UI and a Swift ABI remain separate work.
@@ -103,6 +132,8 @@ multiple tabs, file-transfer UI and a Swift ABI remain separate work.
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo clippy --locked -p desktop-gpui --all-targets -- -D warnings
+# Optional synthetic parser/notification benchmark (no network or rendering):
+cargo test --locked -p desktop-gpui fragmented_output_throughput -- --ignored --nocapture
 ```
 
 Tests include connection validation, control/paste encoding, grid sizing and real
@@ -110,6 +141,11 @@ loopback SSH checks for ordered input/output, resize, trailing output after exit
 status and cancellation. GPUI headless tests exercise the dialog, scrollbar,
 drag selection, clipboard actions and right-click menu. The macOS
 workflow builds the native application and runs the workspace tests and lint.
+
+Output regressions additionally cover 4096 SSH data packets with unread repaint
+notifications, extended/trailing output, byte-split Unicode/ANSI, background
+query replies and idle synchronized-update expiry, 129 queries in one SSH packet,
+writer backpressure and lifecycle-queue overflow cleanup.
 
 Linux can compile and run the headless tests with the native desktop development
 libraries installed. Headless tests

@@ -118,6 +118,14 @@ impl Desktop {
             &terminal,
             window,
             |this, terminal, notice, window, cx| match notice {
+                Notice::ConfirmHostKey(prompt) => {
+                    if let Some(form) = &this.form {
+                        form.update(cx, |form, cx| {
+                            form.host_key = Some(prompt.clone());
+                            cx.notify();
+                        });
+                    }
+                }
                 Notice::Connected => {
                     if this.form.is_some() {
                         let focus = terminal.read(cx).focus.clone();
@@ -130,6 +138,7 @@ impl Desktop {
                 Notice::Failed(error) => {
                     if let Some(form) = &this.form {
                         form.update(cx, |form, cx| {
+                            form.host_key = None;
                             form.busy = false;
                             form.error = Some(error.clone());
                             cx.notify();
@@ -139,6 +148,7 @@ impl Desktop {
                 Notice::Ended => {
                     if let Some(form) = &this.form {
                         form.update(cx, |form, cx| {
+                            form.host_key = None;
                             form.busy = false;
                             cx.notify();
                         });

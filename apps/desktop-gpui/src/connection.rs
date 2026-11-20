@@ -40,7 +40,7 @@ impl ConnectionForm {
             .ok_or("Port must be a number between 1 and 65535.")?;
         let fingerprint = self.fingerprint.trim();
         let host_key = if fingerprint.is_empty() {
-            HostKeyPolicy::KnownHosts(
+            HostKeyPolicy::ConfirmUnknown(
                 known_hosts
                     .ok_or("No home directory found. Enter the server's SHA-256 fingerprint.")?,
             )
@@ -91,7 +91,7 @@ mod tests {
         assert_eq!(request.config.port, 22);
         assert_eq!(
             request.config.host_key,
-            HostKeyPolicy::KnownHosts("/trust/known_hosts".into())
+            HostKeyPolicy::ConfirmUnknown("/trust/known_hosts".into())
         );
         assert!(matches!(request.auth, Authentication::Password(value) if value == " secret "));
     }

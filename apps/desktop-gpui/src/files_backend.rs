@@ -190,10 +190,24 @@ pub(crate) mod transfer_tests {
         connection::ConnectRequest,
         session::{Command, Session, SessionEvent},
     };
-    use iterm_core::ssh::{Authentication, TerminalEvent, TerminalSize};
+    use iterm_core::ssh::{Authentication, TerminalSize};
     use tokio::{runtime::Handle, time::timeout};
 
     pub(crate) async fn start(server: &TestServer) -> (Session, super::FilesBackend) {
+        start_with_model(
+            server,
+            crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
+                columns: 80,
+                rows: 24,
+            }),
+        )
+        .await
+    }
+
+    async fn start_with_model(
+        server: &TestServer,
+        model: crate::terminal_output::SharedTerminal,
+    ) -> (Session, super::FilesBackend) {
         let session = Session::start(
             &Handle::current(),
             ConnectRequest {
@@ -201,6 +215,7 @@ pub(crate) mod transfer_tests {
                 auth: Authentication::Password("secret".into()),
             },
             TerminalSize::default(),
+            model,
         );
         let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
             panic!("expected authenticated session")
@@ -329,15 +344,25 @@ pub(crate) mod transfer_tests {
     async fn rejected_subsystem_leaves_the_terminal_usable() {
         timeout(DEADLINE, async {
             let server = TestServer::start(Behavior::Reject).await;
-            let (session, files) = start(&server).await;
+            let model = crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
+                columns: 80,
+                rows: 24,
+            });
+            let (session, files) = start_with_model(&server, model.clone()).await;
             assert!(files.list(".".into()).await.is_err());
             session.send(Command::Write(b"hello".to_vec())).unwrap();
-            let SessionEvent::Terminal(TerminalEvent::Data(data)) =
-                session.events.recv().await.unwrap()
-            else {
-                panic!("expected echo after rejected SFTP subsystem")
-            };
-            assert_eq!(data, b"hello");
+            loop {
+                session.redraws.recv().await.unwrap();
+                let text: String = model
+                    .lock()
+                    .content()
+                    .display_iter
+                    .map(|cell| cell.c)
+                    .collect();
+                if text.contains("hello") {
+                    break;
+                }
+            }
         })
         .await
         .unwrap();

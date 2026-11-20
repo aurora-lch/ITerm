@@ -343,6 +343,21 @@ fn a_host_can_answer_pixel_size_queries_using_only_the_adapter_api() {
 }
 
 #[test]
+fn closing_output_flushes_an_incomplete_synchronized_frame() {
+    let mut terminal = terminal(16, 2, 0);
+    terminal.feed(b"\x1b[?2026htail\x1b[6n");
+    assert!(terminal.finish_synchronized_update());
+    assert_eq!(lines(&terminal), ["tail", ""]);
+    assert!(
+        terminal
+            .take_events()
+            .iter()
+            .any(|event| { matches!(event, Event::PtyWrite(reply) if reply == "\x1b[1;5R") })
+    );
+    assert!(!terminal.finish_synchronized_update());
+}
+
+#[test]
 fn an_idle_host_can_expire_an_interrupted_synchronized_update() {
     use std::time::Duration;
 
