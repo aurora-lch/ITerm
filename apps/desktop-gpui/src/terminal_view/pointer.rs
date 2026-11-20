@@ -11,7 +11,7 @@ impl TerminalView {
         let local = position - self.bounds.origin;
         let x = (f32::from(local.x) / self.metrics.width).max(0.);
         let y = (f32::from(local.y) / self.metrics.height).max(0.);
-        let columns = self.terminal.size().columns;
+        let columns = self.terminal.lock().size().columns;
         let side = if x >= f32::from(columns) || x.fract() >= 0.5 {
             Side::Right
         } else {
@@ -34,7 +34,9 @@ impl TerminalView {
             _ => SelectionType::Simple,
         };
         let (row, column, side) = self.cell_at(event.position);
-        self.terminal.start_selection(kind, row, column, side);
+        self.terminal
+            .lock()
+            .start_selection(kind, row, column, side);
         self.drag_position = Some(event.position);
         cx.notify();
     }
@@ -47,7 +49,7 @@ impl TerminalView {
     pub(super) fn extend_drag(&mut self) {
         if let Some(position) = self.drag_position {
             let (row, column, side) = self.cell_at(position);
-            self.terminal.update_selection(row, column, side);
+            self.terminal.lock().update_selection(row, column, side);
         }
     }
 
@@ -58,7 +60,7 @@ impl TerminalView {
         if previous.is_some_and(|point| self.cell_at(point) == (row, column, side)) {
             return false;
         }
-        self.terminal.update_selection(row, column, side);
+        self.terminal.lock().update_selection(row, column, side);
         true
     }
 
@@ -102,8 +104,8 @@ impl TerminalView {
         };
         let y = f32::from(position.y - self.bounds.origin.y);
         let height = f32::from(self.bounds.size.height);
-        let offset = self.terminal.content().display_offset;
-        if y < 0. && offset < self.terminal.history_size() {
+        let offset = self.terminal.lock().content().display_offset;
+        if y < 0. && offset < self.terminal.lock().history_size() {
             ((-y / self.metrics.height).ceil() as i32).clamp(1, 8)
         } else if y >= height && offset > 0 {
             -(((y - height) / self.metrics.height).ceil() as i32).clamp(1, 8)
@@ -132,7 +134,7 @@ impl TerminalView {
                                 view.edge_scroll = None;
                                 return false;
                             }
-                            view.terminal.scroll_display(Scroll::Delta(lines));
+                            view.terminal.lock().scroll_display(Scroll::Delta(lines));
                             view.extend_drag();
                             cx.notify();
                             true

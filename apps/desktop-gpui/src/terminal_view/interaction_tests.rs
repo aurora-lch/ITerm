@@ -28,7 +28,7 @@ fn open_terminal(
         .update(cx, |_, window, cx| window.render_frame(cx))
         .unwrap();
     view.update(cx, |view, cx| {
-        view.terminal.feed(output.as_bytes());
+        view.terminal.lock().feed(output.as_bytes());
         cx.notify();
     });
     (handle, view)
@@ -128,11 +128,13 @@ fn stationary_click_during_output_does_not_select_scrolled_text(cx: &mut TestApp
             let position = cell_position(view.read(cx), 1.1, 0);
             window.pointer_down(position, MouseButton::Left, cx);
             view.update(cx, |view, _| {
-                let lines = usize::from(view.terminal.size().rows) + 1;
-                view.terminal.feed("output\r\n".repeat(lines).as_bytes());
+                let lines = usize::from(view.terminal.lock().size().rows) + 1;
+                view.terminal
+                    .lock()
+                    .feed("output\r\n".repeat(lines).as_bytes());
             });
             window.pointer_up(position, MouseButton::Left, cx);
-            assert_eq!(view.read(cx).terminal.selected_text(), None);
+            assert_eq!(view.read(cx).terminal.lock().selected_text(), None);
         })
         .unwrap();
 }
@@ -160,7 +162,7 @@ fn drag_past_viewport_scrolls_until_the_button_is_released(cx: &mut TestAppConte
     cx.run_until_parked();
     let offset = handle
         .update(cx, |_, window, cx| {
-            let offset = view.read(cx).terminal.content().display_offset;
+            let offset = view.read(cx).terminal.lock().content().display_offset;
             assert!(
                 offset > 0,
                 "holding the pointer above the viewport scrolls into history"
@@ -169,6 +171,7 @@ fn drag_past_viewport_scrolls_until_the_button_is_released(cx: &mut TestAppConte
             assert!(
                 view.read(cx)
                     .terminal
+                    .lock()
                     .selected_text()
                     .is_some_and(|s| s.contains("history"))
             );
@@ -178,7 +181,7 @@ fn drag_past_viewport_scrolls_until_the_button_is_released(cx: &mut TestAppConte
     cx.executor().advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |view, _| view.terminal.content().display_offset),
+        view.read_with(cx, |view, _| view.terminal.lock().content().display_offset),
         offset
     );
 }
@@ -282,20 +285,22 @@ fn scrollbar_drag_exposes_history_for_copy_and_returns_to_the_live_screen(cx: &m
             let x = window.viewport_size().width - px(6.);
             let top = point(x, bounds.top() + px(4.));
             let bottom = point(x, bounds.bottom() - px(4.));
-            let size = view.read(cx).terminal.size();
+            let size = view.read(cx).terminal.lock().size();
 
             window.drag(bottom, top, cx);
-            let terminal = &view.read(cx).terminal;
-            assert_ne!(terminal.history_size(), 0);
-            assert_eq!(terminal.content().display_offset, terminal.history_size());
+            {
+                let terminal = view.read(cx).terminal.lock();
+                assert_ne!(terminal.history_size(), 0);
+                assert_eq!(terminal.content().display_offset, terminal.history_size());
+            }
 
             let from = cell_position(view.read(cx), 0.1, 0);
             let to = cell_position(view.read(cx), 6.9, 0);
             window.drag(from, to, cx);
             window.press("cmd-c", cx);
             window.drag(top, bottom, cx);
-            assert_eq!(view.read(cx).terminal.content().display_offset, 0);
-            assert_eq!(view.read(cx).terminal.size(), size);
+            assert_eq!(view.read(cx).terminal.lock().content().display_offset, 0);
+            assert_eq!(view.read(cx).terminal.lock().size(), size);
         })
         .unwrap();
     assert_eq!(clipboard(cx).as_deref(), Some("row-000"));
