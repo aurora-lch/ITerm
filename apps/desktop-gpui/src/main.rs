@@ -11,8 +11,8 @@ mod terminal_view;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    if !cfg!(target_os = "macos") {
-        eprintln!("desktop-gpui currently supports macOS only.");
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        eprintln!("desktop-gpui requires macOS or Windows.");
         return ExitCode::FAILURE;
     }
 

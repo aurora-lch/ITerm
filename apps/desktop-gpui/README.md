@@ -1,6 +1,6 @@
 # ITerm · SSH terminal
 
-A native macOS SSH client built with GPUI Kit 0.10.0. The startup dialog opens
+A native desktop SSH client built with GPUI Kit 0.10.0. The startup dialog opens
 one password-authenticated remote shell; the terminal fills the application
 content area. Output is parsed by the independent Alacritty adapter, with no
 local echo or sample terminal output.
@@ -14,6 +14,24 @@ xcode-select --install  # Skip if already installed.
 rustup update stable
 cargo run --locked -p desktop-gpui
 ```
+
+## Debug on Windows (x64)
+
+Install Rust and Visual Studio 2022 Build Tools with **Desktop development with C++**
+and the Windows SDK. From the repository root in Developer PowerShell, run:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+cargo +stable-x86_64-pc-windows-msvc run --locked -p desktop-gpui
+```
+
+For breakpoints, build with the same command using `build` in place of `run`,
+then open `target/debug/desktop-gpui.exe` in Visual Studio and start debugging.
+Leave **Remember password** unchecked on Windows. **Save connection** stores
+profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
+trust file is `%USERPROFILE%\.ssh\known_hosts`.
+
+## Connect to SSH
 
 Enter a hostname/IP address, port (default 22), username and password in the
 connection dialog. For a one-time connection, leave **Save connection** unchecked.
@@ -90,7 +108,7 @@ drag selection, clipboard actions and right-click menu. The macOS
 workflow builds the native application and runs the workspace tests and lint.
 
 Linux can compile and run the headless tests with the native desktop development
-libraries installed; the application runtime remains macOS-only. Headless tests
+libraries installed. Headless tests
 do not establish native Metal appearance, keyboard layout/IME behavior or system
 clipboard integration. On a Mac, check startup/Cancel/retry, password masking,
 typing and Ctrl-C, `vim` navigation, Unicode/IME, dragging through scrollback,

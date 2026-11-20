@@ -1,4 +1,4 @@
-name: Desktop GPUI (macOS)
+name: Desktop GPUI
 
 on:
   pull_request:
@@ -37,3 +37,10 @@ jobs:
         run: cargo +stable test --locked -p desktop-gpui saved_connections::tests::native_keychain_round_trip -- --ignored --exact
       - name: Lint desktop app
         run: cargo +stable clippy --locked -p desktop-gpui --all-targets -- -D warnings
+
+  windows-debug:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows debug executable
+        run: cargo +stable build --locked -p desktop-gpui
