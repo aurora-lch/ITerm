@@ -80,6 +80,7 @@ impl ConnectionStore {
         if !profile.remember_password {
             return Ok(None);
         }
+        let _lock = self.lock()?;
         let account = profile.account();
         if self
             .list()?
@@ -92,33 +93,39 @@ impl ConnectionStore {
         }
     }
 
-    pub fn save(&self, profile: &SavedConnection, password: Option<&str>) -> Result<(), String> {
-        if profile.remember_password != password.is_some() {
-            return Err("Password selection does not match the connection settings.".into());
-        }
-
-        // The separate lock survives atomic replacement of connections.json. Reload
-        // under the lock so independent app instances retain each other's profiles.
-        let _lock = self
-            .lock()
-            .map_err(|err| format!("Could not lock saved connections: {err}"))?;
+    /// `typed_password` replaces a remembered credential. A metadata-only edit
+    /// keeps the existing Keychain entry, even if another instance just rotated it.
+    pub fn save_edit(
+        &self,
+        profile: &SavedConnection,
+        expected: Option<&SavedConnection>,
+        typed_password: Option<&str>,
+    ) -> Result<(), String> {
+        let _lock = self.lock()?;
         let mut profiles = self.list()?;
-        let previous = profiles.iter_mut().find(|p| p.id == profile.id);
-        let was_remembered = previous.as_ref().is_some_and(|p| p.remember_password);
+        let index = profiles.iter().position(|p| p.id == profile.id);
+        let current = index.map(|i| &profiles[i]);
         let account = profile.account();
-        if let Some(previous) = previous {
-            if previous.account() != account {
-                return Err("The saved connection changed. Reopen the connection dialog.".into());
+        if current != expected || current.is_some_and(|p| p.account() != account) {
+            return Err("The saved connection changed. Reopen the connection dialog.".into());
+        }
+        let was_remembered = current.is_some_and(|p| p.remember_password);
+        if typed_password.is_some() && !profile.remember_password
+            || profile.remember_password && !was_remembered && typed_password.is_none()
+        {
+            return Err("Enter a password to remember for this connection.".into());
+        }
+        let change_secret =
+            typed_password.is_some() || (was_remembered && !profile.remember_password);
+        if current == Some(profile) {
+            if change_secret {
+                self.passwords.write(&account, typed_password)?;
             }
-            if previous == profile {
-                return match password {
-                    Some(_) => self.passwords.write(&account, password),
-                    None => Ok(()),
-                };
-            }
-            *previous = profile.clone();
-        } else {
-            profiles.push(profile.clone());
+            return Ok(());
+        }
+        match index {
+            Some(i) => profiles[i] = profile.clone(),
+            None => profiles.push(profile.clone()),
         }
 
         // Stage a complete private file before making changes to the Keychain.
@@ -126,20 +133,43 @@ impl ConnectionStore {
         serde_json::to_writer_pretty(&mut temp, &profiles).map_err(|err| save_error(err.into()))?;
         temp.write_all(b"\n").map_err(save_error)?;
         temp.as_file().sync_all().map_err(save_error)?;
-        if was_remembered || password.is_some() {
-            self.passwords.write(&account, password)?;
+        let original_password = if change_secret && was_remembered {
+            self.passwords.read(&account)?
+        } else {
+            None
+        };
+        if change_secret {
+            self.passwords.write(&account, typed_password)?;
         }
         if let Err(err) = temp.persist(self.directory.join("connections.json")) {
-            // Roll back a newly created secret if its profile couldn't be published.
-            if !was_remembered && password.is_some() {
-                self.passwords.write(&account, None)?;
+            let message = save_error(err.error);
+            if change_secret {
+                self.passwords
+                    .write(&account, original_password.as_deref())
+                    .map_err(|rollback| {
+                        format!("{message}. Also failed to restore the Keychain entry: {rollback}")
+                    })?;
             }
-            return Err(save_error(err.error));
+            return Err(message);
         }
         Ok(())
     }
 
-    fn lock(&self) -> io::Result<File> {
+    #[cfg(test)]
+    pub fn save(&self, profile: &SavedConnection, password: Option<&str>) -> Result<(), String> {
+        let profiles = self.list()?;
+        let previous = profiles.iter().find(|p| p.id == profile.id);
+        self.save_edit(profile, previous, password)
+    }
+
+    // The lock survives atomic replacement of connections.json and covers the
+    // complete read/modify/write transaction, including paired Keychain changes.
+    fn lock(&self) -> Result<File, String> {
+        self.lock_file()
+            .map_err(|err| format!("Could not lock saved connections: {err}"))
+    }
+
+    fn lock_file(&self) -> io::Result<File> {
         let mut directory = fs::DirBuilder::new();
         let mut options = OpenOptions::new();
         #[cfg(unix)]

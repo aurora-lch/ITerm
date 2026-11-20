@@ -133,3 +133,71 @@ fn denied_keychain_access_preserves_the_previous_profile() {
     );
     assert_eq!(store.list().unwrap(), [previous]);
 }
+
+#[test]
+fn renaming_keeps_concurrent_password_updates_and_respects_forget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(tmp.path().join(".ITerm"));
+    let original = example();
+    store.save(&original, Some("first")).unwrap();
+    let mut renamed = original.clone();
+    renamed.name = "Updated name".into();
+
+    store.save(&original, Some("replacement")).unwrap();
+    store.save_edit(&renamed, Some(&original), None).unwrap();
+    assert_eq!(
+        store.password(&renamed).unwrap().as_deref(),
+        Some("replacement")
+    );
+
+    let mut forgotten = renamed.clone();
+    forgotten.remember_password = false;
+    store.save(&forgotten, None).unwrap();
+    assert!(store.save_edit(&original, Some(&renamed), None).is_err());
+    assert_eq!(store.list().unwrap(), [forgotten]);
+    assert!(store.passwords.read(&original.account()).unwrap().is_none());
+}
+
+#[test]
+fn failed_publication_restores_the_old_keychain_value() {
+    struct InterruptedSave {
+        directory: PathBuf,
+        passwords: keychain::TestKeychain,
+    }
+    impl Passwords for InterruptedSave {
+        fn read(&self, account: &str) -> Result<Option<String>, String> {
+            self.passwords.read(account)
+        }
+        fn write(&self, account: &str, value: Option<&str>) -> Result<(), String> {
+            self.passwords.write(account, value)?;
+            if fs::remove_file(self.directory.join("interrupt")).is_ok() {
+                fs::rename(&self.directory, self.directory.with_extension("moved")).unwrap();
+            }
+            Ok(())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join(".ITerm");
+    let store = ConnectionStore {
+        directory: directory.clone(),
+        passwords: Arc::new(InterruptedSave {
+            directory: directory.clone(),
+            passwords: Default::default(),
+        }),
+    };
+    let original = example();
+    store.save(&original, Some("original")).unwrap();
+    let mut updated = original.clone();
+    updated.name = "New name".into();
+    for replacement in [None, Some("new")] {
+        updated.remember_password = replacement.is_some();
+        fs::write(directory.join("interrupt"), "").unwrap();
+        assert!(store.save(&updated, replacement).is_err());
+        fs::rename(directory.with_extension("moved"), &directory).unwrap();
+        assert_eq!(store.list().unwrap(), std::slice::from_ref(&original));
+        assert_eq!(
+            store.password(&original).unwrap().as_deref(),
+            Some("original")
+        );
+    }
+}
