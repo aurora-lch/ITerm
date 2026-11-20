@@ -18,6 +18,11 @@ pub struct ConnectRequest {
 
 impl ConnectionForm {
     pub fn connect_request(&self, known_hosts: Option<PathBuf>) -> Result<ConnectRequest, String> {
+        let config = self.ssh_config(known_hosts)?;
+        ConnectRequest::with_password(config, self.password.clone())
+    }
+
+    pub fn ssh_config(&self, known_hosts: Option<PathBuf>) -> Result<SshConfig, String> {
         let host = self.host.trim();
         let username = self.username.trim();
         if host.is_empty() || host.contains('\0') {
@@ -25,9 +30,6 @@ impl ConnectionForm {
         }
         if username.is_empty() || username.contains('\0') {
             return Err("Enter a username.".into());
-        }
-        if self.password.is_empty() {
-            return Err("Enter a password.".into());
         }
         let port = self
             .port
@@ -47,9 +49,18 @@ impl ConnectionForm {
         };
         let mut config = SshConfig::new(host, username, host_key);
         config.port = port;
-        Ok(ConnectRequest {
+        Ok(config)
+    }
+}
+
+impl ConnectRequest {
+    pub fn with_password(config: SshConfig, password: String) -> Result<Self, String> {
+        if password.is_empty() {
+            return Err("Enter a password.".into());
+        }
+        Ok(Self {
             config,
-            auth: Authentication::Password(self.password.clone()),
+            auth: Authentication::Password(password),
         })
     }
 }

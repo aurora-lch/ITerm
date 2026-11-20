@@ -16,9 +16,18 @@ cargo run --locked -p desktop-gpui
 ```
 
 Enter a hostname/IP address, port (default 22), username and password in the
-connection dialog. A nonempty password is required. Passwords are masked, cleared after submission and never
-persisted. Connection and authentication errors remain in the dialog for retry;
-Cancel also cancels an in-flight connection.
+connection dialog. For a one-time connection, leave **Save connection** unchecked.
+To reuse a connection, check **Save connection** and optionally give it a name.
+Clicking **Connect** saves the profile in `~/.ITerm/connections.json` before
+opening the SSH session. The directory and file are private to your user account.
+
+Select a saved connection to restore its settings. **Remember password** stores
+the password in the macOS Keychain. Leave the password field empty to use the
+remembered password, or type a new one to replace it. To forget a password,
+clear **Remember password** and submit the saved connection. Changing the host,
+port, username, or host fingerprint requires entering a password for the new
+target. Connection and authentication errors appear in the dialog for retry.
+Cancel also cancels an in-flight SSH connection.
 
 Host keys are verified against `~/.ssh/known_hosts`. For a server not already
 trusted there, enter its independently verified `SHA256:…` public-key fingerprint
@@ -64,7 +73,7 @@ synchronized-update deadlines are serviced even while output is idle.
 
 The app imports GPUI types through `gpui-kit` only. Do not add legacy GPUI 0.2.2.
 `core` stays independent of the emulator and frontend. Local PTYs,
-multiple tabs, saved hosts, file-transfer UI and a Swift ABI remain separate work.
+multiple tabs, file-transfer UI and a Swift ABI remain separate work.
 
 ## Verification
 

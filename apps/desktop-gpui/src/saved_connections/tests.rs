@@ -153,7 +153,11 @@ fn renaming_keeps_concurrent_password_updates_and_respects_forget() {
     let mut forgotten = renamed.clone();
     forgotten.remember_password = false;
     store.save(&forgotten, None).unwrap();
-    assert!(store.save_edit(&original, Some(&renamed), None).is_err());
+    assert!(
+        store
+            .save_edit(&original, Some(&renamed), Some("stale"))
+            .is_err()
+    );
     assert_eq!(store.list().unwrap(), [forgotten]);
     assert!(store.passwords.read(&original.account()).unwrap().is_none());
 }
@@ -200,4 +204,26 @@ fn failed_publication_restores_the_old_keychain_value() {
             Some("original")
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "creates a temporary SSH password in the current user's unlocked macOS Keychain"]
+fn native_keychain_round_trip() {
+    // Each run owns a unique account, even if a previous test was interrupted.
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join(".ITerm");
+    let store = ConnectionStore::new(directory.clone());
+    let mut profile = example();
+    let secret = format!("ITerm test {}", Uuid::new_v4());
+    store.save_edit(&profile, None, Some(&secret)).unwrap();
+
+    // Reopen the store to exercise retrieval across independent instances.
+    let reopened = ConnectionStore::new(directory);
+    let from_keychain = reopened.password(&profile).unwrap();
+    let original = profile.clone();
+    profile.remember_password = false;
+    reopened.save_edit(&profile, Some(&original), None).unwrap();
+    assert_eq!(from_keychain.as_deref(), Some(secret.as_str()));
+    assert!(SystemKeychain.read(&profile.account()).unwrap().is_none());
 }
