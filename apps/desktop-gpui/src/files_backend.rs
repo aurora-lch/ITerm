@@ -1,0 +1,370 @@
+//! File operations on the authenticated transport belonging to one terminal.
+
+use std::{fmt::Display, future::Future, path::PathBuf};
+
+use iterm_core::{
+    sftp::{self, Overwrite},
+    ssh::SshConnection,
+};
+use tokio::{runtime::Handle, sync::watch};
+
+#[derive(Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+#[derive(Clone)]
+pub struct FilesBackend {
+    pub host: String,
+    pub runtime: Handle,
+    pub closed: watch::Receiver<bool>,
+    connection: SshConnection,
+}
+
+impl FilesBackend {
+    pub fn new(host: String, connection: SshConnection, closed: watch::Receiver<bool>) -> Self {
+        Self {
+            host,
+            runtime: Handle::current(),
+            closed,
+            connection,
+        }
+    }
+
+    async fn open_channel(&self) -> Result<sftp::SftpSession, String> {
+        self.connection
+            .open_sftp()
+            .await
+            .map_err(|e| operation_error("Could not open SFTP", e))
+    }
+
+    async fn while_connected<T>(
+        &self,
+        operation: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => Err("The SSH session has ended.".into()),
+            result = operation => result,
+        }
+    }
+
+    // Each request owns its channel. Dropping the future closes that channel
+    // even during setup or a stalled transfer, without interrupting the shell.
+    pub async fn list(&self, path: String) -> Result<(String, Vec<RemoteEntry>), String> {
+        self.while_connected(async {
+            let channel = self.open_channel().await?;
+            let directory = channel
+                .canonicalize(path)
+                .await
+                .map_err(|e| operation_error("Could not resolve the directory", e))?;
+            if !valid_directory(&directory) {
+                return Err("The server returned an invalid directory path.".into());
+            }
+            let listing = channel
+                .read_dir(directory.clone())
+                .await
+                .map_err(|e| operation_error("Could not list the directory", e))?;
+            let mut entries: Vec<_> = listing
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let path = child_path(&directory, &name).ok()?;
+                    let kind = entry.file_type();
+                    Some(RemoteEntry {
+                        name,
+                        path,
+                        is_dir: kind.is_dir(),
+                        is_file: kind.is_file(),
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            Ok((directory, entries))
+        })
+        .await
+    }
+
+    pub async fn upload(&self, local: PathBuf, directory: String) -> Result<u64, String> {
+        self.while_connected(async {
+            let name = local
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("The selected file needs a UTF-8 filename.")?;
+            // A Windows SFTP server can interpret a backslash in a Unix basename
+            // as a path separator, allowing a write outside the selected folder.
+            if name.contains('\\') {
+                return Err("Upload filenames cannot contain a backslash.".into());
+            }
+            let remote = child_path(&directory, name)?;
+            let channel = self.open_channel().await?;
+            // SFTP v3 may report only a generic failure for an exclusive open.
+            // Report a known collision clearly and still use exclusive creation.
+            if channel.metadata(remote.clone()).await.is_ok() {
+                return Err(format!("{name} already exists in this directory."));
+            }
+            sftp::upload_file(&channel, local, remote, Overwrite::Deny)
+                .await
+                .map_err(|e| operation_error("Upload failed", e))
+        })
+        .await
+    }
+
+    pub async fn download(&self, remote: String, local: PathBuf) -> Result<u64, String> {
+        self.while_connected(async {
+            let channel = self.open_channel().await?;
+            sftp::download_file(&channel, remote, local, Overwrite::Deny)
+                .await
+                .map_err(|e| operation_error("Download failed", e))
+        })
+        .await
+    }
+}
+
+fn operation_error(action: &str, error: impl Display) -> String {
+    let details = error.to_string();
+    if details.trim().is_empty() {
+        format!("{action}.")
+    } else {
+        format!("{action}: {details}")
+    }
+}
+
+fn valid_directory(directory: &str) -> bool {
+    directory.starts_with('/')
+        && !directory.contains('\0')
+        && !directory.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+fn child_path(directory: &str, name: &str) -> Result<String, String> {
+    if !valid_directory(directory) || matches!(name, "" | "." | "..") || name.contains(['/', '\0'])
+    {
+        return Err("Invalid file path.".into());
+    }
+    Ok(format!("{}/{name}", directory.trim_end_matches('/')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_remote_children_without_native_path_separators() {
+        assert_eq!(child_path("/", "hello 界.txt").unwrap(), "/hello 界.txt");
+        assert_eq!(child_path("/", r"a\b:c").unwrap(), r"/a\b:c");
+        assert_eq!(child_path("/C:/Users", "test").unwrap(), "/C:/Users/test");
+        assert_eq!(
+            child_path("/home/alice/", ".env").unwrap(),
+            "/home/alice/.env"
+        );
+    }
+
+    #[test]
+    fn keeps_server_errors_visible_when_the_failure_has_no_detail() {
+        assert_eq!(operation_error("Upload failed", ""), "Upload failed.");
+        assert_eq!(
+            operation_error("Upload failed", "Access denied"),
+            "Upload failed: Access denied"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_remote_names() {
+        for name in ["", ".", "..", "/outside", "a/b", "bad\0name"] {
+            assert!(child_path("/home/alice", name).is_err(), "{name:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../crates/core/tests/support/sftp_server.rs"]
+pub(crate) mod server;
+
+#[cfg(test)]
+pub(crate) mod transfer_tests {
+    use super::server::{Behavior, DEADLINE, TestServer};
+    use crate::{
+        connection::ConnectRequest,
+        session::{Command, Session, SessionEvent},
+    };
+    use iterm_core::ssh::{Authentication, TerminalSize};
+    use tokio::{runtime::Handle, time::timeout};
+
+    pub(crate) async fn start(server: &TestServer) -> (Session, super::FilesBackend) {
+        start_with_model(
+            server,
+            crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
+                columns: 80,
+                rows: 24,
+            }),
+        )
+        .await
+    }
+
+    async fn start_with_model(
+        server: &TestServer,
+        model: crate::terminal_output::SharedTerminal,
+    ) -> (Session, super::FilesBackend) {
+        let session = Session::start(
+            &Handle::current(),
+            ConnectRequest {
+                config: server.config(),
+                auth: Authentication::Password("secret".into()),
+            },
+            TerminalSize::default(),
+            model,
+        );
+        let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
+            panic!("expected authenticated session")
+        };
+        (session, files)
+    }
+
+    #[tokio::test]
+    async fn navigates_into_a_subdirectory_and_back_to_root() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::Nested).await;
+            let (_session, files) = start(&server).await;
+            let (root, entries) = files.list(".".into()).await.unwrap();
+            let nested = &entries[0];
+            assert_eq!(nested.path, "/nested");
+            assert!(nested.is_dir);
+            assert!(!nested.is_file);
+            let (path, children) = files.list(nested.path.clone()).await.unwrap();
+            assert_eq!(path, "/nested");
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].path, "/nested/inside.bin");
+            assert!(children[0].is_file);
+            assert_eq!(files.list(format!("{path}/..")).await.unwrap().0, root);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_and_transfers_without_replacing_existing_destinations() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::Normal).await;
+            server
+                .files
+                .lock()
+                .unwrap()
+                .insert("/../escape".into(), vec![]);
+            let (_session, files) = start(&server).await;
+            let (home, entries) = files.list(".".into()).await.unwrap();
+            assert_eq!(home, "/");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1].name, "hello.bin");
+            assert_eq!(entries[1].path, "/hello.bin");
+            assert!(entries[1].is_file);
+            assert!(!entries[1].is_dir);
+
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("archive.bin");
+            let local_copy = temp.path().join("copy.bin");
+            std::fs::write(&source, b"hello\0\xff").unwrap();
+            assert_eq!(files.upload(source.clone(), home.clone()).await.unwrap(), 7);
+            std::fs::write(&source, b"replacement").unwrap();
+            assert!(files.upload(source, home).await.is_err());
+            let remote = "/archive.bin".to_owned();
+            assert_eq!(
+                files
+                    .download(remote.clone(), local_copy.clone())
+                    .await
+                    .unwrap(),
+                7
+            );
+            assert_eq!(std::fs::read(&local_copy).unwrap(), b"hello\0\xff");
+            std::fs::write(&local_copy, b"keep").unwrap();
+            assert!(files.download(remote, local_copy.clone()).await.is_err());
+            assert_eq!(std::fs::read(local_copy).unwrap(), b"keep");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_download_releases_its_channel_and_leaves_the_session_open() {
+        timeout(DEADLINE, async {
+            let mut server = TestServer::start(Behavior::SilentRead).await;
+            let (_session, files) = start(&server).await;
+            let temp = tempfile::tempdir().unwrap();
+            let destination = temp.path().join("download");
+            let mut download = Box::pin(files.download("/hello.bin".into(), destination.clone()));
+            tokio::select! {
+                _ = server.read_started.notified() => {}
+                result = &mut download => panic!("expected a pending read: {result:?}"),
+            }
+            drop(download);
+            server.channel_closed().await;
+            assert!(!destination.exists());
+            assert!(files.list(".".into()).await.is_ok());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_rejects_local_names_that_windows_servers_can_treat_as_paths() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::Normal).await;
+            let (_session, files) = start(&server).await;
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join(r"..\escape");
+            std::fs::write(&source, b"data").unwrap();
+            assert!(files.upload(source, "/".into()).await.is_err());
+            assert_eq!(server.files.lock().unwrap().len(), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnecting_to_the_same_host_cannot_reactivate_old_file_operations() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::Normal).await;
+            let (first, stale) = start(&server).await;
+            drop(first);
+            let (_second, current) = start(&server).await;
+            let temp = tempfile::tempdir().unwrap();
+            let local = temp.path().join("new.bin");
+            std::fs::write(&local, b"new").unwrap();
+            assert!(stale.upload(local.clone(), "/".into()).await.is_err());
+            assert_eq!(current.upload(local, "/".into()).await.unwrap(), 3);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_subsystem_leaves_the_terminal_usable() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::Reject).await;
+            let model = crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
+                columns: 80,
+                rows: 24,
+            });
+            let (session, files) = start_with_model(&server, model.clone()).await;
+            assert!(files.list(".".into()).await.is_err());
+            session.send(Command::Write(b"hello".to_vec())).unwrap();
+            loop {
+                session.redraws.recv().await.unwrap();
+                let text: String = model
+                    .lock()
+                    .content()
+                    .display_iter
+                    .map(|cell| cell.c)
+                    .collect();
+                if text.contains("hello") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

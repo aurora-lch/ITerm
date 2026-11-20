@@ -34,6 +34,46 @@ fn open_terminal(
     (handle, view)
 }
 
+#[gpui_kit::test]
+fn remote_files_reuses_its_window_and_closes_independently(cx: &mut TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (session, _observed, _server) = runtime.block_on(crate::session::tests::start());
+    let ready = runtime.block_on(session.events.recv()).unwrap();
+    let (handle, terminal) = open_terminal(&runtime, Some(session), "", cx);
+    handle
+        .update(cx, |_, window, cx| {
+            terminal.update(cx, |terminal, cx| terminal.event(ready, window, cx));
+            window.render_frame(cx);
+            window.click("remote-files", cx);
+        })
+        .unwrap();
+    let first = cx.update(|cx| terminal.read(cx).files_window.unwrap());
+    handle
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("remote-files", cx);
+        })
+        .unwrap();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+    assert_eq!(
+        cx.update(|cx| terminal.read(cx).files_window.unwrap()),
+        first
+    );
+    first
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.press("cmd-w", cx);
+        })
+        .unwrap();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    assert!(cx.update(|cx| terminal.read(cx).connected));
+}
+
 fn cell_position(view: &TerminalView, column: f32, row: usize) -> Point<Pixels> {
     view.bounds.origin
         + point(
@@ -73,7 +113,7 @@ fn connected_session(runtime: &Runtime) -> (Session, UnboundedReceiver<Vec<u8>>,
         let (session, observed, server) = crate::session::tests::start().await;
         assert!(matches!(
             session.events.recv().await.unwrap(),
-            SessionEvent::Ready
+            SessionEvent::Ready(_)
         ));
         (session, observed, server)
     })

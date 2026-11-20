@@ -434,8 +434,16 @@ impl ConnectionDialog {
             return div().child(
                 DialogFooter::new()
                     .child(choice("reject-key", "Reject", HostKeyDecision::Reject))
-                    .child(choice("accept-once", "Accept once", HostKeyDecision::AcceptOnce))
-                    .child(choice("save-key", "Accept and save", HostKeyDecision::AcceptAndStore)),
+                    .child(choice(
+                        "accept-once",
+                        "Accept once",
+                        HostKeyDecision::AcceptOnce,
+                    ))
+                    .child(choice(
+                        "save-key",
+                        "Accept and save",
+                        HostKeyDecision::AcceptAndStore,
+                    )),
             );
         }
         let busy = dialog.busy || dialog.preparing_connection.is_some();

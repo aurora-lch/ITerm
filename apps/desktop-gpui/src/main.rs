@@ -1,6 +1,8 @@
 mod app;
 mod connection;
 mod connection_dialog;
+mod files_backend;
+mod files_window;
 mod input;
 mod saved_connections;
 mod session;

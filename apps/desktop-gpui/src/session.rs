@@ -12,8 +12,8 @@ use iterm_core::{
 };
 use tokio::{runtime::Handle, sync::watch};
 
-use crate::connection::ConnectRequest;
 use crate::terminal_output::{OUTPUT_CHUNK_SIZE, SharedTerminal, TerminalOutput};
+use crate::{connection::ConnectRequest, files_backend::FilesBackend};
 
 pub enum Command {
     Write(Vec<u8>),
@@ -48,7 +48,7 @@ impl ConnectionHandler for DesktopHandler {
 
 pub enum SessionEvent {
     ConfirmHostKey(HostKeyConfirmation),
-    Ready,
+    Ready(FilesBackend),
     Terminal(TerminalEvent),
     Failed(String),
     Ended,
@@ -93,28 +93,23 @@ impl Session {
         let output = TerminalOutput::new(model, redraw_tx);
         let reply_tx = commands.clone();
         let (cancel, mut cancelled) = watch::channel(false);
+        let finished = cancel.clone();
+        let files_closed = cancel.subscribe();
         runtime.spawn(async move {
             let manager = SessionManager::new();
             let result = tokio::select! {
                 biased;
                 _ = cancelled.changed() => None,
-                result = run(&manager, request, size, command_rx, reply_tx, &event_tx, output) => Some(result),
+                result = run(&manager, request, size, (command_rx, reply_tx), &event_tx, output, files_closed) => Some(result),
             };
+            finished.send_replace(true);
             // Also cancels core-owned setup that outlives a dropped connect future.
             manager.shutdown().await;
-            if *cancelled.borrow() {
-                return;
-            }
-            // Cleanup cannot depend on the frontend draining a full event queue.
-            if let Some(Err(error)) = result {
-                tokio::select! {
-                    _ = cancelled.changed() => return,
-                    _ = event_tx.send(SessionEvent::Failed(error)) => {},
+            if let Some(result) = result {
+                if let Err(error) = result {
+                    let _ = event_tx.send(SessionEvent::Failed(error)).await;
                 }
-            }
-            tokio::select! {
-                _ = cancelled.changed() => {},
-                _ = event_tx.send(SessionEvent::Ended) => {},
+                let _ = event_tx.send(SessionEvent::Ended).await;
             }
         });
         Self {
@@ -141,6 +136,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel.send_replace(true);
+        self.events.close();
     }
 }
 
@@ -148,11 +144,12 @@ async fn run(
     manager: &SessionManager,
     request: ConnectRequest,
     size: TerminalSize,
-    commands: Receiver<Command>,
-    replies: Sender<Command>,
+    (commands, replies): (Receiver<Command>, Sender<Command>),
     events: &Sender<SessionEvent>,
     output: TerminalOutput,
+    files_closed: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let host = request.config.host.clone();
     let connection = manager
         .connect_with_options(
             request.config,
@@ -175,7 +172,11 @@ async fn run(
         .await
         .map_err(|error| error.to_string())?;
     events
-        .send(SessionEvent::Ready)
+        .send(SessionEvent::Ready(FilesBackend::new(
+            host,
+            connection,
+            files_closed,
+        )))
         .await
         .map_err(|_| "Window closed.")?;
     pump(terminal, commands, replies, events, output).await
@@ -514,7 +515,8 @@ pub(crate) mod tests {
                 columns: 80,
                 rows: 24,
             });
-            let session = Session::start(&Handle::current(), request, TerminalSize::default(), model);
+            let session =
+                Session::start(&Handle::current(), request, TerminalSize::default(), model);
             timeout(DEADLINE, async {
                 let SessionEvent::ConfirmHostKey(prompt) = session.events.recv().await.unwrap()
                 else {
@@ -527,7 +529,7 @@ pub(crate) mod tests {
                 if decision == HostKeyDecision::Reject {
                     assert!(matches!(event, SessionEvent::Failed(_)));
                 } else {
-                    assert!(matches!(event, SessionEvent::Ready));
+                    assert!(matches!(event, SessionEvent::Ready(_)));
                 }
                 assert_eq!(path.exists(), decision == HostKeyDecision::AcceptAndStore);
             })
@@ -568,7 +570,7 @@ pub(crate) mod tests {
         timeout(DEADLINE, async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session.send(Command::Write(b"burst\r".to_vec())).unwrap();
             // No GPUI event loop or redraw receiver runs during this transfer.
@@ -600,7 +602,7 @@ pub(crate) mod tests {
         timeout(DEADLINE, async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session.send(Command::Write(b"query\r".to_vec())).unwrap();
             assert_eq!(observed.recv().await.unwrap(), b"query\r");
@@ -670,7 +672,7 @@ pub(crate) mod tests {
         timeout(DEADLINE, async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session.send(Command::Write(b"queries\r".to_vec())).unwrap();
             assert_eq!(observed.recv().await.unwrap(), b"queries\r");
@@ -705,7 +707,7 @@ pub(crate) mod tests {
         timeout(Duration::from_secs(2), async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session
                 .send(Command::Write(b"statuses\r".to_vec()))
@@ -818,10 +820,9 @@ pub(crate) mod tests {
             model.clone(),
         );
         timeout(DEADLINE, async {
-            assert!(matches!(
-                session.events.recv().await.unwrap(),
-                SessionEvent::Ready
-            ));
+            let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
+                panic!("expected an authenticated connection")
+            };
             session
                 .send(Command::Write("one 界".as_bytes().to_vec()))
                 .unwrap();
@@ -856,6 +857,8 @@ pub(crate) mod tests {
             assert!(text.contains("ready 界"));
             assert!(text.contains("trailing output"));
             assert_eq!(status, Some(7));
+            assert!(*files.closed.borrow());
+            assert!(files.list(".".into()).await.is_err());
             server.await.unwrap();
         })
         .await
@@ -866,11 +869,12 @@ pub(crate) mod tests {
     async fn dropping_session_closes_live_transport() {
         let (session, _, server) = start().await;
         timeout(DEADLINE, async {
-            assert!(matches!(
-                session.events.recv().await.unwrap(),
-                SessionEvent::Ready
-            ));
+            let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
+                panic!("expected an authenticated connection")
+            };
+            assert!(!*files.closed.borrow());
             drop(session);
+            assert!(*files.closed.borrow());
             server.await.unwrap();
         })
         .await

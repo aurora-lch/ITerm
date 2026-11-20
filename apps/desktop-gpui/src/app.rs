@@ -12,6 +12,7 @@ use tokio::runtime::{Builder, Handle};
 
 use crate::{
     connection_dialog::{ConnectionDialog, DialogEvent},
+    files_window::FilesWindow,
     saved_connections::ConnectionStore,
     terminal_view::{CopySelection, Notice, Paste, SendBacktab, SendTab, TerminalView},
 };
@@ -34,7 +35,15 @@ pub(crate) fn init_app(cx: &mut App) {
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(window) = cx.active_window() {
             cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, _| window.remove_window());
+                let _ = window.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                        && let Ok(files) = root.read(cx).view().clone().downcast::<FilesWindow>()
+                    {
+                        files.update(cx, |files, cx| files.request_close(window, cx));
+                    } else {
+                        window.remove_window();
+                    }
+                });
             });
         }
     });
