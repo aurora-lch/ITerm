@@ -1,11 +1,17 @@
+#[cfg(test)]
+mod interaction_tests;
+mod pointer;
+
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
-    KeyDownEvent, Pixels, Point, ScrollDelta, Task, UTF16Selection, Window,
+    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task, UTF16Selection,
+    Window,
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
+        menu::ContextMenuExt,
     },
     div, point,
     prelude::*,
@@ -21,6 +27,7 @@ use crate::{
     input,
     session::{Command, InputError, Session, SessionEvent},
     terminal_preview::{self, CellMetrics},
+    terminal_scrollbar,
 };
 
 pub enum Notice {
@@ -45,6 +52,8 @@ pub struct TerminalView {
     composition: String,
     composition_selection: std::ops::Range<usize>,
     scroll_pixels: f32,
+    drag_position: Option<Point<Pixels>>,
+    edge_scroll: Option<Task<()>>,
 }
 
 impl EventEmitter<Notice> for TerminalView {}
@@ -77,6 +86,8 @@ impl TerminalView {
             composition: String::new(),
             composition_selection: 0..0,
             scroll_pixels: 0.,
+            drag_position: None,
+            edge_scroll: None,
         }
     }
 
@@ -87,6 +98,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.disconnect(cx);
+        self.scroll_pixels = 0.;
         self.terminal = Terminal::new(self.terminal.size(), 10_000).expect("valid existing size");
         self.connecting = true;
         self.status = "Connecting…".into();
@@ -130,6 +142,7 @@ impl TerminalView {
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.finish_drag();
         self._reader = None;
         self._sync_timer = None;
         self.session = None;
@@ -217,8 +230,45 @@ impl TerminalView {
 
     fn write_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.connected && !text.is_empty() {
-            self.terminal.scroll_display(Scroll::Bottom);
-            self.send(Command::Write(text.as_bytes().to_vec()), cx);
+            self.write_input(text.as_bytes().to_vec(), cx);
+        }
+    }
+
+    fn write_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.finish_drag();
+        self.terminal.clear_selection();
+        self.terminal.scroll_display(Scroll::Bottom);
+        self.send(Command::Write(bytes), cx);
+        cx.notify();
+    }
+
+    fn copyable_text(&self) -> Option<String> {
+        self.terminal
+            .selected_text()
+            .filter(|text| !text.is_empty())
+    }
+
+    fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.copyable_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.connected
+            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && !text.is_empty()
+        {
+            self.write_input(input::paste(&text, self.terminal.content().mode), cx);
+        }
+    }
+
+    fn set_display_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let current = self.terminal.content().display_offset;
+        let target = offset.min(self.terminal.history_size());
+        if current != target {
+            self.terminal
+                .scroll_display(Scroll::Delta(target as i32 - current as i32));
             cx.notify();
         }
     }
@@ -325,15 +375,57 @@ impl TerminalView {
         }
     }
 
+    fn scroll_wheel(
+        &mut self,
+        event: &gpui_kit::ScrollEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pixels = match event.delta {
+            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+            ScrollDelta::Lines(delta) => delta.y * self.metrics.height,
+        };
+        self.scroll_pixels += pixels;
+        let lines = (self.scroll_pixels / self.metrics.height) as i32;
+        if lines != 0 {
+            self.scroll_pixels -= lines as f32 * self.metrics.height;
+            if self.terminal.content().mode.contains(TermMode::ALT_SCREEN) {
+                if !self
+                    .terminal
+                    .content()
+                    .mode
+                    .contains(TermMode::ALTERNATE_SCROLL)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                let key = if lines > 0 { "up" } else { "down" };
+                let stroke = gpui_kit::Keystroke {
+                    key: key.into(),
+                    ..Default::default()
+                };
+                if let Some(bytes) = input::encode_key(&stroke, self.terminal.content().mode) {
+                    self.send(
+                        Command::Write(bytes.repeat(lines.unsigned_abs().min(64) as usize)),
+                        cx,
+                    );
+                }
+            } else {
+                self.terminal.scroll_display(Scroll::Delta(lines));
+                self.extend_drag();
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.connected || !self.composition.is_empty() {
             return;
         }
         if let Some(bytes) = input::encode_key(&event.keystroke, self.terminal.content().mode) {
-            self.terminal.scroll_display(Scroll::Bottom);
-            self.send(Command::Write(bytes), cx);
+            self.write_input(bytes, cx);
             cx.stop_propagation();
-            cx.notify();
         }
     }
 }
@@ -355,6 +447,7 @@ impl Render for TerminalView {
         };
         let view = cx.entity();
         let paint_view = view.clone();
+        let menu_view = view.clone();
         let focus = self.focus.clone();
         let cursor = self.terminal.content().cursor;
         let terminal_area = div()
@@ -362,16 +455,14 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .relative()
-            .w_full()
             .flex_1()
-            .min_h_0()
+            .min_w_0()
+            .h_full()
             .overflow_hidden()
+            .cursor_text()
             .bg(rgb(0x15181e))
             .text_color(rgb(0xe4e7ef))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &SendTab, window, cx| {
                 this.key_down(
@@ -395,55 +486,8 @@ impl Render for TerminalView {
                     cx,
                 );
             }))
-            .on_action(cx.listener(|this, _: &Paste, _, cx| {
-                if this.connected
-                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                {
-                    this.terminal.scroll_display(Scroll::Bottom);
-                    let bytes = input::paste(&text, this.terminal.content().mode);
-                    this.send(Command::Write(bytes), cx);
-                    cx.notify();
-                }
-            }))
-            .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-                let pixels = match event.delta {
-                    ScrollDelta::Pixels(delta) => f32::from(delta.y),
-                    ScrollDelta::Lines(delta) => delta.y * this.metrics.height,
-                };
-                this.scroll_pixels += pixels;
-                let lines = (this.scroll_pixels / this.metrics.height) as i32;
-                if lines != 0 {
-                    this.scroll_pixels -= lines as f32 * this.metrics.height;
-                    if this.terminal.content().mode.contains(TermMode::ALT_SCREEN) {
-                        if !this
-                            .terminal
-                            .content()
-                            .mode
-                            .contains(TermMode::ALTERNATE_SCROLL)
-                        {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        let key = if lines > 0 { "up" } else { "down" };
-                        let stroke = gpui_kit::Keystroke {
-                            key: key.into(),
-                            ..Default::default()
-                        };
-                        if let Some(bytes) =
-                            input::encode_key(&stroke, this.terminal.content().mode)
-                        {
-                            this.send(
-                                Command::Write(bytes.repeat(lines.unsigned_abs().min(64) as usize)),
-                                cx,
-                            );
-                        }
-                    } else {
-                        this.terminal.scroll_display(Scroll::Delta(lines));
-                    }
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
             .child(terminal_preview::render_grid(&self.terminal, metrics, cx))
             .child(
                 gpui_kit::canvas(
@@ -455,6 +499,7 @@ impl Render for TerminalView {
                         });
                     },
                     move |bounds, _, window, cx| {
+                        Self::track_drag(&paint_view, window);
                         window.handle_input(
                             &focus,
                             ElementInputHandler::new(bounds, paint_view),
@@ -477,12 +522,40 @@ impl Render for TerminalView {
                         .underline()
                         .child(self.composition.clone()),
                 )
+            })
+            .context_menu(move |menu, _, cx| {
+                let view = menu_view.read(cx);
+                menu.action_context(view.focus.clone())
+                    .menu_with_enable(
+                        "Copy",
+                        Box::new(CopySelection),
+                        view.copyable_text().is_some(),
+                    )
+                    .menu_with_enable("Paste", Box::new(Paste), view.connected)
             });
+        let scrollbar_view = cx.entity();
+        let scrollbar = terminal_scrollbar::render(
+            self.terminal.history_size(),
+            self.terminal.content().display_offset,
+            usize::from(self.terminal.size().rows),
+            move |offset, _, cx| {
+                scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
+            },
+        );
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(terminal_area)
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .on_scroll(cx.listener(Self::scroll_wheel))
+                    .child(terminal_area)
+                    .child(scrollbar),
+            )
             .when(!self.connected && !self.connecting, |view| {
                 view.child(
                     div()
@@ -508,7 +581,7 @@ impl Render for TerminalView {
     }
 }
 
-gpui_kit::actions!(terminal, [Paste, SendTab, SendBacktab]);
+gpui_kit::actions!(terminal, [CopySelection, Paste, SendTab, SendBacktab]);
 
 /// Convert native UTF-16 ranges to UTF-8 boundaries without splitting a scalar.
 /// Native text services may ask for a subrange inside a surrogate pair.
@@ -909,7 +982,11 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 let view = view.read(cx);
-                assert_eq!(view.bounds.size, window.viewport_size());
+                assert_eq!(view.bounds.size.height, window.viewport_size().height);
+                assert_eq!(
+                    view.bounds.size.width + px(terminal_scrollbar::GUTTER_WIDTH),
+                    window.viewport_size().width
+                );
                 assert_eq!(
                     view.terminal.size(),
                     input::grid_size(

@@ -6,13 +6,19 @@ use std::{fmt, sync::mpsc, time::Instant};
 use alacritty_terminal::{
     event::EventListener,
     grid::Dimensions,
-    term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Osc52, Term},
+    index::{Column, Line, Point},
+    selection::{Selection, SelectionRange, SelectionType as AlacrittySelectionType},
+    term::{
+        Config, MIN_COLUMNS, MIN_SCREEN_LINES, Osc52, RenderableCursor, Term, cell::LineLength,
+        viewport_to_point,
+    },
     vte::ansi::Processor,
 };
 
 pub use alacritty_terminal::{
     event::{Event, WindowSize},
     grid::Scroll,
+    index::Side,
     term::{
         RenderableContent, TermMode,
         cell::{Cell, Flags},
@@ -21,6 +27,14 @@ pub use alacritty_terminal::{
     },
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
+
+/// How a pointer selection expands from its anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionType {
+    Simple,
+    Semantic,
+    Lines,
+}
 
 /// Character dimensions. Pixel dimensions belong to the renderer and transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,11 +166,147 @@ impl Terminal {
     /// Borrow the visible cells, cursor, modes, selection, and dynamic colors.
     /// Use `point_to_viewport` with `display_offset` when positioning cells.
     pub fn content(&self) -> RenderableContent<'_> {
-        self.term.renderable_content()
+        let grid = self.term.grid();
+        let mode = *self.term.mode();
+        let mut point = if mode.contains(TermMode::VI) {
+            self.term.vi_mode_cursor.point
+        } else {
+            grid.cursor.point
+        };
+        // DCH can leave the cursor on an unpaired spacer, including at column zero.
+        if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER)
+            && point.column > 0
+            && grid[point.line][point.column - 1]
+                .flags
+                .contains(Flags::WIDE_CHAR)
+        {
+            point.column -= 1;
+        }
+        let shape = if mode.intersects(TermMode::VI | TermMode::SHOW_CURSOR) {
+            self.term.cursor_style().shape
+        } else {
+            CursorShape::Hidden
+        };
+        RenderableContent {
+            display_iter: grid.display_iter(),
+            cursor: RenderableCursor { point, shape },
+            selection: self.selection_range(),
+            display_offset: grid.display_offset(),
+            colors: self.term.colors(),
+            mode,
+        }
     }
 
     pub fn scroll_display(&mut self, scroll: Scroll) {
         self.term.scroll_display(scroll);
+    }
+
+    /// Number of lines currently retained above the active screen.
+    pub fn history_size(&self) -> usize {
+        self.term.history_size()
+    }
+
+    /// Begin a selection at a cell side in the current viewport, replacing the previous selection.
+    pub fn start_selection(&mut self, kind: SelectionType, row: usize, col: usize, side: Side) {
+        let point = self.selection_point(row, col);
+        let kind = match kind {
+            SelectionType::Simple => AlacrittySelectionType::Simple,
+            SelectionType::Semantic => AlacrittySelectionType::Semantic,
+            SelectionType::Lines => AlacrittySelectionType::Lines,
+        };
+        self.term.selection = Some(Selection::new(kind, point, side));
+    }
+
+    /// Move the active selection's endpoint, clamping the cell to the current viewport.
+    pub fn update_selection(&mut self, row: usize, col: usize, side: Side) {
+        let point = self.selection_point(row, col);
+        if let Some(selection) = &mut self.term.selection {
+            selection.update(point, side);
+        }
+    }
+
+    fn selection_point(&self, row: usize, col: usize) -> Point {
+        let row = row.min(self.term.screen_lines() - 1);
+        let col = Column(col.min(self.term.columns() - 1));
+        viewport_to_point(self.term.grid().display_offset(), Point::new(row, col))
+    }
+
+    /// Remove the active selection.
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// Extract the selected text using the grid's wrap and Unicode cell information.
+    pub fn selected_text(&self) -> Option<String> {
+        let selection = self.term.selection.as_ref()?;
+        let range = self.selection_range()?;
+        let last_col = self.term.last_column();
+        let mut text = String::new();
+        for line in (range.start.line.0..=range.end.line.0).map(Line) {
+            let row = &self.term.grid()[line];
+            let mut first = if line == range.start.line {
+                range.start.column
+            } else {
+                Column(0)
+            };
+            let mut last = if line == range.end.line {
+                range.end.column
+            } else {
+                last_col
+            };
+            let hard_break = last == last_col && {
+                let occupied = row.line_length();
+                occupied == 0 || !row[occupied - 1].flags.contains(Flags::WRAPLINE)
+            };
+
+            // Alacritty 0.26 looks one column left of a trailing spacer and one
+            // row above a wrap placeholder. Skip unpaired spacers and let the
+            // following row provide a wrapped glyph (including combining marks).
+            while first <= last
+                && row[first].flags.contains(Flags::WIDE_CHAR_SPACER)
+                && (first == 0 || !row[first - 1].flags.contains(Flags::WIDE_CHAR))
+            {
+                first += 1;
+            }
+            if last == last_col && row[last].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                last -= 1;
+            }
+            if first <= last {
+                text.push_str(
+                    &self
+                        .term
+                        .bounds_to_string(Point::new(line, first), Point::new(line, last)),
+                );
+            }
+            if hard_break {
+                text.push('\n');
+            }
+        }
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        if selection.ty == AlacrittySelectionType::Lines {
+            text.push('\n');
+        }
+        Some(text)
+    }
+
+    fn selection_range(&self) -> Option<SelectionRange> {
+        let mut range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let end = range.end;
+        let grid = self.term.grid();
+        if end.column == self.term.last_column()
+            && end.line < self.term.bottommost_line()
+            && grid[end]
+                .flags
+                .contains(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            let glyph = Point::new(end.line + 1, Column(0));
+            if grid[glyph].flags.contains(Flags::WIDE_CHAR) {
+                range.end = glyph;
+            }
+        }
+        Some(range)
     }
 
     /// Drain events exactly once, in emission order. `Event::PtyWrite` contains

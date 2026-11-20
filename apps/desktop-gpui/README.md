@@ -33,14 +33,18 @@ keyboard-interactive authentication UI in this first version.
 - Enter, Tab, Backspace, Escape, arrows, Home/End, Insert/Delete, Page Up/Down,
   F1–F12 and Ctrl combinations (including Ctrl-C, Ctrl-D and Ctrl-L) are encoded
   for the terminal. Arrow keys honor application-cursor mode.
-- Cmd-V pastes, honoring bracketed-paste mode. Non-bracketed paste converts
-  newlines to carriage returns. A paste is limited to 1 MiB; if input cannot be
-  queued, the session closes with an explicit error rather than silently losing
-  or replaying input. Option-key text uses the native macOS keyboard layout.
-- Scroll the mouse/trackpad through scrollback; alternate-screen applications
-  receive arrow sequences for wheel scrolling unless they disable alternate
-  scrolling (DEC mode 1007). Terminal mouse reporting and
-  selection/copy are not implemented yet.
+- Drag to select text, double-click to select a word, or triple-click to select
+  a line. Drag past the top or bottom to extend the selection through history.
+  Cmd-C copies the selection, preserving Unicode and logical line breaks.
+- Right-click the terminal for **Copy** and **Paste**. Copy also works after
+  disconnection. Cmd-V and **Paste** both honor bracketed-paste mode. Ordinary
+  paste converts newlines to carriage returns. A paste is limited to 1 MiB.
+  If input cannot be queued, the session closes and reports the error.
+  Option-key text uses the native macOS keyboard layout.
+- Browse scrollback with the mouse wheel or trackpad, drag the scrollbar, or
+  click its track to jump. The thumb at the bottom marks live output.
+  Alternate-screen applications receive arrow sequences for wheel scrolling
+  when alternate scrolling (DEC mode 1007) is enabled. Pointer selection is local.
 - Resize the window to update both the emulator and remote PTY using measured
   monospace cell widths. There is no fixed 80-column preview.
 - Cmd-N or **New Connection…** opens the dialog. Submitting replaces the current
@@ -72,14 +76,16 @@ cargo clippy --locked -p desktop-gpui --all-targets -- -D warnings
 
 Tests include connection validation, control/paste encoding, grid sizing and real
 loopback SSH checks for ordered input/output, resize, trailing output after exit
-status and cancellation. GPUI headless tests exercise dialog behavior. The macOS
+status and cancellation. GPUI headless tests exercise the dialog, scrollbar,
+drag selection, clipboard actions and right-click menu. The macOS
 workflow builds the native application and runs the workspace tests and lint.
 
 Linux can compile and run the headless tests with the native desktop development
 libraries installed; the application runtime remains macOS-only. Headless tests
 do not establish native Metal appearance, keyboard layout/IME behavior or system
 clipboard integration. On a Mac, check startup/Cancel/retry, password masking,
-typing and Ctrl-C, `vim` navigation, Unicode/IME, Cmd-V, resizing, remote exit,
+typing and Ctrl-C, `vim` navigation, Unicode/IME, dragging through scrollback,
+copying into another app, pasting from its clipboard, resizing, remote exit,
 Cmd-N replacement, and native/Cmd-W/Cmd-Q closure with an actual SSH server.
 
 Application-keypad mode is not implemented: the pinned macOS GPUI keystroke API
