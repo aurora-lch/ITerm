@@ -12,6 +12,7 @@ use tokio::runtime::{Builder, Handle};
 
 use crate::{
     connection_dialog::{ConnectionDialog, DialogEvent},
+    saved_connections::ConnectionStore,
     terminal_view::{CopySelection, Notice, Paste, SendBacktab, SendTab, TerminalView},
 };
 
@@ -55,6 +56,7 @@ pub fn run() {
         .build()
         .expect("failed to start SSH runtime");
     let handle = runtime.handle().clone();
+    let connections = ConnectionStore::from_home();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -76,7 +78,7 @@ pub fn run() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| Desktop::new(handle.clone(), window, cx)),
+                |window, cx| cx.new(|cx| Desktop::new(handle.clone(), connections, window, cx)),
             )
             .expect("failed to open ITerm window");
             cx.activate(true);
@@ -88,13 +90,19 @@ pub fn run() {
 
 struct Desktop {
     terminal: Entity<TerminalView>,
+    connections: Result<ConnectionStore, String>,
     form: Option<Entity<ConnectionDialog>>,
     _terminal_subscription: Subscription,
     _form_subscription: Option<Subscription>,
 }
 
 impl Desktop {
-    fn new(runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        runtime: Handle,
+        connections: Result<ConnectionStore, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let terminal = cx.new(|cx| TerminalView::new(runtime, cx));
         terminal.read(cx).focus.clone().focus(window, cx);
         let subscription = cx.subscribe_in(
@@ -132,6 +140,7 @@ impl Desktop {
         cx.defer_in(window, |this, window, cx| this.open_connection(window, cx));
         Self {
             terminal,
+            connections,
             form: None,
             _terminal_subscription: subscription,
             _form_subscription: None,
@@ -142,7 +151,7 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return;
         }
-        let form = cx.new(|cx| ConnectionDialog::new(window, cx));
+        let form = cx.new(|cx| ConnectionDialog::new(self.connections.clone(), window, cx));
         self._form_subscription = Some(cx.subscribe_in(
             &form,
             window,
@@ -176,6 +185,7 @@ impl Desktop {
                 .width(px(480.))
                 .overlay_closable(false)
                 .child(form.clone())
+                .footer(ConnectionDialog::footer(&form, cx))
                 .on_ok(move |_, window, cx| {
                     confirm_form.update(cx, |form, cx| form.submit(window, cx));
                     false
@@ -189,7 +199,7 @@ impl Desktop {
 
     fn dismiss_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = self.form.take() {
-            form.update(cx, |form, cx| form.clear_password(window, cx));
+            form.update(cx, |form, cx| form.dismiss(window, cx));
         }
         self._form_subscription = None;
         self.terminal.update(cx, |terminal, cx| {
@@ -224,7 +234,14 @@ mod tests {
         cx.update(init_app);
         let (window, _) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| Desktop::new(runtime.handle().clone(), window, cx))
+                cx.new(|cx| {
+                    Desktop::new(
+                        runtime.handle().clone(),
+                        Err("No test store.".into()),
+                        window,
+                        cx,
+                    )
+                })
             })
             .unwrap()
         });
@@ -244,7 +261,14 @@ mod tests {
         cx.update(gpui_kit::init);
         let (window, desktop) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| Desktop::new(runtime.handle().clone(), window, cx))
+                cx.new(|cx| {
+                    Desktop::new(
+                        runtime.handle().clone(),
+                        Err("No test store.".into()),
+                        window,
+                        cx,
+                    )
+                })
             })
             .unwrap()
         });
@@ -278,7 +302,14 @@ mod tests {
         cx.update(gpui_kit::init);
         let (window, desktop) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| Desktop::new(runtime.handle().clone(), window, cx))
+                cx.new(|cx| {
+                    Desktop::new(
+                        runtime.handle().clone(),
+                        Err("No test store.".into()),
+                        window,
+                        cx,
+                    )
+                })
             })
             .unwrap()
         });

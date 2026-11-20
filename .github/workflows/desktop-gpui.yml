@@ -33,5 +33,7 @@ jobs:
         run: cargo +stable build --locked -p desktop-gpui
       - name: Test workspace
         run: cargo +stable test --locked --workspace
+      - name: Verify native Keychain storage
+        run: cargo +stable test --locked -p desktop-gpui saved_connections::tests::native_keychain_round_trip -- --ignored --exact
       - name: Lint desktop app
         run: cargo +stable clippy --locked -p desktop-gpui --all-targets -- -D warnings

@@ -9,6 +9,14 @@ iterm-core = { package = "core", path = "../../crates/core" }
 terminal-alacritty = { path = "../../crates/terminal-alacritty" }
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+security-framework-sys = "2"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.10.0", features = ["test-support"] }
