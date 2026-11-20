@@ -100,6 +100,26 @@ const OUTPUT: &str = "x界e\u{301}\r\nnext!";
 const SELECTION: &str = "界e\u{301}\nne";
 
 #[gpui_kit::test]
+fn canvas_paints_one_background_across_wide_text_and_spaces(cx: &mut TestAppContext) {
+    let runtime = Runtime::new().unwrap();
+    let (handle, view) = open_terminal(&runtime, None, "\x1b[48;2;10;20;30m界  A\x1b[0m", cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let color: gpui_kit::Background = gpui_kit::rgb(0x0a141e).into();
+            let spans: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == color)
+                .collect();
+            assert_eq!(spans.len(), 1);
+            let width = spans[0].bounds.size.width.0 / window.scale_factor();
+            assert!((width - 5. * view.read(cx).metrics.width).abs() <= 1.);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn stationary_click_during_output_does_not_select_scrolled_text(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
     let (handle, view) = open_terminal(&runtime, None, "", cx);
