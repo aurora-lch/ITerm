@@ -2,7 +2,7 @@
 mod interaction_tests;
 mod pointer;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
@@ -18,7 +18,7 @@ use gpui_kit::{
     px, rgb, size,
 };
 use iterm_core::ssh::{TerminalEvent, TerminalSize as RemoteSize};
-use terminal_alacritty::{Event, Scroll, TermMode, Terminal, TerminalSize, WindowSize};
+use terminal_alacritty::{Scroll, TermMode, TerminalSize};
 use tokio::runtime::Handle;
 
 use crate::{
@@ -26,6 +26,7 @@ use crate::{
     connection::ConnectRequest,
     input,
     session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent},
+    terminal_output::{SharedTerminal, new_terminal},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
 };
@@ -40,10 +41,10 @@ pub enum Notice {
 pub struct TerminalView {
     runtime: Handle,
     pub focus: FocusHandle,
-    terminal: Terminal,
+    terminal: SharedTerminal,
     session: Option<Session>,
     _reader: Option<Task<()>>,
-    _sync_timer: Option<Task<()>>,
+    _redraw_reader: Option<Task<()>>,
     pub connecting: bool,
     connected: bool,
     status: String,
@@ -64,17 +65,13 @@ impl TerminalView {
         Self {
             runtime,
             focus: cx.focus_handle(),
-            terminal: Terminal::new(
-                TerminalSize {
-                    columns: 80,
-                    rows: 24,
-                },
-                10_000,
-            )
-            .expect("valid initial size"),
+            terminal: new_terminal(TerminalSize {
+                columns: 80,
+                rows: 24,
+            }),
             session: None,
             _reader: None,
-            _sync_timer: None,
+            _redraw_reader: None,
             connecting: false,
             connected: false,
             status: "Connect to an SSH host".into(),
@@ -100,31 +97,33 @@ impl TerminalView {
     ) {
         self.disconnect(cx);
         self.scroll_pixels = 0.;
-        self.terminal = Terminal::new(self.terminal.size(), 10_000).expect("valid existing size");
+        let size = self.terminal.lock().size();
+        self.terminal = new_terminal(size);
+        {
+            let mut terminal = self.terminal.lock();
+            terminal.cell_width = self.metrics.width as u16;
+            terminal.cell_height = self.metrics.height as u16;
+        }
         self.connecting = true;
         self.status = "Connecting…".into();
         self.exit = None;
         self.composition.clear();
         self.composition_selection = 0..0;
-        let session = Session::start(&self.runtime, request, self.remote_size());
+        let session = Session::start(
+            &self.runtime,
+            request,
+            self.remote_size(),
+            self.terminal.clone(),
+        );
         let events = session.events.clone();
+        let redraws = session.redraws.clone();
         self.session = Some(session);
         self._reader = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                let mut batch = vec![event];
-                for _ in 0..63 {
-                    match events.try_recv() {
-                        Ok(event) => batch.push(event),
-                        Err(_) => break,
-                    }
-                }
                 if cx
                     .update(|window, cx| {
                         this.update(cx, |this, cx| {
-                            for event in batch {
-                                this.event(event, window, cx);
-                            }
-                            this.schedule_sync(window, cx);
+                            this.event(event, window, cx);
                             cx.notify();
                         })
                     })
@@ -132,10 +131,20 @@ impl TerminalView {
                 {
                     break;
                 }
-                // Yield under continuous output, batching repaints at most once
-                // per 8 ms while preserving every byte and lifecycle event.
+            }
+        }));
+        self._redraw_reader = Some(cx.spawn_in(window, async move |this, cx| {
+            while redraws.recv().await.is_ok() {
+                if cx
+                    .update(|window, cx| this.update(cx, |this, cx| this.redraw(window, cx)))
+                    .is_err()
+                {
+                    break;
+                }
+                // Only repaint notifications are throttled. The background
+                // parser keeps draining SSH, with one pending invalidation.
                 cx.background_executor()
-                    .timer(Duration::from_millis(8))
+                    .timer(Duration::from_millis(4))
                     .await;
             }
         }));
@@ -145,7 +154,7 @@ impl TerminalView {
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.finish_drag();
         self._reader = None;
-        self._sync_timer = None;
+        self._redraw_reader = None;
         self.session = None;
         self.connected = false;
         self.connecting = false;
@@ -156,7 +165,7 @@ impl TerminalView {
     }
 
     fn remote_size(&self) -> RemoteSize {
-        let size = self.terminal.size();
+        let size = self.terminal.lock().size();
         RemoteSize {
             columns: u32::from(size.columns),
             rows: u32::from(size.rows),
@@ -174,12 +183,6 @@ impl TerminalView {
                 // A resize may have occurred while SSH was authenticating.
                 self.send(Command::Resize(self.remote_size()), cx);
                 cx.emit(Notice::Connected);
-            }
-            SessionEvent::Terminal(
-                TerminalEvent::Data(bytes) | TerminalEvent::ExtendedData { data: bytes, .. },
-            ) => {
-                self.terminal.feed(&bytes);
-                self.host_events(window, cx);
             }
             SessionEvent::Terminal(TerminalEvent::ExitStatus(code)) => {
                 self.exit = Some(format!("Remote shell exited with status {code}"))
@@ -203,7 +206,7 @@ impl TerminalView {
                     self.status = "Connection closed".into();
                 }
                 self.session = None;
-                self.host_events(window, cx);
+                self.redraw(window, cx);
                 cx.emit(Notice::Ended);
             }
             _ => {}
@@ -238,14 +241,18 @@ impl TerminalView {
 
     fn write_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.finish_drag();
-        self.terminal.clear_selection();
-        self.terminal.scroll_display(Scroll::Bottom);
+        {
+            let mut terminal = self.terminal.lock();
+            terminal.clear_selection();
+            terminal.scroll_display(Scroll::Bottom);
+        }
         self.send(Command::Write(bytes), cx);
         cx.notify();
     }
 
     fn copyable_text(&self) -> Option<String> {
         self.terminal
+            .lock()
             .selected_text()
             .filter(|text| !text.is_empty())
     }
@@ -261,16 +268,22 @@ impl TerminalView {
             && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             && !text.is_empty()
         {
-            self.write_input(input::paste(&text, self.terminal.content().mode), cx);
+            let mode = self.terminal.lock().content().mode;
+            self.write_input(input::paste(&text, mode), cx);
         }
     }
 
     fn set_display_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let current = self.terminal.content().display_offset;
-        let target = offset.min(self.terminal.history_size());
-        if current != target {
-            self.terminal
-                .scroll_display(Scroll::Delta(target as i32 - current as i32));
+        let changed = {
+            let mut terminal = self.terminal.lock();
+            let current = terminal.content().display_offset;
+            let target = offset.min(terminal.history_size());
+            if current != target {
+                terminal.scroll_display(Scroll::Delta(target as i32 - current as i32));
+            }
+            current != target
+        };
+        if changed {
             cx.notify();
         }
     }
@@ -297,82 +310,42 @@ impl TerminalView {
         self.write_text(&text, cx);
     }
 
-    fn host_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for event in self.terminal.take_events() {
-            match event {
-                Event::PtyWrite(text) => self.send(Command::Write(text.into_bytes()), cx),
-                Event::TextAreaSizeRequest(format) => {
-                    let size = self.terminal.size();
-                    let reply = format(WindowSize {
-                        num_lines: size.rows,
-                        num_cols: size.columns,
-                        cell_width: self.metrics.width as u16,
-                        cell_height: self.metrics.height as u16,
-                    });
-                    self.send(Command::Write(reply.into_bytes()), cx);
-                }
-                Event::ColorRequest(index, format) => {
-                    let color =
-                        terminal_preview::query_color(index, self.terminal.content().colors);
-                    self.send(Command::Write(format(color).into_bytes()), cx);
-                }
-                Event::Title(title) => window.set_window_title(&format!(
-                    "ITerm — {}",
-                    title
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(160)
-                        .collect::<String>()
-                )),
-                _ => {}
-            }
+    fn redraw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.terminal.lock().title.take();
+        if let Some(title) = title {
+            window.set_window_title(&format!("ITerm — {title}"));
         }
-    }
-
-    fn schedule_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self._sync_timer = self
-            .terminal
-            .synchronized_update_deadline()
-            .map(|deadline| {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(deadline.saturating_duration_since(Instant::now()))
-                        .await;
-                    let _ = cx.update(|window, cx| {
-                        this.update(cx, |this, cx| {
-                            if this.terminal.expire_synchronized_update(Instant::now()) {
-                                this.host_events(window, cx);
-                                cx.notify();
-                            }
-                        })
-                    });
-                })
-            });
+        cx.notify();
     }
 
     fn resize(
         &mut self,
         bounds: Bounds<Pixels>,
         metrics: CellMetrics,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.bounds = bounds;
         self.metrics = metrics;
+        {
+            let mut terminal = self.terminal.lock();
+            terminal.cell_width = metrics.width as u16;
+            terminal.cell_height = metrics.height as u16;
+        }
         let size = input::grid_size(
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
             metrics.width,
             metrics.height,
         );
-        if size != self.terminal.size() {
+        if size != self.terminal.lock().size() {
             self.terminal
+                .lock()
                 .resize(size)
                 .expect("grid_size returns valid dimensions");
             if self.connected {
                 self.send(Command::Resize(self.remote_size()), cx);
             }
-            self.host_events(window, cx);
             cx.notify();
         }
     }
@@ -391,13 +364,9 @@ impl TerminalView {
         let lines = (self.scroll_pixels / self.metrics.height) as i32;
         if lines != 0 {
             self.scroll_pixels -= lines as f32 * self.metrics.height;
-            if self.terminal.content().mode.contains(TermMode::ALT_SCREEN) {
-                if !self
-                    .terminal
-                    .content()
-                    .mode
-                    .contains(TermMode::ALTERNATE_SCROLL)
-                {
+            let mode = self.terminal.lock().content().mode;
+            if mode.contains(TermMode::ALT_SCREEN) {
+                if !mode.contains(TermMode::ALTERNATE_SCROLL) {
                     cx.stop_propagation();
                     return;
                 }
@@ -406,14 +375,14 @@ impl TerminalView {
                     key: key.into(),
                     ..Default::default()
                 };
-                if let Some(bytes) = input::encode_key(&stroke, self.terminal.content().mode) {
+                if let Some(bytes) = input::encode_key(&stroke, mode) {
                     self.send(
                         Command::Write(bytes.repeat(lines.unsigned_abs().min(64) as usize)),
                         cx,
                     );
                 }
             } else {
-                self.terminal.scroll_display(Scroll::Delta(lines));
+                self.terminal.lock().scroll_display(Scroll::Delta(lines));
                 self.extend_drag();
             }
             cx.notify();
@@ -425,7 +394,8 @@ impl TerminalView {
         if !self.connected || !self.composition.is_empty() {
             return;
         }
-        if let Some(bytes) = input::encode_key(&event.keystroke, self.terminal.content().mode) {
+        let mode = self.terminal.lock().content().mode;
+        if let Some(bytes) = input::encode_key(&event.keystroke, mode) {
             self.write_input(bytes, cx);
             cx.stop_propagation();
         }
@@ -451,7 +421,18 @@ impl Render for TerminalView {
         let paint_view = view.clone();
         let menu_view = view.clone();
         let focus = self.focus.clone();
-        let cursor = self.terminal.content().cursor;
+        // Build owned paint data and scalar metadata under a single short lock.
+        // Text shaping and GPU painting happen after the guard is released.
+        let (cursor, grid, history, offset, rows) = {
+            let terminal = self.terminal.lock();
+            (
+                terminal.content().cursor,
+                terminal_preview::render_grid(&terminal, metrics, cx),
+                terminal.history_size(),
+                terminal.content().display_offset,
+                usize::from(terminal.size().rows),
+            )
+        };
         let terminal_area = div()
             .id("ssh-terminal")
             .key_context("Terminal")
@@ -490,7 +471,7 @@ impl Render for TerminalView {
             }))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
-            .child(terminal_preview::render_grid(&self.terminal, metrics, cx))
+            .child(grid)
             .child(
                 gpui_kit::canvas(
                     move |bounds, window, cx| {
@@ -536,14 +517,9 @@ impl Render for TerminalView {
                     .menu_with_enable("Paste", Box::new(Paste), view.connected)
             });
         let scrollbar_view = cx.entity();
-        let scrollbar = terminal_scrollbar::render(
-            self.terminal.history_size(),
-            self.terminal.content().display_offset,
-            usize::from(self.terminal.size().rows),
-            move |offset, _, cx| {
-                scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
-            },
-        );
+        let scrollbar = terminal_scrollbar::render(history, offset, rows, move |offset, _, cx| {
+            scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
+        });
         div()
             .size_full()
             .flex()
@@ -682,7 +658,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let cursor = self.terminal.content().cursor.point;
+        let cursor = self.terminal.lock().content().cursor.point;
         Some(Bounds::new(
             point(
                 element.left() + px(cursor.column.0 as f32 * self.metrics.width),
@@ -708,6 +684,47 @@ impl EntityInputHandler for TerminalView {
 mod tests {
     use super::*;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn reconnect_preserves_measured_cell_size_before_layout(cx: &mut TestAppContext) {
+        use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        cx.update(crate::app::init_app);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| TerminalView::new(runtime.handle().clone(), cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.metrics = CellMetrics {
+                        width: 13.,
+                        height: 25.,
+                    };
+                    view.connect(
+                        ConnectRequest {
+                            config: SshConfig::new(
+                                "127.0.0.1",
+                                "test",
+                                HostKeyPolicy::KnownHosts("/unused".into()),
+                            ),
+                            auth: Authentication::Password("test".into()),
+                        },
+                        window,
+                        cx,
+                    );
+                    let dimensions = {
+                        let terminal = view.terminal.lock();
+                        (terminal.cell_width, terminal.cell_height)
+                    };
+                    view.disconnect(cx);
+                    assert_eq!(dimensions, (13, 25));
+                });
+            })
+            .unwrap();
+    }
 
     #[gpui_kit::test]
     fn replaying_a_completed_session_does_not_report_a_queue_failure(cx: &mut TestAppContext) {
@@ -811,13 +828,8 @@ mod tests {
         window
             .update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
-                    view.event(
-                        SessionEvent::Terminal(TerminalEvent::Data(
-                            b"\x1b[?1049h\x1b[?1007l".to_vec(),
-                        )),
-                        window,
-                        cx,
-                    )
+                    view.terminal.lock().feed(b"\x1b[?1049h\x1b[?1007l");
+                    cx.notify();
                 });
                 window.render_frame(cx);
                 window.dispatch_event(
@@ -990,7 +1002,7 @@ mod tests {
                     window.viewport_size().width
                 );
                 assert_eq!(
-                    view.terminal.size(),
+                    view.terminal.lock().size(),
                     input::grid_size(
                         f32::from(view.bounds.size.width),
                         f32::from(view.bounds.size.height),

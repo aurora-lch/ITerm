@@ -4,6 +4,7 @@ mod connection_dialog;
 mod input;
 mod saved_connections;
 mod session;
+mod terminal_output;
 mod terminal_preview;
 mod terminal_scrollbar;
 mod terminal_view;
