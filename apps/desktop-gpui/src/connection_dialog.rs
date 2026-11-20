@@ -12,12 +12,13 @@ use gpui_kit::{
     prelude::*,
     px, rgb,
 };
-use iterm_core::ssh::SshConfig;
+use iterm_core::ssh::{HostKeyDecision, SshConfig};
 use uuid::Uuid;
 
 use crate::{
     connection::{ConnectRequest, ConnectionForm},
     saved_connections::{ConnectionStore, SavedConnection},
+    session::HostKeyConfirmation,
 };
 
 pub enum DialogEvent {
@@ -69,6 +70,7 @@ pub struct ConnectionDialog {
     loading_profiles: Option<Task<()>>,
     preparing_connection: Option<Task<()>>,
     pub request: Option<ConnectRequest>,
+    pub host_key: Option<HostKeyConfirmation>,
     pub busy: bool,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -162,6 +164,7 @@ impl ConnectionDialog {
             loading_profiles,
             preparing_connection: None,
             request: None,
+            host_key: None,
             busy: false,
             error: None,
             _subscriptions: subscriptions,
@@ -416,6 +419,25 @@ impl ConnectionDialog {
 
     pub fn footer(form: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
         let dialog = form.read(cx);
+        if dialog.host_key.is_some() {
+            let choice = |id: &'static str, label: &'static str, decision| {
+                let form = form.clone();
+                Button::new(id).label(label).on_click(move |_, _, cx| {
+                    form.update(cx, |form, cx| {
+                        if let Some(prompt) = form.host_key.take() {
+                            let _ = prompt.reply.try_send(decision);
+                            cx.notify();
+                        }
+                    });
+                })
+            };
+            return div().child(
+                DialogFooter::new()
+                    .child(choice("reject-key", "Reject", HostKeyDecision::Reject))
+                    .child(choice("accept-once", "Accept once", HostKeyDecision::AcceptOnce))
+                    .child(choice("save-key", "Accept and save", HostKeyDecision::AcceptAndStore)),
+            );
+        }
         let busy = dialog.busy || dialog.preparing_connection.is_some();
         let connect_label = if dialog.busy {
             "Connecting…"
@@ -474,6 +496,18 @@ fn connection_address(username: &str, host: &str, port: u16) -> String {
 impl Render for ConnectionDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy || self.preparing_connection.is_some();
+        if let Some(prompt) = &self.host_key {
+            let key = &prompt.key;
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child("Verify this server’s host key")
+                .child(format!("Host: {}   Port: {}", key.host, key.port))
+                .child(format!("Algorithm: {}", key.algorithm))
+                .child(key.fingerprint.clone())
+                .child("Check this fingerprint with the server administrator. Accept and save adds the key to ~/.ssh/known_hosts.");
+        }
         let field = |label: &'static str, input: &Entity<InputState>, index| {
             div()
                 .flex()
@@ -541,7 +575,7 @@ impl Render for ConnectionDialog {
                     .flex_col()
                     .gap_1()
                     .child(field("Host fingerprint", &self.fingerprint, 6))
-                    .child(hint("Leave blank to verify with ~/.ssh/known_hosts. Unknown or changed host keys are rejected.")),
+                    .child(hint("Leave blank to verify with ~/.ssh/known_hosts. You will be asked to verify new host keys.")),
             )
             .child(
                 div()

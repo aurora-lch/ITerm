@@ -47,10 +47,11 @@ port, username, or host fingerprint requires entering a password for the new
 target. Connection and authentication errors appear in the dialog for retry.
 Cancel also cancels an in-flight SSH connection.
 
-Host keys are verified against `~/.ssh/known_hosts`. For a server not already
-trusted there, enter its independently verified `SHA256:…` public-key fingerprint
-in the optional field. The app never accepts unknown/changed keys automatically
-and never modifies known_hosts. There is no SSH agent, private-key, or
+Host keys are verified against `~/.ssh/known_hosts`. For a new host, the connection dialog
+shows the server's fingerprint. Verify it independently, then choose **Accept
+once** for this connection or **Accept and save** to add it to the trust file.
+**Reject** stops the connection. A changed key is rejected. An explicitly
+configured fingerprint must match the server key. There is no SSH agent, private-key, or
 keyboard-interactive authentication UI in this first version.
 
 ## Interaction
