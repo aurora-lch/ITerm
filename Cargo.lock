@@ -1685,8 +1685,14 @@ dependencies = [
  "gpui-kit",
  "rand 0.10.4",
  "russh",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "tempfile",
  "terminal-alacritty",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
