@@ -1,7 +1,14 @@
+use std::{ops::Range, sync::Arc};
+
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::{App, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui_kit::{
+    App, BorderStyle, Bounds, Canvas, ContentMask, Font, FontFeatures, Pixels, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, Window, canvas, fill, font, outline, point, prelude::*, px,
+    rgb, size,
+};
 use terminal_alacritty::{
-    Color, Colors, CursorShape, Flags, NamedColor, Rgb, Terminal, point_to_viewport,
+    Color, Colors, CursorShape, Flags, NamedColor, RenderableContent, Rgb, Terminal,
+    point_to_viewport,
 };
 
 const FOREGROUND: u32 = 0xe4e7ef;
@@ -48,61 +55,35 @@ pub(super) fn demo_terminal() -> Terminal {
     terminal
 }
 
-struct DisplayCell {
-    text: String,
+struct DisplayCell<'a> {
+    character: Option<char>,
+    combining: &'a [char],
     column: usize,
     columns: u8,
     foreground: u32,
     background: u32,
     flags: Flags,
     cursor: Option<CursorShape>,
-    cursor_color: u32,
 }
 
-/// Convert the visible grid before rendering so spacer and viewport handling
-/// can be tested without creating a native window.
-fn project_cells(terminal: &Terminal) -> Vec<Vec<DisplayCell>> {
-    let content = terminal.content();
-    let mut rows: Vec<Vec<DisplayCell>> = (0..terminal.size().rows).map(|_| Vec::new()).collect();
-    let cells: Vec<_> = content.display_iter.collect();
-    for (index, indexed) in cells.iter().enumerate() {
-        // ECH can erase one half of a wide glyph without clearing the flag on
-        // its other half. Only collapse actual adjacent lead/spacer pairs.
-        let paired_spacer = indexed.flags.contains(Flags::WIDE_CHAR_SPACER)
-            && index
-                .checked_sub(1)
-                .and_then(|previous| cells.get(previous))
-                .is_some_and(|previous| {
-                    previous.flags.contains(Flags::WIDE_CHAR)
-                        && previous.point.line == indexed.point.line
-                        && previous.point.column.0 + 1 == indexed.point.column.0
-                });
-        if paired_spacer {
-            continue;
-        }
+fn display_cells(content: RenderableContent<'_>) -> impl Iterator<Item = (usize, DisplayCell<'_>)> {
+    let mut cells = content.display_iter.peekable();
+    std::iter::from_fn(move || {
+        let indexed = cells.next()?;
+        // ECH can erase one half of a wide glyph. Consume the spacer only when
+        // it belongs to this lead; otherwise the next cell keeps its own column.
         let paired_lead = indexed.flags.contains(Flags::WIDE_CHAR)
-            && cells.get(index + 1).is_some_and(|next| {
-                next.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    && next.point.line == indexed.point.line
-                    && next.point.column.0 == indexed.point.column.0 + 1
-            });
-        let Some(point) = point_to_viewport(content.display_offset, indexed.point) else {
-            continue;
-        };
-        let Some(row) = rows.get_mut(point.line) else {
-            continue;
-        };
-
-        let mut text = String::new();
-        if !indexed
+            && cells
+                .next_if(|next| {
+                    next.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && next.point.line == indexed.point.line
+                        && next.point.column.0 == indexed.point.column.0 + 1
+                })
+                .is_some();
+        let point = point_to_viewport(content.display_offset, indexed.point)?;
+        let visible = !indexed
             .flags
-            .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            text.push(indexed.c);
-            if let Some(combining) = indexed.zerowidth() {
-                text.extend(combining);
-            }
-        }
+            .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
         let mut foreground = resolve_color(indexed.fg, content.colors);
         let mut background = resolve_color(indexed.bg, content.colors);
         if indexed.flags.contains(Flags::DIM) {
@@ -112,7 +93,7 @@ fn project_cells(terminal: &Terminal) -> Vec<Vec<DisplayCell>> {
             std::mem::swap(&mut foreground, &mut background);
         }
         if content.selection.is_some_and(|range| {
-            range.contains_cell(indexed, content.cursor.point, content.cursor.shape)
+            range.contains_cell(&indexed, content.cursor.point, content.cursor.shape)
         }) {
             background = SELECTION_BACKGROUND;
             foreground = 0xffffff;
@@ -120,18 +101,20 @@ fn project_cells(terminal: &Terminal) -> Vec<Vec<DisplayCell>> {
         let cursor = (indexed.point == content.cursor.point
             && content.cursor.shape != CursorShape::Hidden)
             .then_some(content.cursor.shape);
-        row.push(DisplayCell {
-            text,
-            column: point.column.0,
-            columns: if paired_lead { 2 } else { 1 },
-            foreground,
-            background,
-            flags: indexed.flags,
-            cursor,
-            cursor_color: resolve_color(Color::Named(NamedColor::Cursor), content.colors),
-        });
-    }
-    rows
+        Some((
+            point.line,
+            DisplayCell {
+                character: visible.then_some(indexed.c),
+                combining: indexed.cell.zerowidth().unwrap_or_default(),
+                column: point.column.0,
+                columns: if paired_lead { 2 } else { 1 },
+                foreground,
+                background,
+                flags: indexed.flags,
+                cursor,
+            },
+        ))
+    })
 }
 
 fn pack(color: Rgb) -> u32 {
@@ -198,76 +181,232 @@ pub(super) fn query_color(index: usize, colors: &Colors) -> Rgb {
     }
 }
 
-pub(super) fn render_grid(terminal: &Terminal, metrics: CellMetrics, cx: &App) -> Div {
-    let rows = project_cells(terminal);
-    div().absolute().top_0().left_0().child(
-        div().child(
-            div()
-                .w(px(metrics.width * f32::from(terminal.size().columns)))
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(14.))
-                .line_height(px(metrics.height))
-                .children(rows.into_iter().map(|row| {
-                    div().relative().w_full().h(px(metrics.height)).children(
-                        row.into_iter()
-                            .filter(|cell| {
-                                cell.cursor.is_some()
-                                    || cell.background != BACKGROUND
-                                    || !cell.text.trim().is_empty()
-                                    || cell
-                                        .flags
-                                        .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
-                            })
-                            .map(move |cell| render_cell(cell, metrics)),
-                    )
-                })),
-        ),
-    )
+struct TextSpan {
+    columns: Range<usize>,
+    text: String,
+    foreground: u32,
+    flags: Flags,
+    // None keeps a complex cluster anchored at its own grid position.
+    cell_width: Option<u8>,
 }
 
-fn render_cell(cell: DisplayCell, metrics: CellMetrics) -> Div {
-    let (foreground, background) = if cell.cursor == Some(CursorShape::Block) {
-        (cell.background, cell.cursor_color)
-    } else {
-        (cell.foreground, cell.background)
-    };
-    let mut element = div()
-        .absolute()
-        .left(px(metrics.width * cell.column as f32))
-        .w(px(metrics.width * f32::from(cell.columns)))
-        .h(px(metrics.height))
-        .flex_shrink_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_color(rgb(foreground))
-        .bg(rgb(background))
-        .child(cell.text);
-    if cell.flags.contains(Flags::BOLD) {
-        element = element.font_weight(FontWeight::BOLD);
+#[derive(Default)]
+struct PaintRow {
+    text: Vec<TextSpan>,
+    backgrounds: Vec<(Range<usize>, u32)>,
+    cursor: Option<(Range<usize>, CursorShape)>,
+}
+
+impl PaintRow {
+    fn push(&mut self, cell: DisplayCell<'_>, cursor_color: u32) {
+        let columns = cell.column..cell.column + usize::from(cell.columns);
+        let (foreground, background) = if cell.cursor == Some(CursorShape::Block) {
+            (cell.background, cursor_color)
+        } else {
+            (cell.foreground, cell.background)
+        };
+        if background != BACKGROUND {
+            if let Some((prev, color)) = self.backgrounds.last_mut()
+                && *color == background
+                && prev.end == columns.start
+            {
+                prev.end = columns.end;
+            } else {
+                self.backgrounds.push((columns.clone(), background));
+            }
+        }
+        if let Some(
+            shape @ (CursorShape::Beam | CursorShape::Underline | CursorShape::HollowBlock),
+        ) = cell.cursor
+        {
+            self.cursor = Some((columns.clone(), shape));
+        }
+        let Some(ch) = cell.character else { return };
+        let decorations = Flags::ALL_UNDERLINES | Flags::STRIKEOUT;
+        let flags = cell.flags & (decorations | Flags::BOLD | Flags::ITALIC);
+        if ch.is_whitespace() && cell.combining.is_empty() && !flags.intersects(decorations) {
+            return;
+        }
+
+        // Batch simple cells of equal advance. Anchor combining sequences and
+        // single-column non-ASCII cells individually to preserve terminal order
+        // for bidirectional scripts and font fallback.
+        let cell_width = (cell.combining.is_empty() && (ch.is_ascii() || cell.columns == 2))
+            .then_some(cell.columns);
+        if let Some(run) = self.text.last_mut()
+            && cell_width.is_some()
+            && run.cell_width == cell_width
+            && run.foreground == foreground
+            && run.flags == flags
+            && (run.columns.end == columns.start
+                || (cell_width == Some(1) && !flags.intersects(decorations)))
+        {
+            run.text
+                .extend(std::iter::repeat_n(' ', columns.start - run.columns.end));
+            run.text.push(ch);
+            run.columns.end = columns.end;
+        } else {
+            let mut text = String::from(ch);
+            text.extend(cell.combining);
+            self.text.push(TextSpan {
+                columns,
+                text,
+                foreground,
+                flags,
+                cell_width,
+            });
+        }
     }
-    if cell.flags.contains(Flags::ITALIC) {
-        element = element.italic();
+}
+
+fn paint_rows(terminal: &Terminal) -> (Vec<PaintRow>, u32) {
+    let content = terminal.content();
+    let cursor_color = resolve_color(Color::Named(NamedColor::Cursor), content.colors);
+    let mut rows: Vec<_> = (0..terminal.size().rows)
+        .map(|_| PaintRow::default())
+        .collect();
+    for (row, cell) in display_cells(content) {
+        rows[row].push(cell, cursor_color);
     }
-    if cell.flags.intersects(Flags::ALL_UNDERLINES) {
-        element = element.underline();
-    }
-    if cell.flags.contains(Flags::STRIKEOUT) {
-        element = element.line_through();
-    }
-    match cell.cursor {
-        Some(CursorShape::Underline) => element.border_b_2().border_color(rgb(cell.cursor_color)),
-        Some(CursorShape::Beam) => element.border_l_2().border_color(rgb(cell.cursor_color)),
-        Some(CursorShape::HollowBlock) => element.border_1().border_color(rgb(cell.cursor_color)),
-        _ => element,
+    (rows, cursor_color)
+}
+
+pub(super) fn render_grid(terminal: &Terminal, metrics: CellMetrics, cx: &App) -> Canvas<()> {
+    let (rows, cursor_color) = paint_rows(terminal);
+    let cursor_color = rgb(cursor_color);
+    let mut base_font = font(cx.theme().mono_font_family.clone());
+    // One printable ASCII cell must always advance one grid column, including
+    // sequences such as "fi" and "->" in fonts with programming ligatures.
+    base_font.features = FontFeatures(Arc::new(
+        ["liga", "clig", "calt"]
+            .map(|tag| (tag.to_owned(), 0))
+            .into(),
+    ));
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            for (row_index, row) in rows.into_iter().enumerate() {
+                let row_origin =
+                    bounds.origin + point(px(0.), px(metrics.height * row_index as f32));
+                let cell_bounds = |cols: &Range<usize>| {
+                    Bounds::new(
+                        row_origin + point(px(metrics.width * cols.start as f32), px(0.)),
+                        size(px(metrics.width * cols.len() as f32), px(metrics.height)),
+                    )
+                };
+                for (columns, color) in row.backgrounds {
+                    window.paint_quad(fill(cell_bounds(&columns), rgb(color)));
+                }
+                for span in row.text {
+                    let bounds = cell_bounds(&span.columns);
+                    span.paint(bounds, metrics, &base_font, window, cx);
+                }
+                if let Some((columns, shape)) = row.cursor {
+                    let mut bounds = cell_bounds(&columns);
+                    let quad = match shape {
+                        CursorShape::Beam => {
+                            bounds.size.width = px(2.);
+                            fill(bounds, cursor_color)
+                        }
+                        CursorShape::Underline => {
+                            bounds.origin.y = bounds.bottom() - px(2.);
+                            bounds.size.height = px(2.);
+                            fill(bounds, cursor_color)
+                        }
+                        CursorShape::HollowBlock => {
+                            outline(bounds, cursor_color, BorderStyle::Solid)
+                        }
+                        _ => unreachable!("only non-block cursor shapes need an overlay"),
+                    };
+                    window.paint_quad(quad);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+impl TextSpan {
+    fn paint(
+        self,
+        bounds: Bounds<Pixels>,
+        metrics: CellMetrics,
+        base_font: &Font,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut font = base_font.clone();
+        if self.flags.contains(Flags::BOLD) {
+            font = font.bold();
+        }
+        if self.flags.contains(Flags::ITALIC) {
+            font = font.italic();
+        }
+        let style = TextRun {
+            len: self.text.len(),
+            font,
+            color: rgb(self.foreground).into(),
+            background_color: None,
+            underline: self
+                .flags
+                .intersects(Flags::ALL_UNDERLINES)
+                .then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                }),
+            strikethrough: self
+                .flags
+                .contains(Flags::STRIKEOUT)
+                .then(|| StrikethroughStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                }),
+        };
+        let line = window.text_system().shape_line(
+            self.text.into(),
+            px(14.),
+            &[style],
+            self.cell_width.map(|w| px(f32::from(w) * metrics.width)),
+        );
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let _ = line.paint(
+                bounds.origin,
+                bounds.size.height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{demo_terminal, project_cells, resolve_color};
+    use super::{DisplayCell, demo_terminal, display_cells, resolve_color};
     use terminal_alacritty::{
         Color, Colors, CursorShape, NamedColor, Rgb, Scroll, Terminal, TerminalSize,
     };
+
+    fn project_cells(terminal: &Terminal) -> Vec<Vec<DisplayCell<'_>>> {
+        let mut rows: Vec<Vec<_>> = (0..terminal.size().rows).map(|_| Vec::new()).collect();
+        for (row, cell) in display_cells(terminal.content()) {
+            rows[row].push(cell);
+        }
+        rows
+    }
+
+    impl DisplayCell<'_> {
+        fn text(&self) -> String {
+            self.character
+                .into_iter()
+                .flat_map(|ch| std::iter::once(ch).chain(self.combining.iter().copied()))
+                .collect()
+        }
+    }
 
     #[test]
     fn demo_output_is_parsed_and_progress_is_overwritten() {
@@ -276,7 +415,7 @@ mod tests {
             .into_iter()
             .map(|row| {
                 row.into_iter()
-                    .map(|cell| cell.text)
+                    .map(|cell| cell.text())
                     .collect::<String>()
                     .trim_end()
                     .to_owned()
@@ -323,6 +462,42 @@ mod tests {
     }
 
     #[test]
+    fn canvas_batches_text_without_losing_terminal_columns_or_styles() {
+        let mut term = Terminal::new(
+            TerminalSize {
+                columns: 24,
+                rows: 2,
+            },
+            0,
+        )
+        .unwrap();
+        term.feed("log ok\x1b[31;44mERR \x1b[0m界面e\u{301}!".as_bytes());
+        let (rows, _) = super::paint_rows(&term);
+        let row = &rows[0];
+        let spans: Vec<_> = row
+            .text
+            .iter()
+            .map(|run| (run.columns.clone(), run.text.as_str()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0..6, "log ok"),
+                (6..9, "ERR"),
+                (10..14, "界面"),
+                (14..15, "e\u{301}"),
+                (15..16, "!"),
+            ]
+        );
+        assert_eq!(row.text[1].foreground, 0xed8796);
+        assert_eq!(
+            row.backgrounds,
+            [(6..10, 0x8aadf4), (16..17, super::CURSOR)]
+        );
+        assert!(rows[1].text.is_empty());
+    }
+
+    #[test]
     fn projection_keeps_wide_and_combining_cells_and_cursor_position() {
         let mut terminal = Terminal::new(
             TerminalSize {
@@ -335,9 +510,9 @@ mod tests {
         terminal.feed("a界e\u{301}".as_bytes());
         let rows = project_cells(&terminal);
         assert_eq!(rows[0].len(), 7);
-        assert_eq!(rows[0][1].text, "界");
+        assert_eq!(rows[0][1].text(), "界");
         assert_eq!(rows[0][1].columns, 2);
-        assert_eq!(rows[0][2].text, "e\u{301}");
+        assert_eq!(rows[0][2].text(), "e\u{301}");
         assert_eq!(rows[0][3].cursor, Some(CursorShape::Block));
         terminal.feed(b"\x1b[?25l");
         assert!(
@@ -362,7 +537,7 @@ mod tests {
         let rows = project_cells(&terminal);
         assert_eq!(rows[0][0].foreground, 0x8aadf4);
         assert_eq!(rows[0][0].background, 0x123456);
-        assert_eq!(rows[0][1].text, "");
+        assert_eq!(rows[0][1].text(), "");
     }
 
     #[test]
@@ -381,7 +556,7 @@ mod tests {
         terminal.start_selection(SelectionType::Simple, 0, 2, Side::Left);
         terminal.update_selection(0, 3, Side::Right);
         let rows = project_cells(&terminal);
-        assert_eq!(rows[0][1].text, "界");
+        assert_eq!(rows[0][1].text(), "界");
         assert_eq!(rows[0][1].columns, 2);
         assert_eq!(rows[0][1].background, super::SELECTION_BACKGROUND);
         assert_eq!(rows[0][2].background, super::SELECTION_BACKGROUND);
@@ -402,8 +577,8 @@ mod tests {
         terminal.feed(b"a\r\nb\r\nc\r\nd");
         terminal.scroll_display(Scroll::Top);
         let rows = project_cells(&terminal);
-        assert_eq!(rows[0][0].text, "a");
-        assert_eq!(rows[1][0].text, "b");
+        assert_eq!(rows[0][0].text(), "a");
+        assert_eq!(rows[1][0].text(), "b");
         assert!(rows.iter().flatten().all(|cell| cell.cursor.is_none()));
     }
 
@@ -423,7 +598,7 @@ mod tests {
             let rows = project_cells(&terminal);
             let a_column: u8 = rows[0]
                 .iter()
-                .take_while(|cell| cell.text != "A")
+                .take_while(|cell| cell.text() != "A")
                 .map(|cell| cell.columns)
                 .sum();
             let cursor_column: u8 = rows[0]
