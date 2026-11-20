@@ -1,9 +1,14 @@
 //! UI-owned, bounded bridge to the application-owned Tokio runtime.
 
+use std::sync::Arc;
+
 use async_channel::{Receiver, Sender};
 use iterm_core::{
-    session::SessionManager,
-    ssh::{TerminalEvent, TerminalOptions, TerminalSize},
+    session::{ConnectOptions, SessionManager},
+    ssh::{
+        ConnectionHandler, HostKeyDecision, HostKeyPrompt, InteractionFuture, TerminalEvent,
+        TerminalOptions, TerminalSize,
+    },
 };
 use tokio::{runtime::Handle, sync::watch};
 
@@ -15,7 +20,34 @@ pub enum Command {
     Resize(TerminalSize),
 }
 
+#[derive(Clone)]
+pub struct HostKeyConfirmation {
+    pub key: HostKeyPrompt,
+    pub reply: Sender<HostKeyDecision>,
+}
+
+struct DesktopHandler(Sender<SessionEvent>);
+
+impl ConnectionHandler for DesktopHandler {
+    fn confirm_host_key(&self, key: HostKeyPrompt) -> InteractionFuture<'_, HostKeyDecision> {
+        Box::pin(async move {
+            let (reply, decision) = async_channel::bounded(1);
+            let prompt = HostKeyConfirmation { key, reply };
+            if self
+                .0
+                .send(SessionEvent::ConfirmHostKey(prompt))
+                .await
+                .is_err()
+            {
+                return HostKeyDecision::Reject;
+            }
+            decision.recv().await.unwrap_or(HostKeyDecision::Reject)
+        })
+    }
+}
+
 pub enum SessionEvent {
+    ConfirmHostKey(HostKeyConfirmation),
     Ready,
     Terminal(TerminalEvent),
     Failed(String),
@@ -122,7 +154,14 @@ async fn run(
     output: TerminalOutput,
 ) -> Result<(), String> {
     let connection = manager
-        .connect(request.config, request.auth)
+        .connect_with_options(
+            request.config,
+            request.auth,
+            ConnectOptions {
+                handler: Some(Arc::new(DesktopHandler(events.clone()))),
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|error| error.to_string())?;
     let terminal = manager
@@ -455,6 +494,48 @@ pub(crate) mod tests {
             observed,
             server,
         )
+    }
+
+    #[tokio::test]
+    async fn new_host_waits_for_the_desktop_trust_decision() {
+        for decision in [
+            HostKeyDecision::Reject,
+            HostKeyDecision::AcceptOnce,
+            HostKeyDecision::AcceptAndStore,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("known_hosts");
+            let (mut request, _observed, server) = fixture().await;
+            let HostKeyPolicy::Sha256Fingerprint(expected) = request.config.host_key else {
+                panic!("fixture must pin its server key");
+            };
+            request.config.host_key = HostKeyPolicy::ConfirmUnknown(path.clone());
+            let model = crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
+                columns: 80,
+                rows: 24,
+            });
+            let session = Session::start(&Handle::current(), request, TerminalSize::default(), model);
+            timeout(DEADLINE, async {
+                let SessionEvent::ConfirmHostKey(prompt) = session.events.recv().await.unwrap()
+                else {
+                    panic!("expected the server key before authentication");
+                };
+                assert_eq!(prompt.key.fingerprint, expected);
+                assert!(!path.exists());
+                prompt.reply.send(decision).await.unwrap();
+                let event = session.events.recv().await.unwrap();
+                if decision == HostKeyDecision::Reject {
+                    assert!(matches!(event, SessionEvent::Failed(_)));
+                } else {
+                    assert!(matches!(event, SessionEvent::Ready));
+                }
+                assert_eq!(path.exists(), decision == HostKeyDecision::AcceptAndStore);
+            })
+            .await
+            .unwrap();
+            drop(session);
+            server.abort();
+        }
     }
 
     #[tokio::test]

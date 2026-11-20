@@ -25,13 +25,14 @@ use crate::{
     app::NewConnection,
     connection::ConnectRequest,
     input,
-    session::{Command, InputError, Session, SessionEvent},
+    session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent},
     terminal_output::{SharedTerminal, new_terminal},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
 };
 
 pub enum Notice {
+    ConfirmHostKey(HostKeyConfirmation),
     Connected,
     Failed(String),
     Ended,
@@ -175,6 +176,7 @@ impl TerminalView {
 
     fn event(&mut self, event: SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready => {
                 self.connecting = false;
                 self.connected = true;
