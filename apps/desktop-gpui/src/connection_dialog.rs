@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use gpui_kit::{
     App, Context, Entity, EventEmitter, SharedString, Subscription, Task, Window,
     component::{
@@ -277,8 +275,7 @@ impl ConnectionDialog {
             password: self.password.read(cx).value().to_string(),
             fingerprint: self.fingerprint.read(cx).value().to_string(),
         };
-        let known_hosts =
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ssh/known_hosts"));
+        let known_hosts = std::env::home_dir().map(|home| home.join(".ssh").join("known_hosts"));
         let selected = self.selected_profile();
         let lookup_password =
             form.password.is_empty() && selected.is_some_and(|profile| profile.remember_password);
