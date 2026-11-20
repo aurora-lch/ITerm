@@ -1685,6 +1685,7 @@ dependencies = [
  "gpui-kit",
  "rand 0.10.4",
  "russh",
+ "russh-sftp",
  "security-framework",
  "security-framework-sys",
  "serde",

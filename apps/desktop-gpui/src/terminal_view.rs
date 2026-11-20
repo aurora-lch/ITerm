@@ -5,9 +5,9 @@ mod pointer;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task, UTF16Selection,
-    Window,
+    AnyWindowHandle, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    EventEmitter, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task,
+    UTF16Selection, Window, WindowBounds, WindowOptions,
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
@@ -24,6 +24,8 @@ use tokio::runtime::Handle;
 use crate::{
     app::NewConnection,
     connection::ConnectRequest,
+    files_backend::FilesBackend,
+    files_window::FilesWindow,
     input,
     session::{Command, InputError, Session, SessionEvent},
     terminal_preview::{self, CellMetrics},
@@ -41,6 +43,9 @@ pub struct TerminalView {
     pub focus: FocusHandle,
     terminal: Terminal,
     session: Option<Session>,
+    files: Option<FilesBackend>,
+    files_window: Option<AnyWindowHandle>,
+    files_error: Option<String>,
     _reader: Option<Task<()>>,
     _sync_timer: Option<Task<()>>,
     pub connecting: bool,
@@ -72,6 +77,9 @@ impl TerminalView {
             )
             .expect("valid initial size"),
             session: None,
+            files: None,
+            files_window: None,
+            files_error: None,
             _reader: None,
             _sync_timer: None,
             connecting: false,
@@ -143,6 +151,9 @@ impl TerminalView {
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.finish_drag();
+        self.files = None;
+        self.files_window = None;
+        self.files_error = None;
         self._reader = None;
         self._sync_timer = None;
         self.session = None;
@@ -151,6 +162,33 @@ impl TerminalView {
         self.composition.clear();
         self.composition_selection = 0..0;
         self.status = "Disconnected".into();
+        cx.notify();
+    }
+
+    fn open_files(&mut self, cx: &mut Context<Self>) {
+        let Some(files) = self.files.clone().filter(|_| self.connected) else {
+            return;
+        };
+        if let Some(handle) = self.files_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(720.), px(540.)), cx)),
+            ..Default::default()
+        };
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| FilesWindow::new(files, window, cx))
+        }) {
+            Ok((handle, _)) => {
+                self.files_window = Some(handle);
+                self.files_error = None;
+            }
+            Err(error) => self.files_error = Some(error.to_string()),
+        }
         cx.notify();
     }
 
@@ -166,7 +204,8 @@ impl TerminalView {
 
     fn event(&mut self, event: SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            SessionEvent::Ready => {
+            SessionEvent::Ready(files) => {
+                self.files = Some(files);
                 self.connecting = false;
                 self.connected = true;
                 // A resize may have occurred while SSH was authenticating.
@@ -186,6 +225,7 @@ impl TerminalView {
                 self.exit = Some(format!("Remote shell ended: {signal}"))
             }
             SessionEvent::Failed(error) => {
+                self.files = None;
                 self.exit = None;
                 self.connected = false;
                 self.connecting = false;
@@ -193,6 +233,7 @@ impl TerminalView {
                 cx.emit(Notice::Failed(error));
             }
             SessionEvent::Ended => {
+                self.files = None;
                 self.connected = false;
                 self.connecting = false;
                 if let Some(exit) = self.exit.take() {
@@ -219,6 +260,7 @@ impl TerminalView {
                 return;
             }
             self.session = None;
+            self.files = None;
             self.connected = false;
             self.connecting = false;
             self.status = error.message().into();
@@ -556,6 +598,22 @@ impl Render for TerminalView {
                     .child(terminal_area)
                     .child(scrollbar),
             )
+            .when(self.connected && self.files.is_some(), |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("remote-files")
+                                .label("Remote Files")
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| this.open_files(cx))),
+                        )
+                        .children(self.files_error.clone()),
+                )
+            })
             .when(!self.connected && !self.connecting, |view| {
                 view.child(
                     div()
@@ -763,7 +821,7 @@ mod tests {
         runtime.block_on(async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
         });
         cx.update(crate::app::init_app);
@@ -853,7 +911,7 @@ mod tests {
         runtime.block_on(async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
         });
         cx.update(crate::app::init_app);

@@ -32,6 +32,7 @@ pub const DEADLINE: Duration = Duration::from_secs(5);
 pub enum Behavior {
     #[default]
     Normal,
+    Nested,
     Reject,
     Silent,
     NoVersion,
@@ -69,6 +70,12 @@ impl TestServer {
             ("/hello.bin".into(), b"hello\0\xff\xfe".to_vec()),
             ("/empty".into(), vec![]),
         ])));
+        if matches!(behavior, Behavior::Nested) {
+            files
+                .lock()
+                .unwrap()
+                .insert("/nested/inside.bin".into(), b"inside".to_vec());
+        }
         let config = Arc::new(server::Config {
             keys: vec![key.clone()],
             auth_rejection_time: Duration::ZERO,
@@ -441,15 +448,24 @@ impl russh_sftp::server::Handler for Protocol {
         StatusCode::OpUnsupported
     }
 
-    async fn realpath(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let directory = if matches!(self.behavior, Behavior::Nested) {
+            match path.as_str() {
+                "." | "/" | "/nested/.." => "/",
+                "/nested" => "/nested",
+                _ => return Err(StatusCode::NoSuchFile),
+            }
+        } else {
+            "/"
+        };
         Ok(Name {
             id,
-            files: vec![File::dummy("/")],
+            files: vec![File::dummy(directory)],
         })
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        if path != "/" {
+        if !(path == "/" || (path == "/nested" && matches!(self.behavior, Behavior::Nested))) {
             return Err(StatusCode::NoSuchFile);
         }
         Ok(self.handle(id, path))
@@ -461,13 +477,28 @@ impl russh_sftp::server::Handler for Protocol {
             return Err(StatusCode::Eof);
         }
         entry.listed = true;
-        let files = self
-            .files
-            .lock()
-            .unwrap()
+        let storage = self.files.lock().unwrap();
+        let nested = matches!(self.behavior, Behavior::Nested);
+        let prefix = format!("{}/", entry.path.trim_end_matches('/'));
+        let mut files: Vec<_> = storage
             .iter()
-            .map(|(name, data)| File::new(name.trim_start_matches('/'), attrs(data.len())))
+            .filter_map(|(path, data)| {
+                let name = path.strip_prefix(&prefix)?;
+                if nested && name.contains('/') {
+                    return None;
+                }
+                Some(File::new(name, attrs(data.len())))
+            })
             .collect();
+        if nested && entry.path == "/" {
+            files.push(File::new(
+                "nested",
+                FileAttributes {
+                    permissions: Some(0o040755),
+                    ..FileAttributes::empty()
+                },
+            ));
+        }
         Ok(Name { id, files })
     }
 

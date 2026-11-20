@@ -31,6 +31,10 @@ Leave **Remember password** unchecked on Windows. **Save connection** stores
 profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
 trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
+## Remote files
+
+After connecting, click **Remote Files** to open a separate window on the same SSH connection. Open a directory to browse it, or use **Up** to return to its parent. **Upload** picks a local file for the current directory. Select a remote file and choose **Download** to pick its destination. Both operations preserve existing destination files. Closing the file window during a transfer lets you keep waiting or cancel the transfer. Cancellation may leave a partial destination.
+
 ## Connect to SSH
 
 Enter a hostname/IP address, port (default 22), username and password in the

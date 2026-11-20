@@ -7,7 +7,7 @@ use iterm_core::{
 };
 use tokio::{runtime::Handle, sync::watch};
 
-use crate::connection::ConnectRequest;
+use crate::{connection::ConnectRequest, files_backend::FilesBackend};
 
 pub enum Command {
     Write(Vec<u8>),
@@ -15,7 +15,7 @@ pub enum Command {
 }
 
 pub enum SessionEvent {
-    Ready,
+    Ready(FilesBackend),
     Terminal(TerminalEvent),
     Failed(String),
     Ended,
@@ -51,28 +51,23 @@ impl Session {
         let (commands, command_rx) = async_channel::bounded(128);
         let (event_tx, events) = async_channel::bounded(64);
         let (cancel, mut cancelled) = watch::channel(false);
+        let finished = cancel.clone();
+        let files_closed = cancel.subscribe();
         runtime.spawn(async move {
             let manager = SessionManager::new();
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
-                _ = cancelled.changed() => {},
-                result = run(&manager, request, size, command_rx, &event_tx) => {
-                    if let Err(error) = result {
-                        tokio::select! {
-                            _ = cancelled.changed() => {},
-                            _ = event_tx.send(SessionEvent::Failed(error)) => {},
-                        }
-                    }
-                }
-            }
+                _ = cancelled.changed() => None,
+                result = run(&manager, request, size, command_rx, &event_tx, files_closed) => Some(result),
+            };
+            finished.send_replace(true);
             // Also cancels core-owned setup that outlives a dropped connect future.
             manager.shutdown().await;
-            if *cancelled.borrow() {
-                return;
-            }
-            tokio::select! {
-                _ = cancelled.changed() => {},
-                _ = event_tx.send(SessionEvent::Ended) => {},
+            if let Some(result) = result {
+                if let Err(error) = result {
+                    let _ = event_tx.send(SessionEvent::Failed(error)).await;
+                }
+                let _ = event_tx.send(SessionEvent::Ended).await;
             }
         });
         Self {
@@ -98,6 +93,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel.send_replace(true);
+        self.events.close();
     }
 }
 
@@ -107,7 +103,9 @@ async fn run(
     size: TerminalSize,
     commands: Receiver<Command>,
     events: &Sender<SessionEvent>,
+    files_closed: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let host = request.config.host.clone();
     let connection = manager
         .connect(request.config, request.auth)
         .await
@@ -123,7 +121,11 @@ async fn run(
         .await
         .map_err(|error| error.to_string())?;
     events
-        .send(SessionEvent::Ready)
+        .send(SessionEvent::Ready(FilesBackend::new(
+            host,
+            connection,
+            files_closed,
+        )))
         .await
         .map_err(|_| "Window closed.")?;
     pump(terminal, commands, events).await
@@ -399,10 +401,9 @@ pub(crate) mod tests {
     async fn bridge_preserves_order_resize_and_output_after_exit_status() {
         let (session, mut observed, server) = start().await;
         timeout(DEADLINE, async {
-            assert!(matches!(
-                session.events.recv().await.unwrap(),
-                SessionEvent::Ready
-            ));
+            let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
+                panic!("expected an authenticated connection")
+            };
             session
                 .send(Command::Write("one 界".as_bytes().to_vec()))
                 .unwrap();
@@ -435,6 +436,8 @@ pub(crate) mod tests {
                 "ready 界\r\none 界twoexit\rtrailing output".as_bytes()
             );
             assert_eq!(status, Some(7));
+            assert!(*files.closed.borrow());
+            assert!(files.list(".".into()).await.is_err());
             server.await.unwrap();
         })
         .await
@@ -445,11 +448,12 @@ pub(crate) mod tests {
     async fn dropping_session_closes_live_transport() {
         let (session, _, server) = start().await;
         timeout(DEADLINE, async {
-            assert!(matches!(
-                session.events.recv().await.unwrap(),
-                SessionEvent::Ready
-            ));
+            let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
+                panic!("expected an authenticated connection")
+            };
+            assert!(!*files.closed.borrow());
             drop(session);
+            assert!(*files.closed.borrow());
             server.await.unwrap();
         })
         .await
