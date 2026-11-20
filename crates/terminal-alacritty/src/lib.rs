@@ -19,6 +19,7 @@ pub use alacritty_terminal::{
     event::{Event, WindowSize},
     grid::Scroll,
     index::Side,
+    sync::FairMutex,
     term::{
         RenderableContent, TermMode,
         cell::{Cell, Flags},
@@ -133,6 +134,15 @@ impl Terminal {
     /// while no output is arriving, and service it with `expire_synchronized_update`.
     pub fn synchronized_update_deadline(&self) -> Option<Instant> {
         self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// Commit an incomplete synchronized frame when the output stream ends.
+    pub fn finish_synchronized_update(&mut self) -> bool {
+        if self.synchronized_update_deadline().is_none() {
+            return false;
+        }
+        self.parser.stop_sync(&mut self.term);
+        true
     }
 
     /// Flush an overdue synchronized frame and its queued protocol replies.
