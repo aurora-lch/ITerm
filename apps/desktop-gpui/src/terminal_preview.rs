@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
@@ -272,67 +272,103 @@ fn paint_rows(terminal: &Terminal) -> (Vec<PaintRow>, u32) {
     (rows, cursor_color)
 }
 
-pub(super) fn render_grid(terminal: &Terminal, metrics: CellMetrics, cx: &App) -> Canvas<()> {
-    let (rows, cursor_color) = paint_rows(terminal);
-    let cursor_color = rgb(cursor_color);
-    let mut base_font = font(cx.theme().mono_font_family.clone());
-    // One printable ASCII cell must always advance one grid column, including
-    // sequences such as "fi" and "->" in fonts with programming ligatures.
-    base_font.features = FontFeatures(Arc::new(
-        ["liga", "clig", "calt"]
-            .map(|tag| (tag.to_owned(), 0))
-            .into(),
-    ));
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, cx| {
-            for (row_index, row) in rows.into_iter().enumerate() {
-                let row_origin =
-                    bounds.origin + point(px(0.), px(metrics.height * row_index as f32));
-                let cell_bounds = |cols: &Range<usize>| {
-                    Bounds::new(
-                        row_origin + point(px(metrics.width * cols.start as f32), px(0.)),
-                        size(px(metrics.width * cols.len() as f32), px(metrics.height)),
-                    )
-                };
-                for (columns, color) in row.backgrounds {
-                    window.paint_quad(fill(cell_bounds(&columns), rgb(color)));
-                }
-                for span in row.text {
-                    let bounds = cell_bounds(&span.columns);
-                    span.paint(bounds, metrics, &base_font, window, cx);
-                }
-                if let Some((columns, shape)) = row.cursor {
-                    let mut bounds = cell_bounds(&columns);
-                    let quad = match shape {
-                        CursorShape::Beam => {
-                            bounds.size.width = px(2.);
-                            fill(bounds, cursor_color)
-                        }
-                        CursorShape::Underline => {
-                            bounds.origin.y = bounds.bottom() - px(2.);
-                            bounds.size.height = px(2.);
-                            fill(bounds, cursor_color)
-                        }
-                        CursorShape::HollowBlock => {
-                            outline(bounds, cursor_color, BorderStyle::Solid)
-                        }
-                        _ => unreachable!("only non-block cursor shapes need an overlay"),
+/// The visible rows already projected for painting. Holding this display list
+/// across a drag also handles a platform-requested full window repaint.
+pub(super) struct GridFrame {
+    rows: Vec<PaintRow>,
+    metrics: CellMetrics,
+    cursor_color: u32,
+    base_font: Font,
+    pub(super) cursor_position: gpui_kit::Point<Pixels>,
+    pub(super) history: usize,
+    pub(super) offset: usize,
+}
+
+impl GridFrame {
+    pub(super) fn new(terminal: &Terminal, metrics: CellMetrics, cx: &App) -> Self {
+        let (rows, cursor_color) = paint_rows(terminal);
+        let content = terminal.content();
+        let cursor = content.cursor.point;
+        let mut base_font = font(cx.theme().mono_font_family.clone());
+        // Ligatures would change the number of grid columns occupied by a run.
+        base_font.features = FontFeatures(Arc::new(
+            ["liga", "clig", "calt"]
+                .map(|tag| (tag.to_owned(), 0))
+                .into(),
+        ));
+        Self {
+            rows,
+            cursor_color,
+            metrics,
+            base_font,
+            cursor_position: point(
+                px(cursor.column.0 as f32 * metrics.width),
+                px(cursor.line.0.max(0) as f32 * metrics.height),
+            ),
+            history: terminal.history_size(),
+            offset: content.display_offset,
+        }
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn canvas(self: &Rc<Self>) -> Canvas<()> {
+        let frame = self.clone();
+        let metrics = self.metrics;
+        let cursor_color = rgb(self.cursor_color);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                for (row_index, row) in frame.rows.iter().enumerate() {
+                    let row_origin =
+                        bounds.origin + point(px(0.), px(metrics.height * row_index as f32));
+                    let cell_bounds = |cols: &Range<usize>| {
+                        Bounds::new(
+                            row_origin + point(px(metrics.width * cols.start as f32), px(0.)),
+                            size(px(metrics.width * cols.len() as f32), px(metrics.height)),
+                        )
                     };
-                    window.paint_quad(quad);
+                    for (columns, color) in &row.backgrounds {
+                        window.paint_quad(fill(cell_bounds(columns), rgb(*color)));
+                    }
+                    for span in &row.text {
+                        let bounds = cell_bounds(&span.columns);
+                        span.paint(bounds, metrics, &frame.base_font, window, cx);
+                    }
+                    if let Some((columns, shape)) = &row.cursor {
+                        let mut bounds = cell_bounds(columns);
+                        let quad = match shape {
+                            CursorShape::Beam => {
+                                bounds.size.width = px(2.);
+                                fill(bounds, cursor_color)
+                            }
+                            CursorShape::Underline => {
+                                bounds.origin.y = bounds.bottom() - px(2.);
+                                bounds.size.height = px(2.);
+                                fill(bounds, cursor_color)
+                            }
+                            CursorShape::HollowBlock => {
+                                outline(bounds, cursor_color, BorderStyle::Solid)
+                            }
+                            _ => unreachable!("only non-block cursor shapes need an overlay"),
+                        };
+                        window.paint_quad(quad);
+                    }
                 }
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
 }
 
 impl TextSpan {
     fn paint(
-        self,
+        &self,
         bounds: Bounds<Pixels>,
         metrics: CellMetrics,
         base_font: &Font,
@@ -367,7 +403,7 @@ impl TextSpan {
                 }),
         };
         let line = window.text_system().shape_line(
-            self.text.into(),
+            self.text.as_str().into(),
             px(14.),
             &[style],
             self.cell_width.map(|w| px(f32::from(w) * metrics.width)),

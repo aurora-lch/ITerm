@@ -1,13 +1,12 @@
-use super::{Area, Desktop, SessionTab, TabView, resize_preview::ResizePreview};
+use super::{Area, Desktop, SessionTab, TabView, divider};
+use crate::terminal_view::TerminalView;
 use gpui_kit::{
-    AnyElement, App, Axis, Bounds, Context, Entity, Focusable, IntoElement, Pixels, Point,
-    TestSupportExt, Window,
-    base::{ElementExt, Transition, transition},
+    AnyElement, App, Axis, Bounds, Context, Entity, IntoElement, Pixels, Point, TestSupportExt,
+    Window,
+    base::ElementExt,
     component::{
         ActiveTheme, Placement,
-        resizable::{
-            ResizableState, h_resizable, resizable_panel, resize_handle_appearance, v_resizable,
-        },
+        resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         tab::Tab,
     },
     div,
@@ -54,160 +53,246 @@ pub(super) fn draggable_tab(tab: Tab, id: u64, name: &str, cx: &mut Context<Desk
     )
 }
 
-// A standalone terminal needs no entry. Only groups with two or more leaves
-// own divider state. Existing branches keep that state across moves and tab switches.
-#[derive(Default)]
+/// Session entities remain owned by Desktop. The tree controls only their
+/// placement and the tab visible in each pane.
 pub(super) struct SplitLayout {
-    groups: Vec<Pane>,
-    resize: Option<Resize>,
+    root: Pane,
+    next_pane: u64,
+    pub(super) resize: Option<divider::DividerDrag>,
     tab_drag: Option<gpui_kit::WeakEntity<DraggedTerminal>>,
 }
 
-struct Resize {
-    divider: Entity<ResizableState>,
-    panes: Vec<u64>,
-    image: ResizePreview,
-    progress: Cell<f32>,
-    active: bool,
+impl Default for SplitLayout {
+    fn default() -> Self {
+        Self {
+            root: Pane::Tabs(PaneTabs::default()),
+            next_pane: 1,
+            resize: None,
+            tab_drag: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PaneTabs {
+    id: u64,
+    tabs: Vec<u64>,
+    active: Option<u64>,
+}
+
+impl PaneTabs {
+    fn remove(&mut self, tab: u64) {
+        let Some(i) = self.tabs.iter().position(|&id| id == tab) else {
+            return;
+        };
+        self.tabs.remove(i);
+        if self.active == Some(tab) {
+            self.active = self.tabs.get(i).or_else(|| self.tabs.last()).copied();
+        }
+    }
 }
 
 enum Pane {
-    Terminal(u64),
+    Tabs(PaneTabs),
     Split {
         axis: Axis,
         sizes: Entity<ResizableState>,
-        pressed: Rc<Cell<bool>>,
         children: Box<[Pane; 2]>,
     },
 }
 
 impl Pane {
-    fn contains(&self, id: u64) -> bool {
+    fn first(&self) -> &PaneTabs {
         match self {
-            Self::Terminal(terminal) => *terminal == id,
-            Self::Split { children, .. } => children.iter().any(|pane| pane.contains(id)),
-        }
-    }
-
-    fn first(&self) -> u64 {
-        match self {
-            Self::Terminal(id) => *id,
+            Self::Tabs(tabs) => tabs,
             Self::Split { children, .. } => children[0].first(),
         }
     }
 
-    // The caller has already located this leaf; collapse its immediate parent.
-    fn detach(&mut self, id: u64) -> Option<u64> {
+    fn find(&self, matches: &impl Fn(&PaneTabs) -> bool) -> Option<&PaneTabs> {
+        match self {
+            Self::Tabs(tabs) => matches(tabs).then_some(tabs),
+            Self::Split { children, .. } => children.iter().find_map(|pane| pane.find(matches)),
+        }
+    }
+
+    fn pane_mut(&mut self, id: u64) -> Option<&mut Self> {
+        match self {
+            Self::Tabs(tabs) if tabs.id == id => Some(self),
+            Self::Split { children, .. } => children.iter_mut().find_map(|pane| pane.pane_mut(id)),
+            _ => None,
+        }
+    }
+
+    fn tabs_mut(&mut self, id: u64) -> Option<&mut PaneTabs> {
+        match self.pane_mut(id)? {
+            Self::Tabs(tabs) => Some(tabs),
+            _ => None,
+        }
+    }
+
+    // Only the leaf that just lost its final session can collapse. Promote the
+    // other subtree intact, including its pane identities and divider ratios.
+    fn collapse(&mut self, empty: u64) -> Option<u64> {
         let Self::Split { children, .. } = self else {
             return None;
         };
         for index in 0..2 {
-            if matches!(children[index], Self::Terminal(leaf) if leaf == id) {
-                let sibling = std::mem::replace(&mut children[1 - index], Self::Terminal(id));
-                let neighbour = sibling.first();
+            if matches!(&children[index], Self::Tabs(tabs) if tabs.id == empty && tabs.tabs.is_empty())
+            {
+                let sibling =
+                    std::mem::replace(&mut children[1 - index], Self::Tabs(PaneTabs::default()));
+                let adjacent = sibling.first().active;
                 *self = sibling;
-                return Some(neighbour);
+                return adjacent;
             }
-            if let Some(neighbour) = children[index].detach(id) {
-                return Some(neighbour);
+            if let Some(adjacent) = children[index].collapse(empty) {
+                return Some(adjacent);
             }
         }
         None
     }
 
-    fn divider_mut(&mut self, divider: &Entity<ResizableState>) -> Option<&mut Self> {
-        if matches!(self, Self::Split { sizes, .. } if sizes == divider) {
-            return Some(self);
-        }
-        let Self::Split { children, .. } = self else {
+    fn divider(&self, divider: &Entity<ResizableState>) -> Option<&Self> {
+        let Self::Split {
+            sizes, children, ..
+        } = self
+        else {
             return None;
         };
-        children
-            .iter_mut()
-            .find_map(|child| child.divider_mut(divider))
-    }
-
-    fn leaf_mut(&mut self, id: u64) -> Option<&mut Pane> {
-        match self {
-            Self::Terminal(current) if *current == id => Some(self),
-            Self::Split { children, .. } => {
-                children.iter_mut().find_map(|child| child.leaf_mut(id))
-            }
-            _ => None,
+        if sizes == divider {
+            Some(self)
+        } else {
+            children.iter().find_map(|pane| pane.divider(divider))
         }
     }
 }
 
 impl SplitLayout {
-    pub(super) fn remove(&mut self, id: u64) -> Option<u64> {
-        let index = self.groups.iter().position(|group| group.contains(id))?;
-        let neighbour = self.groups[index].detach(id);
-        if matches!(self.groups[index], Pane::Terminal(_)) {
-            self.groups.swap_remove(index);
-        }
-        neighbour
+    pub(super) fn first_pane(&self) -> u64 {
+        self.root.first().id
     }
 
-    fn place(&mut self, id: u64, target: u64, edge: Placement, cx: &mut App) {
-        if id == target {
-            return;
-        }
-        self.remove(id);
-        let children = match edge {
-            Placement::Left | Placement::Top => [Pane::Terminal(id), Pane::Terminal(target)],
-            Placement::Right | Placement::Bottom => [Pane::Terminal(target), Pane::Terminal(id)],
+    pub(super) fn has_pane(&self, pane: u64) -> bool {
+        self.root.find(&|tabs| tabs.id == pane).is_some()
+    }
+
+    pub(super) fn pane_for(&self, tab: u64) -> Option<u64> {
+        self.root
+            .find(&|tabs| tabs.tabs.contains(&tab))
+            .map(|tabs| tabs.id)
+    }
+
+    pub(super) fn active(&self, pane: u64) -> Option<u64> {
+        self.root
+            .find(&|tabs| tabs.id == pane)
+            .and_then(|tabs| tabs.active)
+    }
+
+    pub(super) fn add(&mut self, tab: u64, pane: u64) {
+        let pane = if self.has_pane(pane) {
+            pane
+        } else {
+            self.first_pane()
         };
-        let split = Pane::Split {
+        if let Some(tabs) = self.root.tabs_mut(pane) {
+            tabs.tabs.push(tab);
+            tabs.active = Some(tab);
+        }
+    }
+
+    pub(super) fn select(&mut self, tab: u64) {
+        if let Some(pane) = self.pane_for(tab)
+            && let Some(tabs) = self.root.tabs_mut(pane)
+        {
+            tabs.active = Some(tab);
+        }
+    }
+
+    pub(super) fn remove(&mut self, tab: u64) -> Option<u64> {
+        let pane = self.pane_for(tab)?;
+        let tabs = self.root.tabs_mut(pane)?;
+        tabs.remove(tab);
+        tabs.active.or_else(|| self.root.collapse(pane))
+    }
+
+    fn merge(&mut self, tab: u64, pane: u64, before: Option<u64>) -> bool {
+        let Some(source) = self.pane_for(tab) else {
+            return false;
+        };
+        if !self.has_pane(pane) || before == Some(tab) {
+            return false;
+        }
+        if source != pane {
+            self.remove(tab);
+        }
+        let Some(tabs) = self.root.tabs_mut(pane) else {
+            return false;
+        };
+        if source == pane {
+            tabs.remove(tab);
+        }
+        let index = before
+            .and_then(|id| tabs.tabs.iter().position(|&tab| tab == id))
+            .unwrap_or(tabs.tabs.len());
+        tabs.tabs.insert(index, tab);
+        tabs.active = Some(tab);
+        true
+    }
+
+    fn place(&mut self, tab: u64, pane: u64, edge: Placement, cx: &mut App) -> bool {
+        let Some(target) = self.root.find(&|tabs| tabs.id == pane) else {
+            return false;
+        };
+        if self.pane_for(tab).is_none() || target.tabs.as_slice() == [tab] {
+            return false;
+        }
+        self.remove(tab);
+        let Some(leaf) = self.root.pane_mut(pane) else {
+            return false;
+        };
+        let new_pane = Pane::Tabs(PaneTabs {
+            id: self.next_pane,
+            tabs: vec![tab],
+            active: Some(tab),
+        });
+        self.next_pane += 1;
+        let original = std::mem::replace(leaf, Pane::Tabs(PaneTabs::default()));
+        let children = match edge {
+            Placement::Left | Placement::Top => [new_pane, original],
+            Placement::Right | Placement::Bottom => [original, new_pane],
+        };
+        *leaf = Pane::Split {
             axis: edge.axis(),
             sizes: cx.new(|_| ResizableState::default()),
-            pressed: Default::default(),
             children: Box::new(children),
         };
-        if let Some(leaf) = self
-            .groups
-            .iter_mut()
-            .find_map(|group| group.leaf_mut(target))
-        {
-            *leaf = split;
-        } else {
-            self.groups.push(split);
-        }
+        true
     }
 
-    pub(super) fn end_resize(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some(resize) = self.resize.take() {
-            if resize.active {
-                self.cancel_divider(&resize.divider, window, cx);
-            }
-            resize.image.release(window);
-        }
-    }
-
-    fn cancel_divider(
-        &mut self,
+    pub(super) fn terminals_for(
+        &self,
         divider: &Entity<ResizableState>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        stop_divider(divider, window, cx);
-        cx.stop_active_drag(window);
-        if let Some(Pane::Split { sizes: state, .. }) = self
-            .groups
-            .iter_mut()
-            .find_map(|group| group.divider_mut(divider))
-        {
-            // A press below GPUI's drag threshold still has a pending mouse-down.
-            // A fresh handle identity discards it and keeps the exact panel sizes.
-            let retained = state.read(cx).clone();
-            *state = cx.new(|_| retained);
-        }
+        tabs: &[SessionTab],
+    ) -> Vec<Entity<TerminalView>> {
+        let Some(branch) = self.root.divider(divider) else {
+            return Vec::new();
+        };
+        tabs.iter()
+            .filter_map(|tab| match &tab.view {
+                TabView::Terminal(view)
+                    if branch.find(&|pane| pane.active == Some(tab.id)).is_some() =>
+                {
+                    Some(view.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Desktop>) -> bool {
-        if let Some(resize) = self.resize.as_mut().filter(|resize| resize.active) {
-            let divider = resize.divider.clone();
-            resize.active = false;
-            self.cancel_divider(&divider, window, cx);
+        if self.resize.is_some() {
+            self.end_resize(cx);
             cx.notify();
             return true;
         }
@@ -218,93 +303,66 @@ impl SplitLayout {
             && cx.stop_active_drag(window)
     }
 
-    pub(super) fn render(
-        &self,
-        selected: u64,
-        tabs: &[SessionTab],
-        window: &mut Window,
-        cx: &mut Context<Desktop>,
-    ) -> AnyElement {
-        let active = self.resize.as_ref().is_some_and(|resize| resize.active);
-        let progress = transition(
-            "terminal-resize-opacity",
-            if active { 1.0_f32 } else { 0.0 },
-            Transition::new(cx.theme().motion.duration_fast),
-            window,
-            cx,
-        );
-        if let Some(resize) = &self.resize {
-            resize.progress.set(progress);
-        }
-        if self.resize.is_some() && !active && progress == 0. {
-            let desktop = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
-                let _ = desktop.update(cx, |desktop, cx| {
-                    if desktop
-                        .split
-                        .resize
-                        .as_ref()
-                        .is_some_and(|resize| !resize.active)
-                    {
-                        desktop.split.end_resize(window, cx);
-                        cx.notify();
-                    }
-                });
-            });
-        }
-        if let Some(group) = self.groups.iter().find(|group| group.contains(selected)) {
-            self.render_pane(group, selected, tabs, progress, cx)
-        } else {
-            self.terminal(selected, None, tabs, progress, cx)
-        }
+    pub(super) fn render(&self, desktop: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .child(self.render_pane(&self.root, desktop, cx))
+            .when(matches!(self.root, Pane::Split { .. }), |workspace| {
+                workspace.child(divider::track(self.resize.as_ref(), cx))
+            })
+            .into_any_element()
     }
 
-    fn render_pane(
-        &self,
-        pane: &Pane,
-        selected: u64,
-        tabs: &[SessionTab],
-        progress: f32,
-        cx: &mut Context<Desktop>,
-    ) -> AnyElement {
+    fn render_pane(&self, pane: &Pane, desktop: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         match pane {
-            Pane::Terminal(id) => self.terminal(*id, Some(selected), tabs, progress, cx),
+            Pane::Tabs(leaf) => {
+                let tabs = &desktop.groups[Area::Terminal as usize].tabs;
+                let content = leaf
+                    .active
+                    .map(|id| self.terminal(id, leaf, desktop, tabs, cx));
+                div()
+                    .id(("terminal-leaf", leaf.id as usize))
+                    .test_support()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(desktop.render_terminal_pane(
+                        leaf.id,
+                        &leaf.tabs,
+                        leaf.active,
+                        content,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
             Pane::Split {
                 axis,
                 sizes,
                 children,
-                pressed,
             } => {
                 let key = ("terminal-split", sizes.entity_id());
                 let group = match axis {
                     Axis::Horizontal => h_resizable(key),
                     Axis::Vertical => v_resizable(key),
                 };
-                let desktop = cx.weak_entity();
-                let divider = sizes.clone();
-                let pressed = pressed.clone();
-                let appearance = resize_handle_appearance();
-                group
+                let guide = self.resize.as_ref().filter(|drag| drag.divider == *sizes);
+                let group = group
                     .with_state(sizes)
-                    .with_handle_appearance(Rc::new(move |handle, window, cx| {
-                        let active = handle.is_active();
-                        if pressed.replace(active) != active {
-                            let desktop = desktop.clone();
-                            let divider = divider.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = desktop.update(cx, |desktop, cx| {
-                                    desktop.resize_changed(divider, active, window, cx);
-                                });
-                            });
-                        }
-                        appearance(handle, window, cx)
-                    }))
                     .children(children.iter().map(|child| {
                         resizable_panel()
                             .min_h_0()
                             .min_w_0()
-                            .child(self.render_pane(child, selected, tabs, progress, cx))
-                    }))
+                            .child(self.render_pane(child, desktop, cx))
+                    }));
+                div()
+                    .relative()
+                    .size_full()
+                    .child(group)
+                    .child(divider::input(*axis, sizes, cx))
+                    .children(guide.map(|drag| drag.guide.clone()))
                     .into_any_element()
             }
         }
@@ -313,9 +371,9 @@ impl SplitLayout {
     fn terminal(
         &self,
         id: u64,
-        selected: Option<u64>,
+        leaf: &PaneTabs,
+        desktop: &Desktop,
         tabs: &[SessionTab],
-        progress: f32,
         cx: &mut Context<Desktop>,
     ) -> AnyElement {
         let terminal = tabs
@@ -325,20 +383,17 @@ impl SplitLayout {
                 TabView::Terminal(view) => Some(view.clone()),
                 TabView::Files(_) => None,
             });
-        let resize = self
-            .resize
-            .as_ref()
-            .filter(|resize| (resize.active || progress > 0.) && resize.panes.contains(&id));
-        let live = resize.is_none_or(|resize| !resize.active);
         // Measure once per frame. Both the preview and the drop use current pane
         // geometry and pointer position; canceling a drag leaves no pending target.
+        let pane_id = leaf.id;
+        let can_split_self = leaf.tabs.len() > 1;
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measured = bounds.clone();
         let preview_bounds = bounds.clone();
         let indicator = div().absolute().inset_0().drag_over::<DraggedTerminal>(
             move |style, source, window, cx| {
                 let bounds = preview_bounds.get();
-                if source.id == id {
+                if source.id == id && !can_split_self {
                     return style;
                 }
                 let Some(edge) = drop_edge(bounds, window.mouse_position()) else {
@@ -361,8 +416,8 @@ impl SplitLayout {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .when_some(selected, |pane, selected| {
-                let color = if id == selected {
+            .when(matches!(self.root, Pane::Split { .. }), |pane| {
+                let color = if pane_id == desktop.active_terminal_pane {
                     cx.theme().ring
                 } else {
                     cx.theme().border
@@ -370,34 +425,20 @@ impl SplitLayout {
                 pane.border_1().border_color(color)
             })
             .when_some(terminal, |pane, terminal| {
-                if live {
-                    pane.child(terminal)
-                } else {
-                    pane.track_focus(&terminal.focus_handle(cx))
-                }
-            })
-            .when_some(resize, |pane, resize| {
-                pane.child(resize.image.element(id, progress, !resize.active))
+                pane.child(terminal.cached(gpui_kit::StyleRefinement::default().size_full()))
             })
             .on_prepaint(move |size, _, _| measured.set(size))
             .child(indicator)
             .on_drop(
                 cx.listener(move |desktop, source: &DraggedTerminal, window, cx| {
-                    if source.id == id {
+                    if source.id == id && !can_split_self {
                         return;
                     }
                     let Some(edge) = drop_edge(bounds.get(), window.mouse_position()) else {
                         return;
                     };
-                    let group = &mut desktop.groups[Area::Terminal as usize];
-                    if group.tabs.iter().any(|tab| tab.id == source.id)
-                        && group.tabs.iter().any(|tab| tab.id == id)
-                    {
-                        desktop.split.place(source.id, id, edge, cx);
-                        group.selected = Some(source.id);
-                        desktop.focus_active(window, cx);
-                        desktop.update_title(window, cx);
-                        cx.notify();
+                    if desktop.split.place(source.id, pane_id, edge, cx) {
+                        desktop.activate_terminal_tab(source.id, window, cx);
                     }
                 }),
             )
@@ -405,93 +446,44 @@ impl SplitLayout {
     }
 }
 
-// The resizable component tracks its drag separately from the platform drag
-// payload. Complete it at its current size when a structural change or Escape
-// interrupts the normal mouse-up.
-fn stop_divider(divider: &Entity<ResizableState>, window: &mut Window, cx: &mut App) {
-    divider.update(cx, |state, cx| {
-        if let Some(width) = state.sizes().first().copied() {
-            state.resize_panel(0, width, window, cx);
-        }
-    });
+pub(super) fn drop_tab_bar(
+    bar: impl IntoElement,
+    pane: u64,
+    cx: &mut Context<Desktop>,
+) -> AnyElement {
+    div()
+        .id(("terminal-tab-target", pane as usize))
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .drag_over::<DraggedTerminal>(|style, _, _, cx| style.bg(cx.theme().accent))
+        .on_drop(
+            cx.listener(move |desktop, item: &DraggedTerminal, window, cx| {
+                if desktop.split.merge(item.id, pane, None) {
+                    desktop.activate_terminal_tab(item.id, window, cx);
+                }
+            }),
+        )
+        .child(bar)
+        .into_any_element()
 }
 
-impl Desktop {
-    fn resize_changed(
-        &mut self,
-        divider: Entity<ResizableState>,
-        active: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(resize) = &mut self.split.resize
-            && resize.divider == divider
-        {
-            if active && !resize.active {
-                resize.image.rebase(
-                    window,
-                    pane_bounds(
-                        &self.groups[Area::Terminal as usize].tabs,
-                        &resize.panes,
-                        cx,
-                    ),
-                    resize.progress.get(),
-                );
-            }
-            resize.active = active;
-            if !active {
-                stop_divider(&divider, window, cx);
-                self.focus_active(window, cx);
-            }
-            cx.notify();
-            return;
+pub(super) fn drop_on_tab(tab: Tab, pane: u64, before: u64, cx: &mut Context<Desktop>) -> Tab {
+    tab.drag_over::<DraggedTerminal>(move |style, item, _, cx| {
+        if item.id == before {
+            style
+        } else {
+            style.border_l_2().border_color(cx.theme().ring)
         }
-        if !active || self.area != Some(Area::Terminal) {
-            return;
-        }
-        let terminals = &self.groups[Area::Terminal as usize];
-        if terminals.show_picker {
-            return;
-        }
-        let Some(branch) = terminals.selected.and_then(|selected| {
-            self.split
-                .groups
-                .iter_mut()
-                .find(|group| group.contains(selected))
-                .and_then(|group| group.divider_mut(&divider))
-        }) else {
-            return;
-        };
-        let panes: Vec<_> = terminals
-            .tabs
-            .iter()
-            .filter(|tab| branch.contains(tab.id))
-            .map(|tab| tab.id)
-            .collect();
-        let image = ResizePreview::capture(window, pane_bounds(&terminals.tabs, &panes, cx));
-        self.split.end_resize(window, cx);
-        self.split.resize = Some(Resize {
-            divider,
-            image,
-            panes,
-            progress: Cell::new(0.),
-            active: true,
-        });
-        cx.notify();
-    }
-}
-
-fn pane_bounds<'a>(
-    tabs: &'a [SessionTab],
-    ids: &'a [u64],
-    cx: &'a App,
-) -> impl Iterator<Item = (u64, Bounds<Pixels>)> + 'a {
-    tabs.iter().filter_map(|tab| match &tab.view {
-        TabView::Terminal(view) if ids.contains(&tab.id) => {
-            Some((tab.id, view.read(cx).viewport_bounds()))
-        }
-        _ => None,
     })
+    .on_drop(
+        cx.listener(move |desktop, item: &DraggedTerminal, window, cx| {
+            if desktop.split.merge(item.id, pane, Some(before)) {
+                desktop.activate_terminal_tab(item.id, window, cx);
+            }
+            cx.stop_propagation();
+        }),
+    )
 }
 
 // Compare relative distances so wide or narrow panes still offer four usable
@@ -517,37 +509,74 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
 
+    fn tabs(layout: &SplitLayout, pane: u64) -> &[u64] {
+        &layout.root.find(&|tabs| tabs.id == pane).unwrap().tabs
+    }
+
     #[gpui_kit::test]
-    fn moving_a_nested_pane_preserves_other_dividers_and_collapses_its_source(
+    fn each_pane_selects_and_orders_its_own_tabs(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut layout = SplitLayout::default();
+            for tab in 10..=13 {
+                layout.add(tab, 0);
+            }
+            assert!(layout.place(13, 0, Placement::Right, cx));
+            layout.add(14, 1);
+            layout.select(10);
+            assert_eq!(layout.active(1), Some(14));
+            assert!(layout.merge(14, 0, Some(11)));
+            assert_eq!(tabs(&layout, 0), [10, 14, 11, 12]);
+            assert_eq!(tabs(&layout, 1), [13]);
+            assert_eq!(layout.active(0), Some(14));
+            assert_eq!(layout.active(1), Some(13));
+            assert!(layout.merge(13, 1, None));
+            assert_eq!(tabs(&layout, 1), [13]);
+            assert!(layout.merge(12, 0, Some(10)));
+            assert_eq!(tabs(&layout, 0), [12, 10, 14, 11]);
+            assert_eq!(layout.remove(12), Some(10));
+            assert_eq!(layout.active(1), Some(13));
+            assert!(layout.merge(13, 0, None));
+            assert!(!layout.has_pane(1));
+            assert_eq!(tabs(&layout, 0), [10, 14, 11, 13]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn nested_drop_preserves_other_panes_and_dividers_when_a_source_collapses(
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
             let mut layout = SplitLayout::default();
-            layout.place(2, 1, Placement::Right, cx);
-            let Pane::Split { sizes, .. } = &layout.groups[0] else {
+            for tab in 10..=13 {
+                layout.add(tab, 0);
+            }
+            layout.place(11, 0, Placement::Left, cx);
+            let Pane::Split { sizes, .. } = &layout.root else {
                 panic!("expected divider")
             };
             let original = sizes.entity_id();
-            layout.place(3, 1, Placement::Bottom, cx);
-            layout.place(5, 4, Placement::Top, cx);
-            layout.place(3, 4, Placement::Left, cx);
-            assert_eq!(layout.groups.len(), 2);
-            let Pane::Split {
-                sizes, children, ..
-            } = &layout.groups[0]
-            else {
-                panic!("expected first group")
+            layout.place(12, 0, Placement::Bottom, cx);
+            assert!(layout.place(11, 2, Placement::Top, cx));
+            assert!(!layout.has_pane(1));
+            assert_eq!(layout.pane_for(11), Some(3));
+            assert_eq!(layout.pane_for(12), Some(2));
+            assert_eq!(tabs(&layout, 0), [10, 13]);
+            let Pane::Split { sizes, .. } = &layout.root else {
+                panic!("expected promoted subtree")
             };
-            assert_eq!(sizes.entity_id(), original);
-            assert!(matches!(
-                &**children,
-                [Pane::Terminal(1), Pane::Terminal(2)]
-            ));
-            assert_eq!(layout.remove(3), Some(4));
-            assert_eq!(layout.remove(5), Some(4));
-            assert_eq!(layout.groups.len(), 1);
-            assert_eq!(layout.remove(2), Some(1));
-            assert!(layout.groups.is_empty());
+            assert_ne!(sizes.entity_id(), original);
+            let retained = sizes.entity_id();
+            assert_eq!(layout.remove(11), Some(12));
+            let Pane::Split { sizes, .. } = &layout.root else {
+                panic!("expected outer divider")
+            };
+            assert_eq!(sizes.entity_id(), retained);
+            assert_eq!(layout.remove(12), Some(13));
+            layout.remove(13);
+            assert!(!layout.place(10, 0, Placement::Top, cx));
+            assert_eq!(layout.remove(10), None);
+            assert!(layout.has_pane(0));
+            assert!(tabs(&layout, 0).is_empty());
         });
     }
 }

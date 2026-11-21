@@ -1,4 +1,4 @@
-mod resize_preview;
+mod divider;
 mod split;
 mod tabs;
 #[cfg(test)]
@@ -18,7 +18,7 @@ use iterm_core::session::SessionManager;
 use tokio::runtime::{Builder, Handle};
 
 use split::SplitLayout;
-use tabs::{Area, Group, SessionTab, TabView};
+use tabs::{Area, Group, PickerTab, SessionTab, TabView};
 
 use crate::{
     connection::{ConnectRequest, connection_address},
@@ -180,14 +180,24 @@ pub fn run() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
     Dialog,
-    Picker(Area),
+    Picker(Area, u64),
 }
 
 impl Origin {
+    fn picker(area: Area, pane: u64) -> Self {
+        Self::Picker(
+            area,
+            match area {
+                Area::Terminal => pane,
+                Area::Files => 0,
+            },
+        )
+    }
+
     fn area(self) -> Area {
         match self {
             Self::Dialog => Area::Terminal,
-            Self::Picker(area) => area,
+            Self::Picker(area, _) => area,
         }
     }
 }
@@ -210,6 +220,8 @@ struct Desktop {
     connections: Result<ConnectionStore, String>,
     groups: [Group; 2],
     split: SplitLayout,
+    active_terminal_pane: u64,
+    dialog_pane: Option<u64>,
     area: Option<Area>,
     settings: Entity<SettingsPage>,
     pending: HashMap<u64, Pending>,
@@ -245,7 +257,6 @@ impl Desktop {
         cx.observe_window_activation(window, |desktop, window, cx| {
             if !window.is_window_active() {
                 desktop.split.cancel_drag(window, cx);
-                desktop.split.end_resize(window, cx);
                 cx.notify();
             }
         })
@@ -264,6 +275,8 @@ impl Desktop {
             connections,
             groups: Default::default(),
             split: SplitLayout::default(),
+            active_terminal_pane: 0,
+            dialog_pane: None,
             area: Some(Area::Terminal),
             settings: cx.new(SettingsPage::new),
             pending: HashMap::new(),
@@ -278,34 +291,57 @@ impl Desktop {
     }
 
     fn open_picker(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
-        self.split.end_resize(window, cx);
+        self.open_pane_picker(area, self.current_pane(area), window, cx);
+    }
+
+    fn open_pane_picker(
+        &mut self,
+        area: Area,
+        pane: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split.end_resize(cx);
+        let selected = self.selected_in(area, pane);
         let group = &mut self.groups[area as usize];
-        if let Some((picker, _)) = &group.picker {
-            picker.update(cx, |picker, cx| {
-                picker.set_cancellable(!group.tabs.is_empty(), cx);
+        let origin = Origin::picker(area, pane);
+        let can_cancel = selected.is_some();
+        if let Some(slot) = group.pickers.get_mut(&pane) {
+            slot.view.update(cx, |picker, cx| {
+                picker.set_cancellable(can_cancel, cx);
                 picker.refresh(window, cx);
             });
+            slot.visible = true;
         } else {
-            let picker = cx.new(|cx| {
-                ConnectionPicker::new(self.connections.clone(), !group.tabs.is_empty(), window, cx)
-            });
+            let picker = cx
+                .new(|cx| ConnectionPicker::new(self.connections.clone(), can_cancel, window, cx));
             let sub = cx.subscribe_in(
                 &picker,
                 window,
                 move |desktop, picker, event, window, cx| match event {
-                    DialogEvent::Cancel => desktop.cancel(Origin::Picker(area), window, cx),
+                    DialogEvent::Cancel => desktop.cancel(origin, window, cx),
                     DialogEvent::Submit => {
                         let name = picker.read(cx).display_name(cx);
                         if let Some(request) = picker.update(cx, |picker, _| picker.request.take())
                         {
-                            desktop.start(Origin::Picker(area), name, request, window, cx);
+                            desktop.start(origin, name, request, window, cx);
                         }
                     }
                 },
             );
-            group.picker = Some((picker, sub));
+            group.pickers.insert(
+                pane,
+                PickerTab {
+                    view: picker,
+                    _subscription: sub,
+                    visible: true,
+                },
+            );
         }
-        group.show_picker = true;
+        if area == Area::Terminal {
+            self.active_terminal_pane = pane;
+            group.selected = selected;
+        }
         if self.area == Some(area) {
             self.focus_active(window, cx);
             self.update_title(window, cx);
@@ -356,14 +392,13 @@ impl Desktop {
                                     &term.focus_handle(cx),
                                     window,
                                     move |desktop, window, cx| {
-                                        let group = &mut desktop.groups[Area::Terminal as usize];
                                         if desktop.area == Some(Area::Terminal)
-                                            && !group.show_picker
-                                            && group.selected != Some(id)
+                                            && let Some(pane) = desktop.split.pane_for(id)
+                                            && desktop.split.active(pane) == Some(id)
+                                            && !desktop.groups[Area::Terminal as usize]
+                                                .showing_picker(pane)
                                         {
-                                            group.selected = Some(id);
-                                            desktop.update_title(window, cx);
-                                            cx.notify();
+                                            desktop.remember_terminal_pane(pane, window, cx);
                                         }
                                     },
                                 );
@@ -453,8 +488,8 @@ impl Desktop {
                     });
                 }
             }
-            Some(Origin::Picker(area)) => {
-                if let Some((picker, _)) = &self.groups[area as usize].picker {
+            Some(Origin::Picker(area, pane)) => {
+                if let Some(picker) = self.groups[area as usize].picker(pane) {
                     picker.update(cx, |picker, cx| {
                         picker.host_key = Some(prompt);
                         cx.notify();
@@ -480,8 +515,8 @@ impl Desktop {
                     });
                 }
             }
-            Origin::Picker(area) => {
-                if let Some((picker, _)) = &self.groups[area as usize].picker {
+            Origin::Picker(area, pane) => {
+                if let Some(picker) = self.groups[area as usize].picker(pane) {
                     picker.update(cx, |picker, cx| {
                         picker.host_key = None;
                         picker.busy = false;
@@ -501,30 +536,45 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.split.end_resize(window, cx);
+        self.split.end_resize(cx);
         let area = origin.area();
-        if origin == Origin::Dialog {
-            self.dismiss_connection(window, cx);
-            self.area = Some(area);
+        let pane = match origin {
+            Origin::Dialog => {
+                let pane = self.dialog_pane.unwrap_or(self.active_terminal_pane);
+                let pane = if self.split.has_pane(pane) {
+                    pane
+                } else {
+                    self.active_terminal_pane
+                };
+                self.active_terminal_pane = pane;
+                self.dismiss_connection(window, cx);
+                self.area = Some(area);
+                pane
+            }
+            Origin::Picker(_, pane) => pane,
+        };
+        if area == Area::Terminal {
+            self.split.add(tab.id, pane);
         }
+        let is_active_pane = pane == self.current_pane(area);
         let group = &mut self.groups[area as usize];
-        // An independent picker may be waiting for a password, Keychain or host key.
-        let keep_picker = origin == Origin::Dialog
-            && group
-                .picker
-                .as_ref()
-                .is_some_and(|(picker, _)| picker.read(cx).has_selection());
-        if !keep_picker {
-            group.picker = None;
+        // A menu connection can complete while the pane's picker is awaiting credentials.
+        if origin == Origin::Dialog
+            && let Some(slot) = group.pickers.get_mut(&pane)
+            && slot.view.read(cx).has_selection()
+        {
+            slot.visible = false;
+            slot.view
+                .update(cx, |picker, cx| picker.set_cancellable(true, cx));
+        } else {
+            group.pickers.remove(&pane);
         }
-        group.show_picker = false;
         tab.name = group.unique_name(tab.name);
-        group.selected = Some(tab.id);
-        group.tabs.push(tab);
-        if let Some((picker, _)) = &group.picker {
-            picker.update(cx, |picker, cx| picker.set_cancellable(true, cx));
+        if is_active_pane {
+            group.selected = Some(tab.id);
         }
-        if self.area == Some(area) && origin != Origin::Dialog {
+        group.tabs.push(tab);
+        if is_active_pane && self.area == Some(area) && origin != Origin::Dialog {
             self.focus_active(window, cx);
         }
         self.update_title(window, cx);
@@ -535,21 +585,21 @@ impl Desktop {
         self.pending.retain(|_, pending| pending.origin != origin);
         match origin {
             Origin::Dialog => self.dismiss_connection(window, cx),
-            Origin::Picker(area) => {
+            Origin::Picker(area, pane) => {
+                let empty = self.selected_in(area, pane).is_none();
                 let group = &mut self.groups[area as usize];
-                if group.tabs.is_empty() {
-                    if let Some((picker, _)) = &group.picker {
+                if empty {
+                    if let Some(picker) = group.picker(pane) {
                         picker.update(cx, |picker, cx| picker.dismiss(window, cx));
                     }
                 } else {
-                    group.picker = None;
-                    group.show_picker = false;
+                    group.pickers.remove(&pane);
+                }
+                if self.area == Some(area) && pane == self.current_pane(area) {
+                    self.focus_active(window, cx);
+                    self.update_title(window, cx);
                 }
             }
-        }
-        if origin != Origin::Dialog {
-            self.focus_active(window, cx);
-            self.update_title(window, cx);
         }
         cx.notify();
     }
@@ -558,7 +608,8 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return;
         }
-        self.split.end_resize(window, cx);
+        self.split.end_resize(cx);
+        self.dialog_pane = Some(self.active_terminal_pane);
         let form = cx.new(|cx| ConnectionDialog::new(self.connections.clone(), window, cx));
         self._form_subscription = Some(cx.subscribe_in(
             &form,
@@ -610,5 +661,6 @@ impl Desktop {
             });
         }
         self._form_subscription = None;
+        self.dialog_pane = None;
     }
 }

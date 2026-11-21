@@ -2,7 +2,7 @@
 mod interaction_tests;
 mod pointer;
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
@@ -58,6 +58,9 @@ pub struct TerminalView {
     _redraw_reader: Option<Task<()>>,
     state: ShellState,
     shell_title: Option<String>,
+    redraw_paused: bool,
+    redraw_pending: bool,
+    displayed: Option<Rc<terminal_preview::GridFrame>>,
     metrics: CellMetrics,
     bounds: Bounds<Pixels>,
     composition: String,
@@ -91,6 +94,9 @@ impl TerminalView {
             _redraw_reader: None,
             state: ShellState::Disconnected,
             shell_title: None,
+            redraw_paused: false,
+            redraw_pending: false,
+            displayed: None,
             metrics: CellMetrics {
                 width: 8.4,
                 height: 20.,
@@ -109,8 +115,15 @@ impl TerminalView {
         self.state == ShellState::Running
     }
 
-    pub(crate) fn viewport_bounds(&self) -> Bounds<Pixels> {
-        self.bounds
+    pub(crate) fn pause_redraw(&mut self) {
+        self.redraw_paused = true;
+    }
+
+    pub(crate) fn resume_redraw(&mut self, cx: &mut Context<Self>) {
+        self.redraw_paused = false;
+        if std::mem::take(&mut self.redraw_pending) {
+            self.redraw(cx);
+        }
     }
 
     pub fn shell_title(&self) -> Option<&str> {
@@ -330,6 +343,10 @@ impl TerminalView {
     }
 
     fn redraw(&mut self, cx: &mut Context<Self>) {
+        if self.redraw_paused {
+            self.redraw_pending = true;
+            return;
+        }
         if let Some(title) = self.terminal.lock().title.take() {
             self.shell_title = Some(title);
             cx.emit(Notice::TitleChanged);
@@ -344,6 +361,9 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.redraw_paused {
+            return;
+        }
         self.bounds = bounds;
         self.metrics = metrics;
         {
@@ -471,16 +491,14 @@ impl Render for TerminalView {
         let focus = self.focus.clone();
         // Build owned paint data and scalar metadata under a single short lock.
         // Text shaping and GPU painting happen after the guard is released.
-        let (cursor, grid, history, offset, rows) = {
-            let terminal = self.terminal.lock();
-            (
-                terminal.content().cursor,
-                terminal_preview::render_grid(&terminal, metrics, cx),
-                terminal.history_size(),
-                terminal.content().display_offset,
-                usize::from(terminal.size().rows),
-            )
-        };
+        if !self.redraw_paused || self.displayed.is_none() {
+            self.displayed = Some(Rc::new(terminal_preview::GridFrame::new(
+                &self.terminal.lock(),
+                metrics,
+                cx,
+            )));
+        }
+        let frame = self.displayed.as_ref().expect("terminal frame initialized");
         let terminal_area = div()
             .id("ssh-terminal")
             .key_context(if self.is_connected() {
@@ -523,7 +541,7 @@ impl Render for TerminalView {
             }))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
-            .child(grid)
+            .child(frame.canvas())
             .child(
                 gpui_kit::canvas(
                     move |bounds, window, cx| {
@@ -549,8 +567,8 @@ impl Render for TerminalView {
                 view.child(
                     div()
                         .absolute()
-                        .left(px(f32::from(cursor.point.column.0 as u16) * metrics.width))
-                        .top(px((cursor.point.line.0.max(0) as f32) * metrics.height))
+                        .left(frame.cursor_position.x)
+                        .top(frame.cursor_position.y)
                         .bg(rgb(terminal_preview::COMPOSITION_BACKGROUND))
                         .font_family(family)
                         .text_size(px(14.))
@@ -571,9 +589,14 @@ impl Render for TerminalView {
                 },
             )));
         let scrollbar_view = cx.entity();
-        let scrollbar = terminal_scrollbar::render(history, offset, rows, move |offset, _, cx| {
-            scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
-        });
+        let scrollbar = terminal_scrollbar::render(
+            frame.history,
+            frame.offset,
+            frame.row_count(),
+            move |offset, _, cx| {
+                scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
+            },
+        );
         div()
             .relative()
             .size_full()
@@ -1111,7 +1134,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 let view = view.read(cx);
-                assert_eq!(view.viewport_bounds().size, window.viewport_size());
+                assert_eq!(view.bounds.size, window.viewport_size());
                 assert!(window.try_find("terminal-scrollbar").is_none());
                 assert_eq!(
                     view.terminal.lock().size(),
