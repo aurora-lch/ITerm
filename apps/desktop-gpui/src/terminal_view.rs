@@ -192,8 +192,9 @@ impl TerminalView {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready(files) => {
                 if self.showing_files {
-                    self.files_panel =
-                        Some(cx.new(|cx| FilesWindow::new(files.clone(), window, cx)));
+                    let panel = cx.new(|cx| FilesWindow::new(files.clone(), window, cx));
+                    cx.focus_view(&panel, window);
+                    self.files_panel = Some(panel);
                 }
                 self.files = Some(files);
                 self.connecting = false;
@@ -638,12 +639,16 @@ impl Render for TerminalView {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.finish_drag();
-                    window.blur(cx);
                     this.showing_files = true;
                     if this.files_panel.is_none()
                         && let Some(backend) = this.files.clone()
                     {
                         this.files_panel = Some(cx.new(|cx| FilesWindow::new(backend, window, cx)));
+                    }
+                    if let Some(panel) = &this.files_panel {
+                        cx.focus_view(panel, window);
+                    } else {
+                        window.blur(cx);
                     }
                     cx.notify();
                 })),
