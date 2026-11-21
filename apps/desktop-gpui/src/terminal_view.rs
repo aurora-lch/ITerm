@@ -9,13 +9,13 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta,
     Task, UTF16Selection, Window,
     component::{
-        ActiveTheme, Placement, Selectable,
+        ActiveTheme, Icon, IconName, Placement, Selectable,
         button::{Button, ButtonVariants},
         menu::ContextMenuExt,
     },
     div, point,
     prelude::*,
-    px, rems, rgb, size, svg,
+    px, rems, rgb, size,
 };
 use iterm_core::ssh::{TerminalEvent, TerminalSize as RemoteSize};
 use terminal_alacritty::{Scroll, TermMode, TerminalSize};
@@ -29,6 +29,7 @@ use crate::{
     i18n::{tr, tr_args},
     input,
     session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent},
+    settings::SettingsPage,
     terminal_output::{SharedTerminal, new_terminal},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
@@ -43,6 +44,13 @@ pub enum Notice {
 
 const SIDEBAR_WIDTH_REMS: f32 = 3.25;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Terminal,
+    Files,
+    Settings,
+}
+
 pub struct TerminalView {
     runtime: Handle,
     focus: FocusHandle,
@@ -51,7 +59,8 @@ pub struct TerminalView {
     session: Option<Session>,
     files: Option<FilesBackend>,
     pub(crate) files_panel: Option<Entity<FilesWindow>>,
-    showing_files: bool,
+    settings: Entity<SettingsPage>,
+    pane: Pane,
     _reader: Option<Task<()>>,
     _redraw_reader: Option<Task<()>>,
     pub connecting: bool,
@@ -71,13 +80,14 @@ impl EventEmitter<Notice> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.showing_files {
-            self.files_panel
+        match self.pane {
+            Pane::Terminal => self.focus.clone(),
+            Pane::Files => self
+                .files_panel
                 .as_ref()
                 .map(|panel| panel.focus_handle(cx))
-                .unwrap_or_else(|| self.files_connect_focus.clone())
-        } else {
-            self.focus.clone()
+                .unwrap_or_else(|| self.files_connect_focus.clone()),
+            Pane::Settings => self.settings.focus_handle(cx),
         }
     }
 }
@@ -95,7 +105,8 @@ impl TerminalView {
             session: None,
             files: None,
             files_panel: None,
-            showing_files: false,
+            settings: cx.new(SettingsPage::new),
+            pane: Pane::Terminal,
             _reader: None,
             _redraw_reader: None,
             connecting: false,
@@ -206,7 +217,7 @@ impl TerminalView {
         match event {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready(files) => {
-                if self.showing_files {
+                if self.pane == Pane::Files {
                     let panel = cx.new(|cx| FilesWindow::new(files.clone(), window, cx));
                     cx.focus_view(&panel, window);
                     self.files_panel = Some(panel);
@@ -447,10 +458,10 @@ impl TerminalView {
 }
 
 impl TerminalView {
-    fn show_pane(&mut self, files: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_drag();
-        self.showing_files = files;
-        if files
+        self.pane = pane;
+        if pane == Pane::Files
             && self.files_panel.is_none()
             && let Some(backend) = self.files.clone()
         {
@@ -628,19 +639,20 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon_color = cx.theme().sidebar_foreground;
         let button =
-            |id: &'static str, label: String, bytes: &[u8], selected, action: &dyn Action| {
+            |id: &'static str, label: String, icon: Icon, pane: Pane, action: &dyn Action| {
+                let selected = self.pane == pane;
                 Button::new(id)
                     .ghost()
-                    .size(window.rem_size() * 2.5)
-                    .px_0()
-                    .child(svg().data(bytes).size_5().text_color(icon_color))
+                    .icon(icon)
                     .selected(selected)
                     .toggled(selected)
                     .accessibility_label(label.clone())
                     .tooltip_with_action(label, action, Some("SshWorkspace"))
                     .tooltip_placement(Placement::Right)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.show_pane(pane, window, cx)),
+                    )
             };
         let sidebar = div()
             .w(rems(SIDEBAR_WIDTH_REMS))
@@ -649,54 +661,57 @@ impl Render for TerminalView {
             .flex()
             .flex_col()
             .items_center()
-            .pt_2()
+            .py_2()
             .gap_1()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .child(
-                button(
-                    "ssh-view",
-                    tr("sidebar-terminal"),
-                    include_bytes!("../assets/icons/ssh.svg"),
-                    !self.showing_files,
-                    &ShowTerminal,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.show_pane(false, window, cx))),
-            )
-            .child(
-                button(
-                    "remote-files",
-                    tr("sidebar-files"),
-                    include_bytes!("../assets/icons/sftp.svg"),
-                    self.showing_files,
-                    &ShowFiles,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.show_pane(true, window, cx))),
-            );
-        let content = if !self.showing_files {
-            self.render_terminal(window, cx).into_any_element()
-        } else if let Some(panel) = &self.files_panel {
-            panel.clone().into_any_element()
-        } else {
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_color(cx.theme().muted_foreground)
-                .child(tr("sidebar-files-connect-hint"))
-                .child(
-                    Button::new("files-connect")
-                        .track_focus(&self.files_connect_focus)
-                        .label(tr("dialog-connect-title"))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(NewConnection), cx);
-                        }),
-                )
-                .into_any_element()
+            .child(button(
+                "ssh-view",
+                tr("sidebar-terminal"),
+                Icon::default().data(include_bytes!("../assets/icons/ssh.svg")),
+                Pane::Terminal,
+                &ShowTerminal,
+            ))
+            .child(button(
+                "remote-files",
+                tr("sidebar-files"),
+                Icon::default().data(include_bytes!("../assets/icons/sftp.svg")),
+                Pane::Files,
+                &ShowFiles,
+            ))
+            .child(div().flex_1())
+            .child(button(
+                "settings-view",
+                tr("settings-title"),
+                Icon::new(IconName::Settings),
+                Pane::Settings,
+                &ShowSettings,
+            ));
+        let content = match self.pane {
+            Pane::Terminal => self.render_terminal(window, cx).into_any_element(),
+            Pane::Settings => self.settings.clone().into_any_element(),
+            Pane::Files => match &self.files_panel {
+                Some(panel) => panel.clone().into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr("sidebar-files-connect-hint"))
+                    .child(
+                        Button::new("files-connect")
+                            .track_focus(&self.files_connect_focus)
+                            .label(tr("dialog-connect-title"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewConnection), cx);
+                            }),
+                    )
+                    .into_any_element(),
+            },
         };
         div()
             .size_full()
@@ -704,12 +719,15 @@ impl Render for TerminalView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .key_context("SshWorkspace")
-            .on_action(
-                cx.listener(|this, _: &ShowTerminal, window, cx| this.show_pane(false, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ShowFiles, window, cx| this.show_pane(true, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| {
+                this.show_pane(Pane::Terminal, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
+                this.show_pane(Pane::Files, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.show_pane(Pane::Settings, window, cx)
+            }))
             .child(sidebar)
             .child(div().flex_1().min_w_0().h_full().child(content))
     }
@@ -723,6 +741,7 @@ gpui_kit::actions!(
         SendTab,
         SendBacktab,
         ShowFiles,
+        ShowSettings,
         ShowTerminal
     ]
 );

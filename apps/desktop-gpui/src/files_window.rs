@@ -1,6 +1,7 @@
 mod file_actions;
+mod file_menu;
 
-use std::{future::Future, path::PathBuf};
+use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, ElementId, Entity, FocusHandle, Focusable, InteractiveText, MouseButton,
@@ -13,7 +14,7 @@ use gpui_kit::{
         empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         label::Label,
-        scroll::ScrollableElement,
+        scroll::{ScrollableElement, Scrollbar},
         spinner::Spinner,
         tooltip::Tooltip,
     },
@@ -45,8 +46,15 @@ impl Drop for Operation {
 }
 
 enum Transfer {
-    Upload { directory: String },
-    Download { remote: String, name: String },
+    Upload {
+        local: PathBuf,
+        directory: String,
+    },
+    Download {
+        remote: String,
+        name: String,
+        directory: PathBuf,
+    },
 }
 
 pub struct FilesWindow {
@@ -59,6 +67,7 @@ pub struct FilesWindow {
     selected_row: Option<usize>,
     list_focus: FocusHandle,
     clipboard: Option<file_actions::RemoteClipboard>,
+    file_menu: Option<file_menu::FileMenu>,
     scroll: UniformListScrollHandle,
     operation: Option<Operation>,
     confirming_close: bool,
@@ -115,6 +124,7 @@ impl FilesWindow {
             selected_row: None,
             list_focus: cx.focus_handle().tab_stop(true),
             clipboard: None,
+            file_menu: None,
             scroll: UniformListScrollHandle::default(),
             operation: None,
             confirming_close: false,
@@ -340,51 +350,25 @@ impl FilesWindow {
             multiple: false,
             prompt: Some(tr("files-picker-upload").into()),
         });
-        self.wait_for_picker(
-            async move { Ok(picker.await??.and_then(|paths| paths.into_iter().next())) },
-            Transfer::Upload { directory },
-            window,
-            cx,
-        );
-    }
-
-    fn selected_file(&self) -> Option<&RemoteEntry> {
-        self.selected_entry().filter(|entry| entry.kind.is_file())
-    }
-
-    fn choose_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ready() {
-            return;
-        }
-        let Some(entry) = self.selected_file() else {
-            return;
-        };
-        let initial_dir = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let picker = cx.prompt_for_new_path(&initial_dir, Some(suggested_filename(&entry.name)));
-        let transfer = Transfer::Download {
-            remote: entry.path.clone(),
-            name: entry.name.clone(),
-        };
-        self.wait_for_picker(async move { picker.await? }, transfer, window, cx);
-    }
-
-    fn wait_for_picker(
-        &mut self,
-        picker: impl Future<Output = gpui_kit::Result<Option<PathBuf>>> + 'static,
-        transfer: Transfer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         self.operation = Some(Operation::Picker);
         cx.spawn_in(window, async move |this, cx| {
-            let path = picker.await;
+            let paths = picker.await.unwrap_or_else(|error| Err(error.into()));
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.operation = None;
                     if this.connected() {
-                        match path {
-                            Ok(Some(path)) => this.transfer(transfer, path, window, cx),
-                            Ok(None) => (),
+                        match paths {
+                            Ok(paths) => {
+                                if let Some(local) =
+                                    paths.and_then(|paths| paths.into_iter().next())
+                                {
+                                    this.transfer(
+                                        Transfer::Upload { local, directory },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
                             Err(error) => {
                                 this.status =
                                     tr_args("files-picker-error", &[("error", &error.to_string())])
@@ -399,26 +383,56 @@ impl FilesWindow {
         cx.notify();
     }
 
-    fn transfer(
-        &mut self,
-        transfer: Transfer,
-        local: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn selected_file(&self) -> Option<&RemoteEntry> {
+        self.selected_entry().filter(|entry| entry.kind.is_file())
+    }
+
+    fn choose_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ready() {
+            return;
+        }
+        let Some(entry) = self.selected_file() else {
+            return;
+        };
+        let directory = match crate::settings::download_directory(cx) {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.status = tr_args(
+                    "files-download-error",
+                    &[("name", &entry.name), ("error", &error)],
+                );
+                cx.notify();
+                return;
+            }
+        };
+        self.transfer(
+            Transfer::Download {
+                remote: entry.path.clone(),
+                name: entry.name.clone(),
+                directory,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn transfer(&mut self, transfer: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         let (name, refresh, progress, completed, failed, task) = match transfer {
-            Transfer::Upload { directory } => {
+            Transfer::Upload { local, directory } => {
                 let name = local
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
                 let refresh = Some(directory.clone());
-                let task = self
-                    .backend
-                    .runtime
-                    .spawn(async move { backend.upload(local, directory).await });
+                let uploaded = name.clone();
+                let task = self.backend.runtime.spawn(async move {
+                    backend
+                        .upload(local, directory)
+                        .await
+                        .map(|bytes| (bytes, uploaded))
+                });
                 (
                     name,
                     refresh,
@@ -428,11 +442,17 @@ impl FilesWindow {
                     task,
                 )
             }
-            Transfer::Download { remote, name } => {
-                let task = self
-                    .backend
-                    .runtime
-                    .spawn(async move { backend.download(remote, local).await });
+            Transfer::Download {
+                remote,
+                name,
+                directory,
+            } => {
+                let task = self.backend.runtime.spawn(async move {
+                    backend
+                        .download(remote, directory)
+                        .await
+                        .map(|(bytes, path)| (bytes, path.display().to_string()))
+                });
                 (
                     name,
                     None,
@@ -448,8 +468,8 @@ impl FilesWindow {
             task,
             Operation::Transfer,
             move |this, result, window, cx| match result {
-                Ok(bytes) => {
-                    let message = tr_count(completed, bytes, &[("name", &name)]);
+                Ok((bytes, destination)) => {
+                    let message = tr_count(completed, bytes, &[("name", &destination)]);
                     if let Some(directory) = refresh {
                         this.list(directory, Some(message), window, cx);
                     } else {
@@ -461,40 +481,6 @@ impl FilesWindow {
             window,
             cx,
         );
-    }
-}
-
-// Save dialogs interpret suggested names using local filesystem conventions.
-fn suggested_filename(name: &str) -> &str {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let numbered_device = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        });
-    if name.is_empty()
-        || name.len() > 255
-        || name.ends_with(['.', ' '])
-        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        || name.chars().any(char::is_control)
-        || matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        )
-        || numbered_device
-    {
-        "download"
-    } else {
-        name
     }
 }
 
@@ -540,6 +526,51 @@ fn format_permissions(mode: u32) -> String {
         });
     }
     result
+}
+
+fn file_row(
+    id: ElementId,
+    selected: bool,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Stateful<Div> {
+    use gpui_kit::base::motion::{Transition, TransitionState};
+
+    // Key the feedback by the remote path so a recycled row never inherits another item's color.
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| (false, TransitionState::default()));
+    let (hovered, transition) = state.read(cx).clone();
+    let theme = cx.theme();
+    let target = if selected {
+        theme.list_active
+    } else if enabled && hovered {
+        theme.list_hover
+    } else {
+        theme.list_hover.opacity(0.)
+    };
+    let policy =
+        Transition::new(theme.motion.duration_fast).easing(theme.motion.easing_move.clone());
+    let color = transition.sample(target, policy, window, cx).value;
+    let inset = window.rem_size() * 0.375;
+    div()
+        .id(id)
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(inset)
+                .right(Scrollbar::width() + inset)
+                .rounded(cx.theme().radius)
+                .bg(color),
+        )
+        .on_hover(move |hovered, _, cx| {
+            state.update(cx, |(over, _), cx| {
+                *over = *hovered;
+                cx.notify();
+            });
+        })
 }
 
 fn entry_name(full_name: SharedString) -> impl IntoElement {
@@ -635,7 +666,6 @@ impl Render for FilesWindow {
             .gap_2()
             .child(
                 Button::new("files-up")
-                    .small()
                     .icon(IconName::ArrowUp)
                     .label(tr("files-up"))
                     .disabled(!ready || !has_parent)
@@ -645,7 +675,6 @@ impl Render for FilesWindow {
                 div().flex_1().min_w_0().child(
                     Input::new(&self.path_input)
                         .id("files-path")
-                        .small()
                         .aria_label(tr("files-path"))
                         .disabled(!ready),
                 ),
@@ -654,7 +683,6 @@ impl Render for FilesWindow {
             let label = tr(id);
             Button::new(id)
                 .ghost()
-                .small()
                 .icon(icon)
                 .accessibility_label(label.clone())
                 .tooltip(label)
@@ -686,6 +714,7 @@ impl Render for FilesWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             );
 
+        let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;
         let first_entry = usize::from(has_parent);
         let row_count = first_entry + self.entries.len();
         let show_empty =
@@ -693,7 +722,7 @@ impl Render for FilesWindow {
         let entries = uniform_list(
             "remote-entries",
             row_count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
                     .map(|row_index| {
                         let index = row_index.checked_sub(first_entry);
@@ -702,21 +731,18 @@ impl Render for FilesWindow {
                             None => ElementId::from("files-parent-row"),
                         };
                         let selected = this.selected_row == Some(row_index);
-                        let row = div()
-                            .id(id)
+                        let row = file_row(id, selected, this.ready(), window, cx)
                             .role(gpui_kit::Role::ListBoxOption)
                             .aria_selected(selected)
                             .aria_position_in_set(row_index + 1)
                             .aria_size_of_set(row_count)
                             .w_full()
                             .h_8()
-                            .pl_3()
-                            .pr_5()
+                            .pl_5()
+                            .pr(column_right_padding)
                             .flex()
                             .items_center()
-                            .when(selected, |row| {
-                                row.bg(cx.theme().list_active).aria_active_descendant()
-                            })
+                            .when(selected, |row| row.aria_active_descendant())
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, _, cx| this.select_row(row_index, cx)),
@@ -728,10 +754,7 @@ impl Render for FilesWindow {
                                         this.open_row(index, window, cx);
                                     }
                                 },
-                            ))
-                            .when(this.ready() && !selected, |row| {
-                                row.hover(|row| row.bg(cx.theme().list_hover))
-                            });
+                            ));
                         let Some(index) = index else {
                             return row
                                 .aria_label(tr("files-parent-directory"))
@@ -863,8 +886,8 @@ impl Render for FilesWindow {
             .child(
                 div()
                     .id("files-header")
-                    .pl_3()
-                    .pr_5()
+                    .pl_5()
+                    .pr(column_right_padding)
                     .py_1()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
@@ -879,6 +902,7 @@ impl Render for FilesWindow {
                     .test_support(),
             )
             .child(self.file_menu_surface(surface, window, cx))
+            .children(self.file_menu_overlay(window, cx))
             .when(!self.status.is_empty(), |view| {
                 view.child(
                     div()
@@ -906,6 +930,7 @@ mod tests {
     mod loading_tests;
     mod menu_tests;
     mod name_dialog_tests;
+    mod row_motion_tests;
 
     use std::time::{Duration, Instant};
 
@@ -941,33 +966,6 @@ mod tests {
             (0o644, "?rw-r--r--"),
         ] {
             assert_eq!(format_permissions(mode), expected, "{mode:o}");
-        }
-    }
-
-    #[test]
-    fn suggested_save_name_is_a_portable_basename() {
-        for valid in ["hello.bin", "报告 1.txt", ".hidden", "console", "com10.txt"] {
-            assert_eq!(suggested_filename(valid), valid);
-        }
-        for invalid in [
-            "",
-            ".",
-            "..",
-            "a/b",
-            r"a\b",
-            "report:",
-            "a\nfile",
-            "a*b",
-            "a?b",
-            "ab.",
-            "ab ",
-            "Nul",
-            "cOn .txt",
-            "COM1.log",
-            "Lpt².txt",
-            "CONOUT$",
-        ] {
-            assert_eq!(suggested_filename(invalid), "download", "{invalid:?}");
         }
     }
 
@@ -1273,7 +1271,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn browse_transfer_and_cancel_system_pickers(cx: &mut TestAppContext) {
+    fn upload_picker_and_direct_toolbar_download_use_the_chosen_directory(cx: &mut TestAppContext) {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let (server, session, handle, view) = open(Behavior::Nested, &runtime, cx);
         double_click(handle, "/nested", cx);
@@ -1284,18 +1282,11 @@ mod tests {
             None
         });
         cx.run_until_parked();
-        click(handle, "/nested/inside.bin", cx);
-        click(handle, "files-download", cx);
-        cx.simulate_new_path_selection(|_| None);
-        cx.run_until_parked();
-        assert!(cx.update(|cx| view.read(cx).ready()));
-        assert_eq!(
-            cx.update(|cx| view.read(cx).selected_file().unwrap().name.clone()),
-            "inside.bin"
-        );
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("sample.bin");
-        let downloaded = temp.path().join("renamed-copy");
+        let downloads = temp.path().join("Local Downloads");
+        cx.update(|cx| crate::settings::set_test_download_directory(&downloads, cx));
+        let downloaded = downloads.join("sample.bin");
         let bytes = b"hello\0\xff";
         std::fs::write(&source, bytes).unwrap();
         click(handle, "files-upload", cx);
@@ -1309,9 +1300,10 @@ mod tests {
         assert!(cx.update(|cx| view.read(cx).status.contains("already exists")));
         click(handle, "/nested/sample.bin", cx);
         click(handle, "files-download", cx);
-        cx.simulate_new_path_selection(|_| Some(downloaded.clone()));
         wait_for_directory("/nested", &view, &runtime, cx);
-        assert_eq!(std::fs::read(downloaded).unwrap(), bytes);
+        assert_eq!(std::fs::read(&downloaded).unwrap(), bytes);
+        let status = cx.update(|cx| view.read(cx).status.clone());
+        assert!(status.contains(downloaded.to_str().unwrap()), "{status}");
 
         click(handle, "files-up", cx);
         wait_for_directory("/", &view, &runtime, cx);
@@ -1331,12 +1323,12 @@ mod tests {
     #[gpui_kit::test]
     fn keep_or_cancel_transfer_from_native_close_and_command_w(cx: &mut TestAppContext) {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        let (server, _session, handle, view) = open(Behavior::SilentRead, &runtime, cx);
+        let (mut server, _session, handle, view) = open(Behavior::SilentRead, &runtime, cx);
+        runtime.block_on(server.channel_closed()); // initial directory listing
         let temp = tempfile::tempdir().unwrap();
-        let local = temp.path().join("local-copy.bin");
+        cx.update(|cx| crate::settings::set_test_download_directory(temp.path(), cx));
         click(handle, "/hello.bin", cx);
         click(handle, "files-download", cx);
-        cx.simulate_new_path_selection(|_| Some(local.clone()));
         cx.run_until_parked();
         runtime.block_on(async {
             tokio::time::timeout(DEADLINE, server.read_started.notified())
@@ -1344,7 +1336,7 @@ mod tests {
                 .unwrap();
         });
         assert!(!VisualTestContext::from_window(handle, cx).simulate_close());
-        assert!(cx.pending_prompt().unwrap().1.contains("partial file"));
+        assert!(cx.pending_prompt().is_some());
         cx.simulate_prompt_answer("Keep Transferring");
         cx.run_until_parked();
         assert!(cx.update(|cx| matches!(view.read(cx).operation, Some(Operation::Transfer(_)))));
@@ -1359,6 +1351,7 @@ mod tests {
         cx.simulate_prompt_answer("Cancel Transfer and Close");
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().is_empty()));
-        assert!(!local.exists());
+        runtime.block_on(server.channel_closed());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }

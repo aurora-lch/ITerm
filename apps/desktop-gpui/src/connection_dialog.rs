@@ -1,7 +1,7 @@
 use gpui_kit::{
     App, Context, Entity, EventEmitter, SharedString, Subscription, Task, TestSupportExt, Window,
     component::{
-        ActiveTheme, Disableable, IndexPath, Sizable,
+        ActiveTheme, Disableable, IndexPath,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         dialog::DialogFooter,
@@ -552,13 +552,10 @@ impl Render for ConnectionDialog {
         }
         let field = |id: &'static str, input: &Entity<InputState>| {
             let label = tr(id);
-            Field::new().label(label.clone()).min_w_0().child(
-                Input::new(input)
-                    .id(id)
-                    .small()
-                    .aria_label(label)
-                    .disabled(busy),
-            )
+            Field::new()
+                .label(label.clone())
+                .min_w_0()
+                .child(Input::new(input).id(id).aria_label(label).disabled(busy))
         };
         let profile = Field::new()
             .min_w_0()
@@ -568,7 +565,6 @@ impl Render for ConnectionDialog {
                 Select::new(&self.picker)
                     .id("connection-profile")
                     .accessibility_label(tr("connection-saved-profile"))
-                    .small()
                     .menu_max_h(rems(10.))
                     .disabled(self.busy || self.profiles.is_empty()),
             )
@@ -588,7 +584,6 @@ impl Render for ConnectionDialog {
             .gap_3()
             .child(
                 Form::new()
-                    .small()
                     .columns(4)
                     .gap_x_3()
                     .gap_y_2()
@@ -615,7 +610,6 @@ impl Render for ConnectionDialog {
                     .child(
                         Checkbox::new("save-connection")
                             .label(tr("connection-save"))
-                            .small()
                             .checked(self.save_connection)
                             .disabled(
                                 busy || self.store.is_none() || self.loading_profiles.is_some(),
@@ -628,7 +622,6 @@ impl Render for ConnectionDialog {
                     .child(
                         Checkbox::new("remember-password")
                             .label(tr("connection-remember-password"))
-                            .small()
                             .checked(self.save_connection && self.remember_password)
                             .disabled(busy || !self.save_connection)
                             .on_change(cx.listener(|this, checked, _, cx| {

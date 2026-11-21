@@ -52,6 +52,7 @@ The context menu shows shortcuts for your platform. With the list focused, use t
 
 | Action | macOS | Windows |
 | --- | --- | --- |
+| Download selected file | ⌘S | Ctrl+S |
 | Refresh | ⌘R | F5 |
 | New folder | ⇧⌘N | Ctrl+Shift+N |
 | Copy / Cut / Paste | ⌘C / ⌘X / ⌘V | Ctrl+C / Ctrl+X / Ctrl+V |
@@ -60,7 +61,7 @@ The context menu shows shortcuts for your platform. With the list focused, use t
 
 On macOS, you can also copy an entry with ⌘C, open the destination folder and press ⌥⌘V to move it. Clipboard shortcuts in the path field edit its text.
 
-The toolbar has icons for **Refresh**, **Upload** and **Download**. Upload picks a local file for the current directory. To download, select a remote file and choose its local destination. Both operations preserve existing destination files. Closing the window during a transfer lets you keep waiting or cancel. Cancellation may leave a partial destination.
+The toolbar has icons for **Refresh**, **Upload** and **Download**. **Upload** opens a file picker and preserves any existing remote file. To download a file, select it and click **Download**, or right-click it and choose **Download**. Files go directly to your system’s Downloads folder. To choose a different folder, open **Settings** and change **SFTP download folder**. If a file already exists, the new copy gets a numbered name such as `report (1).pdf`. The status message shows the saved path. Closing the window during a transfer lets you keep waiting or cancel. Cancelling an upload can leave a partial remote file.
 
 ## Connect to SSH
 

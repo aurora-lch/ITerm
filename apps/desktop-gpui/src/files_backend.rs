@@ -1,5 +1,6 @@
 //! File operations on the authenticated transport belonging to one terminal.
 
+mod download;
 mod operations;
 
 use std::{fmt::Display, future::Future, path::PathBuf};
@@ -123,16 +124,6 @@ impl FilesBackend {
             sftp::upload_file(&channel, local, remote, Overwrite::Deny)
                 .await
                 .map_err(|e| operation_error("files-upload-failed", e))
-        })
-        .await
-    }
-
-    pub async fn download(&self, remote: String, local: PathBuf) -> Result<u64, String> {
-        self.while_connected(async {
-            let channel = self.open_channel().await?;
-            sftp::download_file(&channel, remote, local, Overwrite::Deny)
-                .await
-                .map_err(|e| operation_error("files-download-failed", e))
         })
         .await
     }
@@ -290,23 +281,43 @@ pub(crate) mod transfer_tests {
 
             let temp = tempfile::tempdir().unwrap();
             let source = temp.path().join("archive.bin");
-            let local_copy = temp.path().join("copy.bin");
+            let downloads = temp.path().join("Downloads");
+            let local_copy = downloads.join("archive.bin");
             std::fs::write(&source, b"hello\0\xff").unwrap();
             assert_eq!(files.upload(source.clone(), home.clone()).await.unwrap(), 7);
             std::fs::write(&source, b"replacement").unwrap();
             assert!(files.upload(source, home).await.is_err());
             let remote = "/archive.bin".to_owned();
             assert_eq!(
-                files
-                    .download(remote.clone(), local_copy.clone())
-                    .await
-                    .unwrap(),
-                7
+                files.download(remote, downloads).await.unwrap(),
+                (7, local_copy.clone())
             );
-            assert_eq!(std::fs::read(&local_copy).unwrap(), b"hello\0\xff");
-            std::fs::write(&local_copy, b"keep").unwrap();
-            assert!(files.download(remote, local_copy.clone()).await.is_err());
-            assert_eq!(std::fs::read(local_copy).unwrap(), b"keep");
+            assert_eq!(std::fs::read(local_copy).unwrap(), b"hello\0\xff");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_preserve_existing_files_and_save_both_copies() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::Normal).await;
+            let (_session, files) = start(&server).await;
+            let disk = tempfile::tempdir().unwrap();
+            let directory = disk.path();
+            std::fs::write(directory.join("hello.bin"), b"keep").unwrap();
+            let (first, second) = tokio::join!(
+                files.download("/hello.bin".into(), directory.to_owned()),
+                files.download("/hello.bin".into(), directory.to_owned())
+            );
+            first.unwrap();
+            second.unwrap();
+            assert_eq!(std::fs::read(directory.join("hello.bin")).unwrap(), b"keep");
+            let expected = &server.files.lock().unwrap()["/hello.bin"];
+            for copy in ["hello (1).bin", "hello (2).bin"] {
+                assert_eq!(&std::fs::read(directory.join(copy)).unwrap(), expected);
+            }
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 3);
         })
         .await
         .unwrap();
@@ -318,16 +329,34 @@ pub(crate) mod transfer_tests {
             let mut server = TestServer::start(Behavior::SilentRead).await;
             let (_session, files) = start(&server).await;
             let temp = tempfile::tempdir().unwrap();
-            let destination = temp.path().join("download");
-            let mut download = Box::pin(files.download("/hello.bin".into(), destination.clone()));
+            let directory = temp.path();
+            let mut download = Box::pin(files.download("/hello.bin".into(), directory.to_owned()));
             tokio::select! {
                 _ = server.read_started.notified() => {}
                 result = &mut download => panic!("expected a pending read: {result:?}"),
             }
             drop(download);
             server.channel_closed().await;
-            assert!(!destination.exists());
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
             assert!(files.list(".".into()).await.is_ok());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_remote_close_leaves_no_local_file() {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(Behavior::RejectClose).await;
+            let (_session, files) = start(&server).await;
+            let disk = tempfile::tempdir().unwrap();
+            assert!(
+                files
+                    .download("/hello.bin".into(), disk.path().to_owned())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 0);
         })
         .await
         .unwrap();

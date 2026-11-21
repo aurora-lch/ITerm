@@ -17,7 +17,8 @@ use crate::{
     i18n::{component_locale, tr, tr_args},
     saved_connections::ConnectionStore,
     terminal_view::{
-        CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowTerminal, TerminalView,
+        CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowSettings, ShowTerminal,
+        TerminalView,
     },
 };
 
@@ -29,14 +30,15 @@ pub(crate) fn init_app(cx: &mut App) {
     gpui_kit::base::LayoutDirection::from_locale(locale).set_global(cx);
     gpui_kit::init(cx);
     FilesWindow::bind_keys(cx);
-    let (terminal_key, files_key) = if cx.platform_info().os == OperatingSystem::Mac {
-        ("cmd-1", "cmd-2")
+    let (terminal_key, files_key, settings_key) = if cx.platform_info().os == OperatingSystem::Mac {
+        ("cmd-1", "cmd-2", "cmd-,")
     } else {
-        ("alt-t", "alt-f")
+        ("alt-t", "alt-f", "ctrl-,")
     };
     cx.bind_keys([
         KeyBinding::new(terminal_key, ShowTerminal, Some("SshWorkspace")),
         KeyBinding::new(files_key, ShowFiles, Some("SshWorkspace")),
+        KeyBinding::new(settings_key, ShowSettings, Some("SshWorkspace")),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-n", NewConnection, None),
@@ -87,6 +89,7 @@ pub(crate) fn init_app(cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("sidebar-terminal"), ShowTerminal),
                 MenuItem::action(tr("sidebar-files"), ShowFiles),
+                MenuItem::action(tr("settings-title"), ShowSettings),
             ],
         },
     ]);
