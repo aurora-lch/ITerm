@@ -338,7 +338,7 @@ impl Desktop {
                     cx.notify();
                 }
             }))
-            .suffix(
+            .last_empty_space(
                 crate::ui::button("new-tab", true)
                     .small()
                     .ghost()
