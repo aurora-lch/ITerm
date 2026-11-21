@@ -430,9 +430,31 @@ fn entry_columns(name: Div, size: String, modified: String, permissions: String)
         .gap_2()
         .items_center()
         .child(name.flex_1().min_w_0())
-        .child(div().w(px(78.)).flex_shrink_0().text_right().child(size))
-        .child(div().w(px(132.)).flex_shrink_0().child(modified))
-        .child(div().w(px(76.)).flex_shrink_0().child(permissions))
+        .child(
+            div()
+                .id("size-column")
+                .w(px(78.))
+                .flex_shrink_0()
+                .text_right()
+                .child(size)
+                .test_support(),
+        )
+        .child(
+            div()
+                .id("modified-column")
+                .w(px(132.))
+                .flex_shrink_0()
+                .child(modified)
+                .test_support(),
+        )
+        .child(
+            div()
+                .id("permissions-column")
+                .w(px(76.))
+                .flex_shrink_0()
+                .child(permissions)
+                .test_support(),
+        )
 }
 
 impl Render for FilesWindow {
@@ -548,6 +570,7 @@ impl Render for FilesWindow {
                         div()
                             .id(("entry", index))
                             .aria_label(format!("{} {}", tr(kind), entry.name))
+                            .w_full()
                             .h(px(32.))
                             .px_2()
                             .flex()
@@ -611,6 +634,7 @@ impl Render for FilesWindow {
             .child(navigation)
             .child(
                 div()
+                    .id("files-header")
                     .px_2()
                     .py_1()
                     .text_xs()
@@ -622,7 +646,8 @@ impl Render for FilesWindow {
                         tr("files-size"),
                         tr("files-modified"),
                         tr("files-permissions"),
-                    )),
+                    ))
+                    .test_support(),
             )
             .when(
                 self.directory.is_some() && self.entries.is_empty(),
@@ -730,6 +755,42 @@ mod tests {
             .update(cx, |_, window, cx| window.click(id, cx))
             .unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn entry_columns_align_with_header_after_resize(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        let long_name = format!("/{}.txt", "long-name-".repeat(20));
+        server.files.lock().unwrap().insert(long_name, vec![]);
+        click(handle, "files-refresh", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        let count = cx.update(|cx| view.read(cx).entries.len());
+        assert!(count >= 3);
+        for width in [1080., 640.] {
+            cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(480.)));
+            cx.run_until_parked();
+            handle
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let header = window.find("files-header").bounds();
+                    for index in 0..count {
+                        let row_id = ("entry", index);
+                        for column in ["size-column", "modified-column", "permissions-column"] {
+                            let expected = window.within("files-header").find(column).bounds();
+                            let actual = window.within(row_id).find(column).bounds();
+                            assert_eq!(
+                                (actual.left(), actual.right()),
+                                (expected.left(), expected.right()),
+                                "{column} in row {index} at window width {width}"
+                            );
+                        }
+                        let row = window.find(row_id).bounds();
+                        assert_eq!((row.left(), row.right()), (header.left(), header.right()));
+                    }
+                })
+                .unwrap();
+        }
     }
 
     #[gpui_kit::test]
