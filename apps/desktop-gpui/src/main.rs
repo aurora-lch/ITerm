@@ -15,6 +15,7 @@ mod terminal_preview;
 mod terminal_scrollbar;
 mod terminal_view;
 mod ui;
+mod windows_menu;
 
 use std::process::ExitCode;
 
