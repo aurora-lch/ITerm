@@ -161,6 +161,8 @@ async fn run(
     files_closed: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let host = request.config.host.clone();
+    let username = request.config.username.clone();
+    let port = request.config.port;
     let connection = manager
         .connect_with_options(
             request.config,
@@ -185,6 +187,8 @@ async fn run(
     events
         .send(SessionEvent::Ready(FilesBackend::new(
             host,
+            port,
+            username,
             connection,
             files_closed,
         )))

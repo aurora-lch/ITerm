@@ -99,7 +99,12 @@ async fn unknown_host_accept_once_preserves_trust_file_and_reject_never_sends_cr
         });
         let result = SshConnection::connect_with_handler(config, password(), handler.clone()).await;
         if accept {
-            result.unwrap().disconnect().await.unwrap();
+            let connection = result.unwrap();
+            assert_eq!(
+                connection.server_fingerprint(),
+                handler.keys.lock().unwrap()[0].fingerprint
+            );
+            connection.disconnect().await.unwrap();
         } else {
             assert!(matches!(
                 result,

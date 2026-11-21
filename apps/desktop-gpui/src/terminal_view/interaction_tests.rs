@@ -89,6 +89,15 @@ fn remote_files_switches_in_place_and_reuses_its_panel(cx: &mut TestAppContext) 
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find("remote-files").checked(), Some(true));
+            assert!(
+                window.find("transfer-tasks").bounds().top()
+                    >= window.find("remote-files").bounds().bottom()
+            );
+            window.click("transfer-tasks", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("transfer-tasks").checked(), Some(true));
+            assert_eq!(terminal.read(cx).files_panel.as_ref(), Some(&first));
+            assert!(window.try_find("files-list-surface").is_none());
             window.click("settings-view", cx);
             window.render_frame(cx);
             assert_eq!(

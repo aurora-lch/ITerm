@@ -8,12 +8,16 @@ const ENGLISH: &str = concat!(
     "\n",
     include_str!("../locales/en/files.ftl"),
     "\n",
+    include_str!("../locales/en/transfers-backend.ftl"),
+    "\n",
     include_str!("../locales/en/main.ftl")
 );
 const CHINESE: &str = concat!(
     include_str!("../locales/zh-Hans/connection.ftl"),
     "\n",
     include_str!("../locales/zh-Hans/files.ftl"),
+    "\n",
+    include_str!("../locales/zh-Hans/transfers-backend.ftl"),
     "\n",
     include_str!("../locales/zh-Hans/main.ftl")
 );

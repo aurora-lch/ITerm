@@ -26,7 +26,7 @@ use std::{
     fmt,
     net::Shutdown,
     sync::{
-        Arc, Mutex as StdMutex, Weak,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -294,7 +294,14 @@ impl client::Handler for ClientHandler {
         tokio::select! {
             biased;
             _ = state.wait_for(|state| !matches!(state, ConnectionState::Connecting | ConnectionState::Connected)) => Err(SshError::Closed),
-            result = trust::verify(&self.host, self.port, &self.policy, server_key, interaction.as_ref()) => result,
+            result = trust::verify(&self.host, self.port, &self.policy, server_key, interaction.as_ref()) => {
+                if matches!(result, Ok(true)) {
+                    self.signals.verified_fingerprint.get_or_init(||
+                        server_key.public_key().fingerprint(HashAlg::Sha256).to_string()
+                    );
+                }
+                result
+            },
         }
     }
 
@@ -373,6 +380,7 @@ pub(crate) fn locked<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 struct ConnectionSignals {
+    verified_fingerprint: OnceLock<String>,
     state: watch::Sender<ConnectionState>,
     closing: AtomicBool,
     terminals: StdMutex<HashMap<ChannelId, Weak<terminal::ChannelSignals>>>,
@@ -507,6 +515,7 @@ impl SshConnection {
         interaction: Option<Arc<dyn ConnectionHandler>>,
     ) -> Result<Self, SshError> {
         let signals = Arc::new(ConnectionSignals {
+            verified_fingerprint: OnceLock::new(),
             state: watch::channel(ConnectionState::Connecting).0,
             closing: AtomicBool::new(false),
             terminals: StdMutex::new(HashMap::new()),
@@ -571,6 +580,15 @@ impl SshConnection {
                 channel_open_tasks: StdMutex::new(Vec::new()),
             }),
         })
+    }
+
+    /// SHA-256 fingerprint accepted during this connection's initial key exchange.
+    pub fn server_fingerprint(&self) -> &str {
+        self.inner
+            .signals
+            .verified_fingerprint
+            .get()
+            .expect("authenticated transport has a verified host key")
     }
 
     pub fn id(&self) -> ConnectionId {

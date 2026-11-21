@@ -42,7 +42,7 @@ are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH m
 
 ## Remote files
 
-Use the sidebar to switch between **SSH Terminal** and **SFTP Files**. The workspace shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. Both views share the SSH connection. Switching views preserves the terminal output, current directory and running transfers.
+Use the sidebar to switch between **SSH Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. All three views share the SSH connection. Switching views preserves the terminal output, current directory and running transfers.
 
 Single-click an entry to select it, or move the selection with the Up and Down arrow keys. With a folder selected, press ⌘↓ on macOS or Enter on Windows to open it. Double-click a folder to open it or double-click `..` to go up one level. The **Up** button also opens the parent. To jump to a directory, enter an absolute or relative path and press Enter. The path field follows the displayed directory. A spinner marks a pending directory request. Refresh keeps the current rows visible and restores the selection if the same remote entry still exists. Long listings use a virtualized list with a draggable scrollbar. Each row shows the name, file size when applicable, local modification time and symbolic permissions (for example, `drwxr-xr-x`). Hover over a truncated name to see it in full.
 
@@ -61,7 +61,9 @@ The context menu shows shortcuts for your platform. With the list focused, use t
 
 On macOS, you can also copy an entry with ⌘C, open the destination folder and press ⌥⌘V to move it. Clipboard shortcuts in the path field edit its text.
 
-The toolbar has icons for **Refresh**, **Upload** and **Download**. **Upload** opens a file picker and preserves any existing remote file. To download a file, select it and click **Download**, or right-click it and choose **Download**. Files go directly to your system’s Downloads folder. To choose a different folder, open **Settings** and change **SFTP download folder**. If a file already exists, the new copy gets a numbered name such as `report (1).pdf`. The status message shows the saved path. Closing the window during a transfer lets you keep waiting or cancel. Cancelling an upload can leave a partial remote file.
+The toolbar has icons for **Refresh**, **Upload** and **Download**. **Upload** opens a file picker and preserves any existing remote file. To download a file, select it and click **Download**, or right-click it and choose **Download**. Files go directly to your system’s Downloads folder. To choose a different folder, open **Settings** and change **SFTP download folder**. If a file already exists, the new copy gets a numbered name such as `report (1).pdf`. The status message shows the saved path.
+
+Open **Transfer tasks**, directly below **SFTP Files** in the sidebar, to see upload and download progress and speed. You can switch views while a transfer runs. To pause a large upload, use its task row. After reconnecting to the same account and server, open the task list and resume the upload. ITerm saves the task locally and writes to a dedicated partial file in the destination directory. It checks the source and the remote partial file before continuing. The final name appears after the upload completes. **Discard** checks the temporary file before removing it. If it cannot be verified, **Forget local record** lets you leave the remote file in place and start over. Downloads keep their existing numbered-name behavior.
 
 ## Connect to SSH
 
@@ -152,7 +154,7 @@ into the replacement terminal.
 
 The app imports GPUI types through `gpui-kit` only. Do not add legacy GPUI 0.2.2.
 `core` stays independent of the emulator and frontend. Local PTYs,
-multiple tabs, file-transfer UI and a Swift ABI remain separate work.
+multiple tabs and a Swift ABI remain separate work.
 
 ## Verification
 

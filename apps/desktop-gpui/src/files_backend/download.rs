@@ -10,13 +10,26 @@ use super::{FilesBackend, operation_error};
 use crate::i18n::tr_args;
 
 impl FilesBackend {
+    #[cfg(test)]
     pub async fn download(
         &self,
         remote: String,
         directory: PathBuf,
     ) -> Result<(u64, PathBuf), String> {
+        let name = remote.rsplit('/').next().unwrap_or_default().to_owned();
+        self.download_with_progress(remote, name, directory, |_, _| {})
+            .await
+    }
+
+    pub async fn download_with_progress(
+        &self,
+        remote: String,
+        name: String,
+        directory: PathBuf,
+        progress: impl FnMut(u64, Option<u64>) + Send,
+    ) -> Result<(u64, PathBuf), String> {
         self.while_connected(async {
-            let name = portable_filename(remote.rsplit('/').next().unwrap_or_default()).to_owned();
+            let name = portable_filename(&name);
             let save_error = |error: io::Error| {
                 tr_args(
                     "files-save-download-error",
@@ -33,10 +46,15 @@ impl FilesBackend {
                 .map_err(save_error)?
                 .into_parts();
             let channel = self.open_channel().await?;
-            let bytes = sftp::download_to_file(&channel, remote, tokio::fs::File::from_std(file))
-                .await
-                .map_err(|e| operation_error("files-download-failed", e))?;
-            let path = save_download(temporary, &directory, &name).map_err(save_error)?;
+            let bytes = sftp::download_to_file_with_progress(
+                &channel,
+                remote,
+                tokio::fs::File::from_std(file),
+                progress,
+            )
+            .await
+            .map_err(|e| operation_error("files-download-failed", e))?;
+            let path = save_download(temporary, &directory, name).map_err(save_error)?;
             Ok((bytes, path))
         })
         .await

@@ -18,7 +18,7 @@ use crate::{
     saved_connections::ConnectionStore,
     terminal_view::{
         CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowSettings, ShowTerminal,
-        TerminalView,
+        ShowTransfers, TerminalView,
     },
 };
 
@@ -91,6 +91,7 @@ pub(crate) fn init_app(cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("sidebar-terminal"), ShowTerminal),
                 MenuItem::action(tr("sidebar-files"), ShowFiles),
+                MenuItem::action(tr("sidebar-transfers"), ShowTransfers),
                 MenuItem::action(tr("settings-title"), ShowSettings),
             ],
         },

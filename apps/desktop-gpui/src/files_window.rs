@@ -1,5 +1,9 @@
 mod file_actions;
 mod file_menu;
+mod transfer_progress;
+mod transfers;
+
+use transfers::{Transfer, Transfers};
 
 use std::path::PathBuf;
 
@@ -47,18 +51,6 @@ impl Drop for Operation {
     }
 }
 
-enum Transfer {
-    Upload {
-        local: PathBuf,
-        directory: String,
-    },
-    Download {
-        remote: String,
-        name: String,
-        directory: PathBuf,
-    },
-}
-
 pub struct FilesWindow {
     backend: FilesBackend,
     directory: Option<String>,
@@ -72,6 +64,7 @@ pub struct FilesWindow {
     file_menu: Option<ContextPopup>,
     scroll: UniformListScrollHandle,
     operation: Option<Operation>,
+    transfers: Transfers,
     confirming_close: bool,
     status: String,
     _disconnect: Task<()>,
@@ -129,6 +122,7 @@ impl FilesWindow {
             file_menu: None,
             scroll: UniformListScrollHandle::default(),
             operation: None,
+            transfers: Transfers::default(),
             confirming_close: false,
             status: String::new(),
             _disconnect: disconnect,
@@ -417,73 +411,6 @@ impl FilesWindow {
             cx,
         );
     }
-
-    fn transfer(&mut self, transfer: Transfer, window: &mut Window, cx: &mut Context<Self>) {
-        let backend = self.backend.clone();
-        let (name, refresh, progress, completed, failed, task) = match transfer {
-            Transfer::Upload { local, directory } => {
-                let name = local
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let refresh = Some(directory.clone());
-                let uploaded = name.clone();
-                let task = self.backend.runtime.spawn(async move {
-                    backend
-                        .upload(local, directory)
-                        .await
-                        .map(|bytes| (bytes, uploaded))
-                });
-                (
-                    name,
-                    refresh,
-                    "files-uploading",
-                    "files-uploaded",
-                    "files-upload-error",
-                    task,
-                )
-            }
-            Transfer::Download {
-                remote,
-                name,
-                directory,
-            } => {
-                let task = self.backend.runtime.spawn(async move {
-                    backend
-                        .download(remote, directory)
-                        .await
-                        .map(|(bytes, path)| (bytes, path.display().to_string()))
-                });
-                (
-                    name,
-                    None,
-                    "files-downloading",
-                    "files-downloaded",
-                    "files-download-error",
-                    task,
-                )
-            }
-        };
-        self.status = tr_args(progress, &[("name", &name)]);
-        self.run(
-            task,
-            Operation::Transfer,
-            move |this, result, window, cx| match result {
-                Ok((bytes, destination)) => {
-                    let message = tr_count(completed, bytes, &[("name", &destination)]);
-                    if let Some(directory) = refresh {
-                        this.list(directory, Some(message), window, cx);
-                    } else {
-                        this.status = message;
-                    }
-                }
-                Err(error) => this.status = tr_args(failed, &[("name", &name), ("error", &error)]),
-            },
-            window,
-            cx,
-        );
-    }
 }
 
 fn file_size(bytes: u64) -> String {
@@ -685,6 +612,9 @@ impl Focusable for FilesWindow {
 
 impl Render for FilesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.transfers.visible {
+            return self.render_transfers(cx).into_any_element();
+        }
         let ready = self.ready();
         let has_parent = self.parent_directory().is_some();
         let listing = matches!(self.operation, Some(Operation::Listing(_)));
@@ -955,6 +885,7 @@ impl Render for FilesWindow {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -964,6 +895,7 @@ mod tests {
     mod menu_tests;
     mod name_dialog_tests;
     mod row_motion_tests;
+    mod transfer_tests;
 
     use std::time::{Duration, Instant};
 
@@ -1368,6 +1300,19 @@ mod tests {
                 .await
                 .unwrap();
         });
+        cx.update(|cx| view.update(cx, |view, cx| view.set_tasks_visible(true, cx)));
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let length = server.files.lock().unwrap()["/hello.bin"].len();
+                let expected = format!("0 B / {length} B (0%) · 0 B/s");
+                assert_eq!(
+                    window.find(("files-task-metrics", 0usize)).label(),
+                    Some(expected.as_str())
+                );
+                assert!(window.try_find(("files-task-pause", 0usize)).is_none());
+            })
+            .unwrap();
         assert!(!VisualTestContext::from_window(handle, cx).simulate_close());
         assert!(cx.pending_prompt().is_some());
         cx.simulate_prompt_answer("Keep Transferring");

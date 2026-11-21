@@ -48,6 +48,7 @@ const SIDEBAR_WIDTH_REMS: f32 = 3.25;
 enum Pane {
     Terminal,
     Files,
+    Transfers,
     Settings,
 }
 
@@ -83,7 +84,7 @@ impl Focusable for TerminalView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self.pane {
             Pane::Terminal => self.focus.clone(),
-            Pane::Files => self
+            Pane::Files | Pane::Transfers => self
                 .files_panel
                 .as_ref()
                 .map(|panel| panel.focus_handle(cx))
@@ -219,12 +220,10 @@ impl TerminalView {
         match event {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready(files) => {
-                if self.pane == Pane::Files {
-                    let panel = cx.new(|cx| FilesWindow::new(files.clone(), window, cx));
-                    cx.focus_view(&panel, window);
-                    self.files_panel = Some(panel);
-                }
                 self.files = Some(files);
+                if matches!(self.pane, Pane::Files | Pane::Transfers) {
+                    self.show_pane(self.pane, window, cx);
+                }
                 self.connecting = false;
                 self.connected = true;
                 // A resize may have occurred while SSH was authenticating.
@@ -463,11 +462,16 @@ impl TerminalView {
     fn show_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_drag();
         self.pane = pane;
-        if pane == Pane::Files
+        if matches!(pane, Pane::Files | Pane::Transfers)
             && self.files_panel.is_none()
             && let Some(backend) = self.files.clone()
         {
             self.files_panel = Some(cx.new(|cx| FilesWindow::new(backend, window, cx)));
+        }
+        if let Some(panel) = &self.files_panel {
+            panel.update(cx, |panel, cx| {
+                panel.set_tasks_visible(pane == Pane::Transfers, cx)
+            });
         }
         self.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -714,6 +718,13 @@ impl Render for TerminalView {
                 Pane::Files,
                 &ShowFiles,
             ))
+            .child(button(
+                "transfer-tasks",
+                tr("sidebar-transfers"),
+                Icon::new(IconName::ArrowUpDown),
+                Pane::Transfers,
+                &ShowTransfers,
+            ))
             .child(div().flex_1())
             .child(button(
                 "settings-view",
@@ -725,7 +736,7 @@ impl Render for TerminalView {
         let content = match self.pane {
             Pane::Terminal => self.render_terminal(window, cx).into_any_element(),
             Pane::Settings => self.settings.clone().into_any_element(),
-            Pane::Files => match &self.files_panel {
+            Pane::Files | Pane::Transfers => match &self.files_panel {
                 Some(panel) => panel.clone().into_any_element(),
                 None => div()
                     .size_full()
@@ -735,7 +746,11 @@ impl Render for TerminalView {
                     .justify_center()
                     .gap_3()
                     .text_color(cx.theme().muted_foreground)
-                    .child(tr("sidebar-files-connect-hint"))
+                    .child(tr(if self.pane == Pane::Transfers {
+                        "sidebar-transfers-connect-hint"
+                    } else {
+                        "sidebar-files-connect-hint"
+                    }))
                     .child(
                         crate::ui::button("files-connect", true)
                             .track_focus(&self.files_connect_focus)
@@ -759,6 +774,9 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
                 this.show_pane(Pane::Files, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ShowTransfers, window, cx| {
+                this.show_pane(Pane::Transfers, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 this.show_pane(Pane::Settings, window, cx)
             }))
@@ -775,6 +793,7 @@ gpui_kit::actions!(
         SendTab,
         SendBacktab,
         ShowFiles,
+        ShowTransfers,
         ShowSettings,
         ShowTerminal
     ]

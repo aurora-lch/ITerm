@@ -27,3 +27,5 @@ settings-invalid-directory = 下载目录必须使用绝对路径。
 settings-read-error = 无法读取下载目录设置。{ $error }
 settings-save-error = 无法保存下载目录。{ $error }
 settings-picker-error = 无法打开文件夹选择器。{ $error }
+sidebar-transfers = 传输任务
+sidebar-transfers-connect-hint = 连接 SSH 后即可查看该服务器的传输任务。

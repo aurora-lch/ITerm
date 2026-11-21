@@ -16,6 +16,9 @@ use tokio::{
 
 use crate::ssh::{ConnectionId, ConnectionLease, PendingChannel, SshError};
 
+mod resumable;
+pub use resumable::{upload_resumable, verify_and_remove_partial};
+
 pub use russh_sftp::{
     client::{error::Error as SftpError, fs},
     protocol,
@@ -65,10 +68,10 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn transfer(
+async fn transfer<T>(
     session: &SftpSession,
-    operation: impl Future<Output = Result<u64, TransferError>>,
-) -> Result<u64, TransferError> {
+    operation: impl Future<Output = Result<T, TransferError>>,
+) -> Result<T, TransferError> {
     let mut guard = session.transport.clone();
     let result = operation.await;
     // A cancelled/expired OPEN may have allocated an unreturned remote handle.
@@ -98,6 +101,24 @@ pub enum TransferError {
     Sftp(#[from] SftpError),
 }
 
+const BUFFER_SIZE: usize = 8 * 1024;
+
+async fn open_upload_source(path: &Path) -> io::Result<(tokio::fs::File, std::fs::Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "upload source must be a regular file",
+        ));
+    }
+    Ok((file, metadata))
+}
+
 /// Stream a regular local file to an explicit remote file path.
 ///
 /// Returns only after all writes and the remote CLOSE are acknowledged. Memory
@@ -113,18 +134,7 @@ pub async fn upload_file(
     overwrite: Overwrite,
 ) -> Result<u64, TransferError> {
     transfer(session, async {
-        let mut local_options = OpenOptions::new();
-        local_options.read(true);
-        #[cfg(unix)]
-        local_options.custom_flags(libc::O_NONBLOCK);
-        let mut source = local_options.open(local_path).await?;
-        if !source.metadata().await?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "upload source must be a regular file",
-            )
-            .into());
-        }
+        let (mut source, _) = open_upload_source(local_path.as_ref()).await?;
         let flags = russh_sftp::protocol::OpenFlags::WRITE
             | russh_sftp::protocol::OpenFlags::CREATE
             | match overwrite {
@@ -161,7 +171,13 @@ pub async fn download_file(
         Overwrite::Deny => options.create_new(true),
         Overwrite::Allow => options.create(true).truncate(true),
     };
-    download_with_destination(session, remote_path, options.open(local_path)).await
+    download_with_destination(
+        session,
+        remote_path,
+        options.open(local_path),
+        None::<fn(u64, Option<u64>)>,
+    )
+    .await
 }
 
 /// Stream a remote file into an already-open local file, starting at its current position.
@@ -171,41 +187,68 @@ pub async fn download_to_file(
     remote_path: impl Into<String>,
     destination: tokio::fs::File,
 ) -> Result<u64, TransferError> {
-    download_with_destination(session, remote_path, std::future::ready(Ok(destination))).await
+    download_with_destination(
+        session,
+        remote_path,
+        std::future::ready(Ok(destination)),
+        None::<fn(u64, Option<u64>)>,
+    )
+    .await
+}
+
+/// As [`download_to_file`], reporting cumulative bytes and the optional size
+/// of the opened remote file. A final byte count precedes flush and CLOSE;
+/// only the return value indicates transfer success.
+pub async fn download_to_file_with_progress(
+    session: &SftpSession,
+    remote_path: impl Into<String>,
+    destination: tokio::fs::File,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, TransferError> {
+    download_with_destination(
+        session,
+        remote_path,
+        std::future::ready(Ok(destination)),
+        Some(progress),
+    )
+    .await
 }
 
 async fn download_with_destination(
     session: &SftpSession,
     remote_path: impl Into<String>,
     destination: impl Future<Output = io::Result<tokio::fs::File>>,
+    mut progress: Option<impl FnMut(u64, Option<u64>)>,
 ) -> Result<u64, TransferError> {
     transfer(session, async {
         let mut source = session.open(remote_path).await?;
-        let mut prefix = [0u8; 8 * 1024];
-        let first_read = match source.read(&mut prefix).await {
-            Ok(length) => length,
-            Err(error) => {
-                let _ = source.close().await;
-                return Err(error.into());
-            }
-        };
-        let mut destination = match destination.await {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = source.close().await;
-                return Err(error.into());
-            }
-        };
         let copied = async {
-            destination.write_all(&prefix[..first_read]).await?;
-            Ok::<u64, io::Error>(io::copy(&mut source, &mut destination).await? + first_read as u64)
+            let mut buffer = vec![0u8; BUFFER_SIZE];
+            let mut done = 0;
+            let total = if let Some(report) = &mut progress {
+                let total = source.metadata().await.ok().and_then(|attrs| attrs.size);
+                report(0, total);
+                total
+            } else {
+                None
+            };
+            let mut read = source.read(&mut buffer).await?;
+            let mut destination = destination.await?;
+            while read > 0 {
+                destination.write_all(&buffer[..read]).await?;
+                done += read as u64;
+                if let Some(report) = &mut progress {
+                    report(done, total);
+                }
+                read = source.read(&mut buffer).await?;
+            }
+            destination.flush().await?;
+            Ok::<u64, io::Error>(done)
         }
         .await;
         let closed = source.close().await;
-        let flushed = destination.flush().await;
         let bytes = copied?;
         closed?;
-        flushed?;
         Ok(bytes)
     })
     .await

@@ -1,0 +1,406 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+mod view;
+use uuid::Uuid;
+
+use super::{transfer_progress::TransferProgress, *};
+use crate::files_backend::PendingUpload;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Transfer {
+    Upload {
+        local: PathBuf,
+        directory: String,
+    },
+    Download {
+        remote: String,
+        name: String,
+        directory: PathBuf,
+    },
+}
+
+impl Transfer {
+    fn name(&self) -> String {
+        match self {
+            Self::Upload { local, .. } => local
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            Self::Download { name, .. } => name.clone(),
+        }
+    }
+
+    fn is_upload(&self) -> bool {
+        matches!(self, Self::Upload { .. })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum TransferState {
+    Running,
+    Pausing,
+    Paused,
+    Completed(String),
+    Failed(String),
+}
+
+struct TransferTask {
+    transfer: Transfer,
+    state: TransferState,
+    progress: Arc<Mutex<TransferProgress>>,
+    checkpoint: Option<Uuid>,
+    restored: bool,
+}
+
+impl TransferTask {
+    fn can_resume(&self) -> bool {
+        self.transfer.is_upload()
+            && matches!(self.state, TransferState::Paused | TransferState::Failed(_))
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.state, TransferState::Running | TransferState::Pausing)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RemoveUpload {
+    Discard,
+    ForgetLocalRecord,
+}
+
+#[derive(Default)]
+pub(super) struct Transfers {
+    pub(super) visible: bool,
+    rows: Vec<TransferTask>,
+    pending_load: Option<Task<()>>,
+    recovery_error: Option<String>,
+    removal_error: Option<(Uuid, String)>,
+}
+
+impl Transfers {
+    fn reconcile(&mut self, pending: Vec<PendingUpload>) {
+        self.rows.retain(|row| !row.restored);
+        for row in &mut self.rows {
+            row.checkpoint = None;
+        }
+        for record in pending {
+            let transfer = Transfer::Upload {
+                local: record.local,
+                directory: record.directory,
+            };
+            if let Some(row) = self.rows.iter_mut().rev().find(|row| {
+                row.transfer == transfer && !matches!(row.state, TransferState::Completed(_))
+            }) {
+                row.checkpoint = Some(record.id);
+                if row.can_resume() {
+                    let mut progress = row.progress.lock().unwrap();
+                    progress.total = Some(record.total);
+                    progress.bytes = progress.bytes.max(record.completed);
+                }
+                continue;
+            }
+            let mut progress = TransferProgress::default();
+            progress.report(record.completed, Some(record.total), Instant::now());
+            self.rows.push(TransferTask {
+                transfer,
+                state: TransferState::Paused,
+                progress: Arc::new(Mutex::new(progress)),
+                checkpoint: Some(record.id),
+                restored: true,
+            });
+        }
+    }
+}
+
+impl FilesWindow {
+    pub(crate) fn set_tasks_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.transfers.visible != visible {
+            self.transfers.visible = visible;
+            self.file_menu = None;
+            if visible {
+                self.load_pending_uploads(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn load_pending_uploads(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let pending = self
+            .backend
+            .runtime
+            .spawn(async move { backend.pending_uploads().await });
+        self.transfers.pending_load = Some(cx.spawn(async move |this, cx| {
+            let result = pending.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.transfers.recovery_error = result
+                    .map(|pending| this.transfers.reconcile(pending))
+                    .err();
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn transfer(
+        &mut self,
+        transfer: Transfer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready() {
+            return;
+        }
+        let name = transfer.name();
+        let progress = Arc::new(Mutex::new(TransferProgress::default()));
+        // Keep the latest counters at network speed and repaint at a fixed rate.
+        // Seeding the rate meter here also preserves the very first offset when
+        // several chunks arrive between frames.
+        let counters = progress.clone();
+        let report = move |bytes, total| {
+            counters
+                .lock()
+                .unwrap()
+                .report(bytes, total, Instant::now())
+        };
+        let backend = self.backend.clone();
+        let work = transfer.clone();
+        let uploaded = name.clone();
+        let mut task = self.backend.runtime.spawn(async move {
+            match work {
+                Transfer::Upload { local, directory } => backend
+                    .upload_with_progress(local, directory, report)
+                    .await
+                    .map(|bytes| (bytes, uploaded)),
+                Transfer::Download {
+                    remote,
+                    name,
+                    directory,
+                } => backend
+                    .download_with_progress(remote, name, directory, report)
+                    .await
+                    .map(|(bytes, path)| (bytes, path.display().to_string())),
+            }
+        });
+        self.transfers.pending_load = None;
+        self.status = tr_args(
+            if transfer.is_upload() {
+                "files-uploading"
+            } else {
+                "files-downloading"
+            },
+            &[("name", &name)],
+        );
+        if let Some(row) = self
+            .transfers
+            .rows
+            .iter_mut()
+            .rev()
+            .find(|row| row.transfer == transfer && row.can_resume())
+        {
+            row.state = TransferState::Running;
+            row.progress = progress.clone();
+            row.restored = false;
+        } else {
+            self.transfers.rows.push(TransferTask {
+                transfer,
+                state: TransferState::Running,
+                progress: progress.clone(),
+                checkpoint: None,
+                restored: false,
+            });
+        }
+        self.operation = Some(Operation::Transfer(task.abort_handle()));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut task => break result,
+                    _ = cx.background_executor().timer(Duration::from_millis(500)) => {
+                        progress.lock().unwrap().sample_speed(Instant::now());
+                        if this.update(cx, |view, cx| {
+                            if view.transfers.visible { cx.notify(); }
+                        }).is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    this.finish_transfer(result, window, cx);
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_transfer(
+        &mut self,
+        result: Result<Result<(u64, String), String>, tokio::task::JoinError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation = None;
+        let connected = self.connected();
+        let Some(row) = self.transfers.rows.iter_mut().find(|row| row.active()) else {
+            return;
+        };
+        let name = row.transfer.name();
+        let upload = row.transfer.is_upload();
+        let mut refresh = None;
+        let paused = row.state == TransferState::Pausing
+            && result.as_ref().is_err_and(|error| error.is_cancelled());
+        let result = result.unwrap_or_else(|error| {
+            Err(if error.is_cancelled() && !connected {
+                tr("files-disconnected")
+            } else {
+                error.to_string()
+            })
+        });
+        let message = match result {
+            Ok((bytes, destination)) => {
+                let message = tr_count(
+                    if upload {
+                        "files-uploaded"
+                    } else {
+                        "files-downloaded"
+                    },
+                    bytes,
+                    &[("name", &destination)],
+                );
+                row.progress
+                    .lock()
+                    .unwrap()
+                    .report(bytes, Some(bytes), Instant::now());
+                row.state = TransferState::Completed(message.clone());
+                row.checkpoint = None;
+                if let Transfer::Upload { directory, .. } = &row.transfer
+                    && self.directory.as_ref() == Some(directory)
+                {
+                    refresh = Some(directory.clone());
+                }
+                message
+            }
+            Err(_) if paused => {
+                row.state = TransferState::Paused;
+                tr_args("files-upload-paused", &[("name", &name)])
+            }
+            Err(detail) => {
+                let message = tr_args(
+                    if upload {
+                        "files-upload-error"
+                    } else {
+                        "files-download-error"
+                    },
+                    &[("name", &name), ("error", &detail)],
+                );
+                row.state = TransferState::Failed(detail);
+                message
+            }
+        };
+        if self.connected() {
+            if let Some(path) = refresh {
+                self.list(path, Some(message), window, cx);
+            } else {
+                self.status = message;
+            }
+        }
+        if upload && self.transfers.visible {
+            self.load_pending_uploads(cx);
+        }
+        cx.notify();
+    }
+
+    fn pause_upload(&mut self, cx: &mut Context<Self>) {
+        if !self.connected() || self.confirming_close {
+            return;
+        }
+        if let Some(Operation::Transfer(task)) = &self.operation
+            && let Some(row) = self.transfers.rows.iter_mut().find(|row| {
+                row.transfer.is_upload()
+                    && row.state == TransferState::Running
+                    && row.progress.lock().unwrap().started()
+            })
+        {
+            row.state = TransferState::Pausing;
+            task.abort();
+            cx.notify();
+        }
+    }
+
+    fn remove_upload(
+        &mut self,
+        action: RemoveUpload,
+        id: Uuid,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready() {
+            return;
+        }
+        self.operation = Some(Operation::Picker);
+        let (label, title, detail) = match action {
+            RemoveUpload::Discard => (
+                "files-discard",
+                "files-discard-confirm",
+                "files-discard-detail",
+            ),
+            RemoveUpload::ForgetLocalRecord => (
+                "files-forget",
+                "files-forget-confirm",
+                "files-forget-detail",
+            ),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &tr_args(title, &[("name", &name)]),
+            Some(&tr(detail)),
+            &[
+                PromptButton::cancel(tr("files-action-cancel")),
+                PromptButton::new(tr(label)),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = matches!(answer.await, Ok(1));
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    this.operation = None;
+                    if confirmed && this.connected() {
+                        let backend = this.backend.clone();
+                        let task = this.backend.runtime.spawn(async move {
+                            match action {
+                                RemoveUpload::Discard => backend.discard_upload(id).await,
+                                RemoveUpload::ForgetLocalRecord => backend.forget_upload(id).await,
+                            }
+                        });
+                        this.run(
+                            task,
+                            Operation::Mutation,
+                            move |this, result, _, cx| match result {
+                                Ok(()) => {
+                                    this.transfers.removal_error = None;
+                                    this.transfers.rows.retain(|row| row.checkpoint != Some(id));
+                                    this.load_pending_uploads(cx);
+                                }
+                                Err(error) => this.transfers.removal_error = Some((id, error)),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}

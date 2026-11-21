@@ -7,11 +7,13 @@ const ENGLISH: &[&str] = &[
     include_str!("../locales/en/main.ftl"),
     include_str!("../locales/en/connection.ftl"),
     include_str!("../locales/en/files.ftl"),
+    include_str!("../locales/en/transfers-backend.ftl"),
 ];
 const SIMPLIFIED_CHINESE: &[&str] = &[
     include_str!("../locales/zh-Hans/main.ftl"),
     include_str!("../locales/zh-Hans/connection.ftl"),
     include_str!("../locales/zh-Hans/files.ftl"),
+    include_str!("../locales/zh-Hans/transfers-backend.ftl"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

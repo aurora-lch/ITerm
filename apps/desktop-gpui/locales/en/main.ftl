@@ -27,3 +27,5 @@ settings-invalid-directory = The download folder must be an absolute path.
 settings-read-error = Couldn’t read the download folder setting. { $error }
 settings-save-error = Couldn’t save the download folder. { $error }
 settings-picker-error = Couldn’t open the folder picker. { $error }
+sidebar-transfers = Transfer tasks
+sidebar-transfers-connect-hint = Connect to SSH to view transfer tasks for that server.

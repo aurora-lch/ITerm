@@ -79,7 +79,7 @@ fn is_within(path: &str, directory: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
-fn mutation_path(directory: &str, name: &str) -> Result<String, String> {
+pub(super) fn mutation_path(directory: &str, name: &str) -> Result<String, String> {
     // Some SFTP servers also interpret backslashes as separators. A drive root
     // presented as a child of "/" must never be a recursive mutation target.
     if !valid_directory(directory) || directory.contains('\\') || directory.contains("//") {
@@ -119,7 +119,7 @@ fn entry_parent(entry: &RemoteEntry) -> Result<&str, String> {
 // Listings already give the window a canonical directory. Recheck it at each
 // step so an ancestor replaced with a link between visits cannot redirect the
 // remaining work. SFTP v3 has path-based requests, not openat-style operations.
-async fn check_directory(channel: &SftpSession, path: &str) -> Result<(), String> {
+pub(super) async fn check_directory(channel: &SftpSession, path: &str) -> Result<(), String> {
     let actual = channel
         .canonicalize(path)
         .await
