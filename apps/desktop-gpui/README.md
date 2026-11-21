@@ -86,6 +86,12 @@ once** for this connection or **Accept and save** to add it to the trust file.
 configured fingerprint must match the server key. There is no SSH agent, private-key, or
 keyboard-interactive authentication UI in this first version.
 
+## Help menu
+
+Open **Help** in the macOS menu bar or at the top of the Windows app window.
+**Check for Updates…** opens the project's GitHub Releases page in your default
+browser. **Report a Bug…** opens a new GitHub issue for you to fill in.
+
 ## Interaction
 
 - Type directly into the terminal. Unicode text and native IME commits are
