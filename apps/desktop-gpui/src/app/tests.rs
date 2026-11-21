@@ -1,3 +1,6 @@
+mod pane_connections;
+mod pane_tabs;
+
 use super::*;
 use crate::{
     connection::ConnectRequest,
@@ -97,6 +100,24 @@ impl Fixture {
         }
     }
 
+    fn save_profile(&self, server: &TestServer, name: &str) -> String {
+        let config = server.config();
+        let HostKeyPolicy::Sha256Fingerprint(fingerprint) = config.host_key else {
+            panic!("expected server fixture to have a pinned key");
+        };
+        let profile = crate::saved_connections::SavedConnection {
+            id: uuid::Uuid::new_v4(),
+            name: name.into(),
+            host: config.host,
+            username: config.username,
+            port: config.port,
+            fingerprint,
+            remember_password: true,
+        };
+        self.store.save(&profile, Some("secret")).unwrap();
+        format!("profile-{}", profile.id)
+    }
+
     fn start(&self, origin: Origin, name: &str, request: ConnectRequest, cx: &mut TestAppContext) {
         self.window
             .update(cx, |_, window, cx| {
@@ -115,7 +136,11 @@ impl Fixture {
                     .update(cx, |this, cx| this.show(Some(area), window, cx));
             })
             .unwrap();
-        self.start(Origin::Picker(area), name, request(server), cx);
+        let pane = match area {
+            Area::Terminal => cx.update(|cx| self.desktop.read(cx).active_terminal_pane),
+            Area::Files => 0,
+        };
+        self.start(Origin::picker(area, pane), name, request(server), cx);
         self.wait_for(cx, "new session tab", |desktop, _| {
             desktop.groups[area as usize].tabs.len() == previous + 1
         });
@@ -280,21 +305,25 @@ fn rejected_sftp_stays_in_files_picker_and_menu_shell_can_still_connect(cx: &mut
             });
         })
         .unwrap();
-    app.start(Origin::Picker(Area::Files), "files", request(&server), cx);
+    app.start(
+        Origin::picker(Area::Files, 0),
+        "files",
+        request(&server),
+        cx,
+    );
     app.wait_for(
         cx,
         "file picker to report subsystem rejection",
         |desktop, cx| {
             desktop.groups[Area::Files as usize]
-                .picker
-                .as_ref()
-                .is_some_and(|(picker, _)| picker.read(cx).error.is_some())
+                .picker(0)
+                .is_some_and(|picker| picker.read(cx).error.is_some())
         },
     );
     cx.update(|cx| {
         let desktop = app.desktop.read(cx);
         let files = &desktop.groups[Area::Files as usize];
-        assert!(files.show_picker && files.tabs.is_empty());
+        assert!(files.showing_picker(0) && files.tabs.is_empty());
         assert!(desktop.form.is_none());
         assert!(desktop.groups[Area::Terminal as usize].tabs.is_empty());
     });
@@ -323,7 +352,8 @@ fn shell_exit_and_transport_loss_have_independent_tab_lifetimes(cx: &mut TestApp
     app.press("cmd-v", cx);
     app.wait_for(cx, "shell exit to remove its tab", |desktop, _| {
         let terminals = &desktop.groups[Area::Terminal as usize];
-        terminals.tabs.iter().all(|tab| tab.id != shell) && terminals.show_picker
+        terminals.tabs.iter().all(|tab| tab.id != shell)
+            && terminals.showing_picker(desktop.active_terminal_pane)
     });
     assert!(cx.pending_prompt().is_none());
     let shell = app.add(Area::Terminal, "another shell", &server, cx);
@@ -340,8 +370,16 @@ fn shell_exit_and_transport_loss_have_independent_tab_lifetimes(cx: &mut TestApp
         app.close(area, id, cx);
         assert!(cx.pending_prompt().is_none());
         cx.update(|cx| {
-            let group = &app.desktop.read(cx).groups[area as usize];
-            assert!(group.tabs.is_empty() && group.show_picker && group.picker.is_some());
+            let desktop = app.desktop.read(cx);
+            let group = &desktop.groups[area as usize];
+            let pane = if area == Area::Terminal {
+                desktop.active_terminal_pane
+            } else {
+                0
+            };
+            assert!(
+                group.tabs.is_empty() && group.showing_picker(pane) && group.picker(pane).is_some()
+            );
         });
     }
 }
@@ -350,21 +388,7 @@ fn shell_exit_and_transport_loss_have_independent_tab_lifetimes(cx: &mut TestApp
 fn default_picker_and_new_tab_open_saved_profiles_in_the_current_area(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
-    let config = server.config();
-    let HostKeyPolicy::Sha256Fingerprint(fingerprint) = config.host_key else {
-        panic!("expected server fixture to have a pinned key");
-    };
-    let profile = crate::saved_connections::SavedConnection {
-        id: uuid::Uuid::new_v4(),
-        name: "example".into(),
-        host: config.host,
-        username: config.username,
-        port: config.port,
-        fingerprint,
-        remember_password: true,
-    };
-    app.store.save(&profile, Some("secret")).unwrap();
-    let row = format!("profile-{}", profile.id);
+    let row = app.save_profile(&server, "example");
     for (area, control) in [(Area::Files, "remote-files"), (Area::Terminal, "ssh-view")] {
         app.click_when_visible(control, cx);
         app.window
@@ -381,7 +405,7 @@ fn default_picker_and_new_tab_open_saved_profiles_in_the_current_area(cx: &mut T
             "saved connection to open from the default tab",
             |desktop, _| {
                 let group = &desktop.groups[area as usize];
-                group.tabs.len() == 1 && !group.show_picker && group.picker.is_none()
+                group.tabs.len() == 1 && !group.showing_picker(0) && group.picker(0).is_none()
             },
         );
     }
@@ -619,7 +643,7 @@ fn new_tab_scrolls_into_reach_after_overflowing_file_tabs(cx: &mut TestAppContex
             window.click("new-tab", cx);
         })
         .unwrap();
-    cx.update(|cx| assert!(app.desktop.read(cx).groups[Area::Files as usize].show_picker));
+    cx.update(|cx| assert!(app.desktop.read(cx).groups[Area::Files as usize].showing_picker(0)));
 }
 
 fn pane_id(tab: u64) -> (&'static str, usize) {
@@ -635,16 +659,34 @@ impl Fixture {
         y_fraction: f32,
         cx: &mut TestAppContext,
     ) {
+        self.drag_tab(name, pane_id(target), x_fraction, y_fraction, cx);
+    }
+
+    fn drag_tab(
+        &self,
+        name: &str,
+        target: (&'static str, usize),
+        x_fraction: f32,
+        y_fraction: f32,
+        cx: &mut TestAppContext,
+    ) {
         use gpui_kit::{MouseButton, point, test::TestEventExt};
         self.window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
+                let desktop = self.desktop.read(cx);
+                let tab = desktop.groups[Area::Terminal as usize]
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.name == name)
+                    .unwrap();
+                let source = desktop.split.pane_for(tab.id).unwrap();
                 let from = window
-                    .within("terminal-tabs")
+                    .within(("terminal-tabs", source as usize))
                     .find_by_label(name)
                     .bounds()
                     .center();
-                let pane = window.find(pane_id(target)).bounds();
+                let pane = window.find(target).bounds();
                 let to = point(
                     pane.left() + pane.size.width * x_fraction,
                     pane.top() + pane.size.height * y_fraction,
@@ -746,13 +788,10 @@ fn dragging_an_inactive_terminal_tab_splits_and_resizes_two_existing_shells(
                     cx,
                 );
                 window.render_frame(cx);
-                for id in [left, right] {
-                    assert!(
-                        window
-                            .find(("terminal-resize-preview", id as usize))
-                            .visible()
-                    );
-                }
+                assert_eq!(window.find(pane_id(left)).bounds(), left_bounds);
+                assert_eq!(window.find(pane_id(right)).bounds(), right_bounds);
+                let guide = window.find("terminal-resize-guide").bounds();
+                assert!((guide.center().x - (divider.x + px(dx))).abs() <= px(1.));
             })
             .unwrap();
         cx.run_until_parked();
@@ -780,19 +819,10 @@ fn dragging_an_inactive_terminal_tab_splits_and_resizes_two_existing_shells(
         growing && shrinking
     });
 
-    // Live canvases resume at release while the preview fades over them.
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
     app.window
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            for id in [left, right] {
-                assert!(
-                    window
-                        .try_find(("terminal-resize-preview", id as usize))
-                        .is_none()
-                );
-            }
+            assert!(window.try_find("terminal-resize-guide").is_none());
         })
         .unwrap();
 
@@ -882,96 +912,6 @@ fn dropping_a_terminal_tab_positions_it_at_the_requested_pane_edge(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn divider_preview_reverses_smoothly_and_respects_reduced_motion(cx: &mut TestAppContext) {
-    use gpui_kit::{Hsla, MouseButton, point, rgb, test::TestEventExt};
-    let app = Fixture::new(cx);
-    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
-    let first = app.add(Area::Terminal, "First", &server, cx);
-    let second = app.add(Area::Terminal, "Second", &server, cx);
-    app.drag_tab_to_edge("First", second, 0.08, 0.5, cx);
-    let divider = |cx: &mut TestAppContext| {
-        let a = app.terminal_pane_bounds(first, cx);
-        let b = app.terminal_pane_bounds(second, cx);
-        point((a.right() + b.left()) / 2., a.center().y)
-    };
-    let press = |cx: &mut TestAppContext| {
-        let at = divider(cx);
-        app.window
-            .update(cx, |_, window, cx| {
-                window.pointer_move(at, None, cx);
-                window.pointer_down(at, MouseButton::Left, cx);
-            })
-            .unwrap();
-        at
-    };
-    let release = |at, cx: &mut TestAppContext| {
-        app.window
-            .update(cx, |_, window, cx| {
-                window.pointer_up(at, MouseButton::Left, cx)
-            })
-            .unwrap();
-    };
-    // A GPUI TestWindow without a GPU renders the opaque fallback tint for the
-    // blurred image. Measure the actual painted alpha of that layer.
-    let opacity = |cx: &mut TestAppContext| {
-        app.window
-            .update(cx, |_, window, cx| {
-                window.render_frame(cx);
-                let preview = window.try_find(("terminal-resize-preview", first as usize))?;
-                let bounds = preview.bounds().scale(window.scale_factor());
-                let tint: Hsla = rgb(crate::terminal_preview::COMPOSITION_BACKGROUND).into();
-                Some(
-                    window
-                        .painted_quads()
-                        .iter()
-                        .filter(|quad| quad.bounds == bounds)
-                        .filter_map(|quad| quad.background.as_solid())
-                        .filter(|color| {
-                            (color.l - tint.l).abs() < 0.00001 && (color.h - tint.h).abs() < 0.00001
-                        })
-                        .map(|color| color.a)
-                        .fold(0., f32::max),
-                )
-            })
-            .unwrap()
-    };
-    let duration = cx.update(|cx| cx.theme().motion.duration_fast);
-    let start = press(cx);
-    let initial = opacity(cx).unwrap();
-    cx.executor().advance_clock(duration / 2);
-    let entering = opacity(cx).unwrap();
-    assert!(
-        initial < entering && entering < 1.,
-        "opening: {initial} -> {entering}"
-    );
-    cx.executor().advance_clock(duration);
-    assert_eq!(opacity(cx), Some(1.));
-    release(start, cx);
-    let released = opacity(cx).unwrap();
-    cx.executor().advance_clock(duration / 2);
-    let leaving = opacity(cx).unwrap();
-    assert!(leaving > 0. && leaving < released);
-
-    let start = press(cx);
-    let reversed = opacity(cx).unwrap();
-    assert!(
-        (reversed - leaving).abs() < 0.001,
-        "redrag jumped from {leaving} to {reversed}"
-    );
-    cx.executor().advance_clock(duration / 2);
-    assert!(opacity(cx).unwrap() > reversed);
-    release(start, cx);
-    cx.executor().advance_clock(duration);
-    assert!(opacity(cx).is_none());
-
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let start = press(cx);
-    assert_eq!(opacity(cx), Some(1.));
-    release(start, cx);
-    assert!(opacity(cx).is_none());
-}
-
-#[gpui_kit::test]
 fn escape_ends_a_divider_gesture_while_the_mouse_is_still_down(cx: &mut TestAppContext) {
     use gpui_kit::{MouseButton, point, test::TestEventExt};
     let app = Fixture::new(cx);
@@ -1004,28 +944,70 @@ fn escape_ends_a_divider_gesture_while_the_mouse_is_still_down(cx: &mut TestAppC
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 assert!(
-                    window
-                        .try_find(("terminal-resize-preview", left as usize))
-                        .is_some(),
+                    window.try_find("terminal-resize-guide").is_some(),
                     "the preview should be present before Escape (moved={moved})"
                 );
                 window.press("escape", cx);
             })
             .unwrap();
         let stopped = app.terminal_pane_bounds(left, cx);
+        assert_eq!(
+            stopped, a,
+            "Escape discards the uncommitted divider position"
+        );
         app.window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                assert!(
-                    window
-                        .try_find(("terminal-resize-preview", left as usize))
-                        .is_none()
-                );
+                assert!(window.try_find("terminal-resize-guide").is_none());
                 let end = start + point(px(90.), px(0.));
                 window.pointer_move(end, Some(MouseButton::Left), cx);
                 window.pointer_up(end, MouseButton::Left, cx);
             })
             .unwrap();
         assert_eq!(app.terminal_pane_bounds(left, cx), stopped);
+    }
+}
+
+#[gpui_kit::test]
+fn vertical_divider_commits_the_mouse_up_position(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point, test::TestEventExt};
+
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let top = app.add(Area::Terminal, "Top", &server, cx);
+    let bottom = app.add(Area::Terminal, "Bottom", &server, cx);
+    app.drag_tab_to_edge("Top", bottom, 0.5, 0.08, cx);
+    let a = app.terminal_pane_bounds(top, cx);
+    let b = app.terminal_pane_bounds(bottom, cx);
+    let group = cx.update(|cx| app.desktop.read(cx).split.pane_for(bottom).unwrap());
+    let leaf = app
+        .window
+        .update(cx, |_, w, _| {
+            w.find(("terminal-leaf", group as usize)).bounds()
+        })
+        .unwrap();
+    let at = point(a.center().x, (a.bottom() + leaf.top()) / 2.);
+    for delta in [0., 48.] {
+        app.window
+            .update(cx, |_, w, cx| {
+                w.pointer_move(at, None, cx);
+                w.pointer_down(at, MouseButton::Left, cx);
+                if delta > 0. {
+                    w.pointer_move(at + point(px(0.), px(20.)), Some(MouseButton::Left), cx);
+                    assert_eq!(w.find(pane_id(top)).bounds(), a);
+                    assert_eq!(w.find(pane_id(bottom)).bounds(), b);
+                    assert!(
+                        (w.find("terminal-resize-guide").bounds().center().y - at.y - px(20.))
+                            .abs()
+                            <= px(1.)
+                    );
+                }
+                w.pointer_up(at + point(px(0.), px(delta)), MouseButton::Left, cx);
+            })
+            .unwrap();
+        assert!(
+            (app.terminal_pane_bounds(top, cx).bottom() - a.bottom() - px(delta)).abs() <= px(1.)
+        );
+        assert!((app.terminal_pane_bounds(bottom, cx).top() - b.top() - px(delta)).abs() <= px(1.));
     }
 }

@@ -1051,7 +1051,12 @@ mod tests {
             handle
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
-                    for id in ["files-up", "files-refresh", "files-upload", "files-download"] {
+                    for id in [
+                        "files-up",
+                        "files-refresh",
+                        "files-upload",
+                        "files-download",
+                    ] {
                         let button = window.find(id);
                         assert_eq!(button.label(), Some(tr(id).as_str()));
                         let size = button.bounds().size;

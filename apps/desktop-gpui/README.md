@@ -113,14 +113,13 @@ browser. **Report a Bug…** opens a new GitHub issue for you to fill in.
   when scrollback is available. The bottom position marks live output.
   Alternate-screen applications receive arrow sequences for wheel scrolling
   when alternate scrolling (DEC mode 1007) is enabled. Pointer selection is local.
-- Drag a terminal tab to the left, right, top or bottom edge of another visible
-  terminal to split the view. Drag the divider to adjust the panes. Each shell
-  keeps its session and receives its own updated PTY dimensions. Click a pane
-  to direct keyboard input to that shell. During a divider drag, a blurred
-  preview fades in and follows the pane sizes while the shells continue receiving
-  output. On release, live rendering resumes at the final size and the preview
-  fades out. The transitions respect reduced-motion preferences. Closing one
-  pane expands its neighbor.
+- Each terminal pane has its own tab bar. Drag a tab to an edge of a terminal
+  to split it, or onto another pane's tab bar to move it there. Moving or closing
+  the last tab in a pane expands its neighbor. The **New tab** button opens
+  saved connections in that pane. Moving a tab keeps its shell connected.
+- Drag the divider to move a guide while the terminal panes stay in place.
+  Release to apply the new sizes and display pending output, or press Escape
+  to cancel. Each shell receives its final PTY dimensions on release.
 - Cmd-N opens **New Connection…**. A successful connection opens a new terminal
   tab. Cancelling or retrying a failed connection keeps your existing tabs open.
 - The tab close button asks for confirmation on live sessions. An orderly remote

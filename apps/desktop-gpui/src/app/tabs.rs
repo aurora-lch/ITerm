@@ -51,19 +51,32 @@ pub(super) struct SessionTab {
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
+pub(super) struct PickerTab {
+    pub(super) view: Entity<ConnectionPicker>,
+    pub(super) _subscription: Subscription,
+    pub(super) visible: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Group {
     pub(super) tabs: Vec<SessionTab>,
     pub(super) selected: Option<u64>,
-    pub(super) picker: Option<(Entity<ConnectionPicker>, Subscription)>,
-    pub(super) show_picker: bool,
+    pub(super) pickers: HashMap<u64, PickerTab>,
 }
 
 impl Group {
-    fn active(&self) -> Option<&SessionTab> {
+    pub(super) fn picker(&self, pane: u64) -> Option<&Entity<ConnectionPicker>> {
+        self.pickers.get(&pane).map(|slot| &slot.view)
+    }
+
+    pub(super) fn showing_picker(&self, pane: u64) -> bool {
+        self.pickers.get(&pane).is_some_and(|slot| slot.visible)
+    }
+
+    fn active(&self, pane: u64) -> Option<&SessionTab> {
         self.tabs
             .iter()
-            .find(|tab| Some(tab.id) == self.selected && !self.show_picker)
+            .find(|tab| Some(tab.id) == self.selected && !self.showing_picker(pane))
     }
 
     pub(super) fn unique_name(&self, base: String) -> String {
@@ -78,15 +91,73 @@ impl Group {
 }
 
 impl Desktop {
+    pub(super) fn current_pane(&self, area: Area) -> u64 {
+        match area {
+            Area::Terminal => self.active_terminal_pane,
+            Area::Files => 0,
+        }
+    }
+
+    pub(super) fn selected_in(&self, area: Area, pane: u64) -> Option<u64> {
+        match area {
+            Area::Terminal => self.split.active(pane),
+            Area::Files => self.groups[area as usize].selected,
+        }
+    }
+
+    fn prune_terminal_pickers(&mut self) {
+        self.groups[Area::Terminal as usize]
+            .pickers
+            .retain(|pane, _| self.split.has_pane(*pane));
+        self.pending.retain(|_, pending| !matches!(pending.origin, Origin::Picker(Area::Terminal, pane) if !self.split.has_pane(pane)));
+    }
+
+    pub(super) fn remember_terminal_pane(
+        &mut self,
+        pane: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.split.active(pane);
+        let group = &mut self.groups[Area::Terminal as usize];
+        if self.active_terminal_pane != pane || group.selected != selected {
+            self.active_terminal_pane = pane;
+            group.selected = selected;
+            self.update_title(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn activate_terminal_tab(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.split.pane_for(id) else {
+            return;
+        };
+        self.prune_terminal_pickers();
+        self.split.select(id);
+        if let Some(slot) = self.groups[Area::Terminal as usize].pickers.get_mut(&pane) {
+            slot.visible = false;
+        }
+        self.remember_terminal_pane(pane, window, cx);
+        self.focus_active(window, cx);
+        self.update_title(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn show(&mut self, area: Option<Area>, window: &mut Window, cx: &mut Context<Self>) {
-        self.split.end_resize(window, cx);
+        self.split.end_resize(cx);
         self.area = area;
         if let Some(area) = area {
             let group = &self.groups[area as usize];
-            if group.tabs.is_empty() && group.picker.is_none() {
+            let pane = self.current_pane(area);
+            if group.tabs.is_empty() && group.picker(pane).is_none() {
                 self.open_picker(area, window, cx);
-            } else if group.show_picker
-                && let Some((picker, _)) = &group.picker
+            } else if group.showing_picker(pane)
+                && let Some(picker) = group.picker(pane)
                 && !picker.read(cx).busy
             {
                 picker.update(cx, |picker, cx| picker.refresh(window, cx));
@@ -106,12 +177,13 @@ impl Desktop {
             return;
         };
         let group = &self.groups[area as usize];
-        if let Some(tab) = group.active() {
+        let pane = self.current_pane(area);
+        if let Some(tab) = group.active(pane) {
             match &tab.view {
                 TabView::Terminal(view) => cx.focus_view(view, window),
                 TabView::Files(view) => cx.focus_view(view, window),
             }
-        } else if let Some((picker, _)) = &group.picker {
+        } else if let Some(picker) = group.picker(pane) {
             picker.update(cx, |picker, cx| picker.focus(window, cx));
         }
     }
@@ -119,7 +191,7 @@ impl Desktop {
     pub(super) fn update_title(&self, window: &mut Window, cx: &App) {
         let title = self
             .area
-            .and_then(|area| self.groups[area as usize].active())
+            .and_then(|area| self.groups[area as usize].active(self.current_pane(area)))
             .map(|tab| match &tab.view {
                 TabView::Terminal(term) => term.read(cx).shell_title().unwrap_or(&tab.name),
                 TabView::Files(_) => &tab.name,
@@ -139,27 +211,29 @@ impl Desktop {
         let Some(index) = group.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        let neighbour = if area == Area::Terminal {
-            self.split.end_resize(window, cx);
-            self.split.remove(id)
-        } else {
-            None
-        };
+        let removing_active = group.selected == Some(id);
         let removed = group.tabs.remove(index);
         if let TabView::Files(files) = removed.view {
             files.update(cx, |files, _| files.cancel_pending());
         }
-        let removing_active = group.selected == Some(id);
-        if removing_active {
-            group.selected = neighbour.or_else(|| {
-                group
-                    .tabs
-                    .get(index)
-                    .or_else(|| group.tabs.last())
-                    .map(|tab| tab.id)
-            });
+        if area == Area::Terminal {
+            self.split.end_resize(cx);
+            let neighbour = self.split.remove(id);
+            if !self.split.has_pane(self.active_terminal_pane) {
+                self.active_terminal_pane = neighbour
+                    .and_then(|id| self.split.pane_for(id))
+                    .unwrap_or_else(|| self.split.first_pane());
+            }
+            group.selected = self.split.active(self.active_terminal_pane);
+            self.prune_terminal_pickers();
+        } else if removing_active {
+            group.selected = group
+                .tabs
+                .get(index)
+                .or_else(|| group.tabs.last())
+                .map(|tab| tab.id);
         }
-        if group.tabs.is_empty() {
+        if self.groups[area as usize].tabs.is_empty() {
             self.open_picker(area, window, cx);
         } else if removing_active && self.area == Some(area) {
             self.focus_active(window, cx);
@@ -270,17 +344,49 @@ impl Desktop {
         false
     }
 
-    fn render_group(&self, area: Area, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_group(&self, area: Area, cx: &mut Context<Self>) -> AnyElement {
+        if area == Area::Terminal {
+            return self.split.render(self, cx);
+        }
         let group = &self.groups[area as usize];
-        let mut bar = TabBar::new(match area {
-            Area::Terminal => "terminal-tabs",
-            Area::Files => "sftp-tabs",
-        })
+        let content = group.active(0).map(|tab| tab.view.element());
+        self.render_tab_group(area, 0, group.tabs.iter(), group.selected, content, cx)
+    }
+
+    pub(super) fn render_terminal_pane(
+        &self,
+        pane: u64,
+        session_ids: &[u64],
+        active: Option<u64>,
+        terminal_content: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group = &self.groups[Area::Terminal as usize];
+        let sessions = session_ids
+            .iter()
+            .filter_map(|id| group.tabs.iter().find(|tab| tab.id == *id));
+        self.render_tab_group(Area::Terminal, pane, sessions, active, terminal_content, cx)
+    }
+
+    fn render_tab_group<'a>(
+        &self,
+        area: Area,
+        pane: u64,
+        sessions: impl Iterator<Item = &'a SessionTab>,
+        active: Option<u64>,
+        content: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group = &self.groups[area as usize];
+        let mut bar = match area {
+            Area::Terminal => TabBar::new(("terminal-tabs", pane as usize)),
+            Area::Files => TabBar::new("sftp-tabs"),
+        }
         .folder()
         .menu(true)
         .max_width(px(240.));
         let mut targets = Vec::new();
-        for tab in &group.tabs {
+        for tab in sessions {
             let id = tab.id;
             let online = tab.view.online(cx);
             let label = if online {
@@ -319,21 +425,22 @@ impl Desktop {
                     .aria_label(label)
                     .suffix(suffix)
                     .when(area == Area::Terminal, |tab_element| {
+                        let tab_element = super::split::drop_on_tab(tab_element, pane, id, cx);
                         super::split::draggable_tab(tab_element, id, &tab.name, cx)
                     }),
             );
         }
-        if group.picker.is_some() {
+        if group.picker(pane).is_some() {
             targets.push(None);
             bar = bar.child(Tab::new().cursor_pointer().label(tr("picker-title")));
         }
         let selected = targets
             .iter()
             .position(|id| {
-                *id == if group.show_picker {
+                *id == if group.showing_picker(pane) {
                     None
                 } else {
-                    group.selected
+                    active
                 }
             })
             .unwrap_or(0);
@@ -341,11 +448,20 @@ impl Desktop {
             .selected_index(selected)
             .on_click(cx.listener(move |desktop, index: &usize, window, cx| {
                 if let Some(&target) = targets.get(*index) {
-                    desktop.split.end_resize(window, cx);
-                    let group = &mut desktop.groups[area as usize];
-                    group.show_picker = target.is_none();
-                    if target.is_some() {
-                        group.selected = target;
+                    desktop.split.end_resize(cx);
+                    if area == Area::Terminal
+                        && let Some(id) = target
+                    {
+                        desktop.activate_terminal_tab(id, window, cx);
+                        return;
+                    }
+                    if let Some(slot) = desktop.groups[area as usize].pickers.get_mut(&pane) {
+                        slot.visible = target.is_none();
+                    }
+                    if area == Area::Terminal {
+                        desktop.remember_terminal_pane(pane, window, cx);
+                    } else if let Some(id) = target {
+                        desktop.groups[area as usize].selected = Some(id);
                     }
                     desktop.focus_active(window, cx);
                     desktop.update_title(window, cx);
@@ -360,25 +476,38 @@ impl Desktop {
                     .accessibility_label(tr("tab-new"))
                     .tooltip(tr("tab-new"))
                     .on_click(cx.listener(move |desktop, _, window, cx| {
-                        desktop.open_picker(area, window, cx)
+                        desktop.open_pane_picker(area, pane, window, cx)
                     })),
             );
-        let content = group
-            .active()
-            .map(|tab| match area {
-                Area::Terminal => self.split.render(tab.id, &group.tabs, window, cx),
-                Area::Files => tab.view.element(),
+        let bar = match area {
+            Area::Terminal => super::split::drop_tab_bar(bar, pane, cx),
+            Area::Files => bar.into_any_element(),
+        };
+        let content = if group.showing_picker(pane) {
+            group.picker(pane).map(|view| {
+                div()
+                    .size_full()
+                    .when(area == Area::Terminal, |body| {
+                        body.capture_any_mouse_down(cx.listener(move |desktop, _, window, cx| {
+                            desktop.remember_terminal_pane(pane, window, cx)
+                        }))
+                    })
+                    .child(view.clone())
+                    .into_any_element()
             })
-            .or_else(|| {
-                group
-                    .picker
-                    .as_ref()
-                    .map(|(view, _)| view.clone().into_any_element())
-            });
+        } else {
+            content
+        };
         div()
             .flex()
             .flex_col()
             .size_full()
+            .when(area == Area::Terminal, |leaf| {
+                leaf.on_action(cx.listener(move |desktop, _: &NewConnection, window, cx| {
+                    desktop.remember_terminal_pane(pane, window, cx);
+                    desktop.open_connection(window, cx);
+                }))
+            })
             .child(bar)
             .child(div().flex_1().min_h_0().min_w_0().children(content))
             .into_any_element()
@@ -386,7 +515,7 @@ impl Desktop {
 }
 
 impl Render for Desktop {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = |id: &'static str,
                    label: String,
                    icon: Icon,
@@ -437,7 +566,7 @@ impl Render for Desktop {
                 &ShowSettings,
             ));
         let content = match self.area {
-            Some(area) => self.render_group(area, window, cx),
+            Some(area) => self.render_group(area, cx),
             None => self.settings.clone().into_any_element(),
         };
         div()

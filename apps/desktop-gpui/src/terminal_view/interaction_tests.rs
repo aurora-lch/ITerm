@@ -378,3 +378,31 @@ fn scrollbar_drag_exposes_history_for_copy_and_returns_to_the_live_screen(cx: &m
         .unwrap();
     assert_eq!(clipboard(cx).as_deref(), Some("row-000"));
 }
+
+#[gpui_kit::test]
+fn divider_holds_displayed_output_across_window_refreshes(cx: &mut TestAppContext) {
+    let runtime = Runtime::new().unwrap();
+    let (handle, view) = open_terminal(&runtime, None, "\x1b[48;2;10;20;30mA", cx);
+    let colors = |cx: &mut TestAppContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let quads = window.painted_quads();
+                [0x0a141e, 0x28405a].map(|rgb| {
+                    quads
+                        .iter()
+                        .any(|q| q.background == gpui_kit::rgb(rgb).into())
+                })
+            })
+            .unwrap()
+    };
+    assert_eq!(colors(cx), [true, false]);
+    view.update(cx, |view, cx| {
+        view.pause_redraw();
+        view.terminal.lock().feed(b"\r\x1b[48;2;40;64;90mB");
+        view.redraw(cx);
+    });
+    assert_eq!(colors(cx), [true, false]);
+    view.update(cx, |view, cx| view.resume_redraw(cx));
+    assert_eq!(colors(cx), [false, true]);
+}
