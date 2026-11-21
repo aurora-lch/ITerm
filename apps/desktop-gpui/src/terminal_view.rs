@@ -109,6 +109,10 @@ impl TerminalView {
         self.state == ShellState::Running
     }
 
+    pub(crate) fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
     pub fn shell_title(&self) -> Option<&str> {
         self.shell_title.as_deref()
     }
@@ -571,11 +575,20 @@ impl Render for TerminalView {
             scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
         });
         div()
+            .relative()
             .size_full()
             .flex()
             .on_scroll(cx.listener(Self::scroll_wheel))
             .child(terminal_area)
-            .child(scrollbar)
+            .when_some(scrollbar, |view, scrollbar| {
+                view.child(scrollbar.capture_any_mouse_down(cx.listener(
+                    |this, event: &MouseDownEvent, window, cx| {
+                        if event.button == MouseButton::Left {
+                            this.focus.focus(window, cx);
+                        }
+                    },
+                )))
+            })
             .children(ContextPopup::overlay(&mut self.context_menu, window, cx))
     }
 }
@@ -1098,11 +1111,8 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 let view = view.read(cx);
-                assert_eq!(view.bounds.size.height, window.viewport_size().height);
-                assert_eq!(
-                    view.bounds.size.width + px(terminal_scrollbar::GUTTER_WIDTH),
-                    window.viewport_size().width
-                );
+                assert_eq!(view.viewport_bounds().size, window.viewport_size());
+                assert!(window.try_find("terminal-scrollbar").is_none());
                 assert_eq!(
                     view.terminal.lock().size(),
                     input::grid_size(

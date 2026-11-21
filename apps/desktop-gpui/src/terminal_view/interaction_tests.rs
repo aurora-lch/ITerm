@@ -337,8 +337,30 @@ fn scrollbar_drag_exposes_history_for_copy_and_returns_to_the_live_screen(cx: &m
             let top = point(x, bounds.top() + px(4.));
             let bottom = point(x, bounds.bottom() - px(4.));
             let size = view.read(cx).terminal.lock().size();
+            let overlay = window.find("terminal-scrollbar").bounds();
+            assert_eq!(bounds.right(), window.viewport_size().width);
+            assert_eq!(overlay.right(), bounds.right());
+            assert_eq!(overlay.size.height, bounds.size.height);
+            let track_bounds = overlay.scale(window.scale_factor());
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .all(|quad| quad.bounds != track_bounds),
+                "the overlay must not paint a full-height track"
+            );
 
+            // A terminal selection can cross the scrollbar overlay to the edge.
+            let cell = cell_position(view.read(cx), 1.1, 0);
+            window.pointer_down(cell, MouseButton::Left, cx);
+            window.pointer_move(top, Some(MouseButton::Left), cx);
+            assert_eq!(view.read(cx).drag_position, Some(top));
+            assert_eq!(view.read(cx).terminal.lock().content().display_offset, 0);
+            window.pointer_up(top, MouseButton::Left, cx);
+
+            window.blur(cx);
             window.drag(bottom, top, cx);
+            assert!(view.focus_handle(cx).is_focused(window));
             {
                 let terminal = view.read(cx).terminal.lock();
                 assert_ne!(terminal.history_size(), 0);

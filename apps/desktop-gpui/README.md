@@ -109,11 +109,18 @@ browser. **Report a Bug…** opens a new GitHub issue for you to fill in.
   If input cannot be queued, the session closes and reports the error.
   Option-key text uses the native macOS keyboard layout.
 - Browse scrollback with the mouse wheel or trackpad, drag the scrollbar, or
-  click its track to jump. The thumb at the bottom marks live output.
+  click its track to jump. The thumb overlays the right edge of the terminal
+  when scrollback is available. The bottom position marks live output.
   Alternate-screen applications receive arrow sequences for wheel scrolling
   when alternate scrolling (DEC mode 1007) is enabled. Pointer selection is local.
-- Resize the window to update both the emulator and remote PTY using measured
-  monospace cell widths. There is no fixed 80-column preview.
+- Drag a terminal tab to the left, right, top or bottom edge of another visible
+  terminal to split the view. Drag the divider to adjust the panes. Each shell
+  keeps its session and receives its own updated PTY dimensions. Click a pane
+  to direct keyboard input to that shell. During a divider drag, a blurred
+  preview fades in and follows the pane sizes while the shells continue receiving
+  output. On release, live rendering resumes at the final size and the preview
+  fades out. The transitions respect reduced-motion preferences. Closing one
+  pane expands its neighbor.
 - Cmd-N opens **New Connection…**. A successful connection opens a new terminal
   tab. Cancelling or retrying a failed connection keeps your existing tabs open.
 - The tab close button asks for confirmation on live sessions. An orderly remote

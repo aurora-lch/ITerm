@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::{
-    Action, AnyElement,
+    Action, AnyElement, KeyDownEvent,
     assets::IconName,
     component::{
         Icon, Placement, Selectable, Sizable,
@@ -48,7 +48,7 @@ pub(super) struct SessionTab {
     pub(super) id: u64,
     pub(super) name: String,
     pub(super) view: TabView,
-    pub(super) _subscription: Subscription,
+    pub(super) _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Default)]
@@ -79,6 +79,7 @@ impl Group {
 
 impl Desktop {
     pub(super) fn show(&mut self, area: Option<Area>, window: &mut Window, cx: &mut Context<Self>) {
+        self.split.end_resize(window, cx);
         self.area = area;
         if let Some(area) = area {
             let group = &self.groups[area as usize];
@@ -138,17 +139,25 @@ impl Desktop {
         let Some(index) = group.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        let neighbour = if area == Area::Terminal {
+            self.split.end_resize(window, cx);
+            self.split.remove(id)
+        } else {
+            None
+        };
         let removed = group.tabs.remove(index);
         if let TabView::Files(files) = removed.view {
             files.update(cx, |files, _| files.cancel_pending());
         }
         let removing_active = group.selected == Some(id);
         if removing_active {
-            group.selected = group
-                .tabs
-                .get(index)
-                .or_else(|| group.tabs.last())
-                .map(|tab| tab.id);
+            group.selected = neighbour.or_else(|| {
+                group
+                    .tabs
+                    .get(index)
+                    .or_else(|| group.tabs.last())
+                    .map(|tab| tab.id)
+            });
         }
         if group.tabs.is_empty() {
             self.open_picker(area, window, cx);
@@ -261,7 +270,7 @@ impl Desktop {
         false
     }
 
-    fn render_group(&self, area: Area, cx: &mut Context<Self>) -> AnyElement {
+    fn render_group(&self, area: Area, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let group = &self.groups[area as usize];
         let mut bar = TabBar::new(match area {
             Area::Terminal => "terminal-tabs",
@@ -305,14 +314,18 @@ impl Desktop {
                 .child(close);
             bar = bar.child(
                 Tab::new()
+                    .cursor_pointer()
                     .label(tab.name.clone())
                     .aria_label(label)
-                    .suffix(suffix),
+                    .suffix(suffix)
+                    .when(area == Area::Terminal, |tab_element| {
+                        super::split::draggable_tab(tab_element, id, &tab.name, cx)
+                    }),
             );
         }
         if group.picker.is_some() {
             targets.push(None);
-            bar = bar.child(Tab::new().label(tr("picker-title")));
+            bar = bar.child(Tab::new().cursor_pointer().label(tr("picker-title")));
         }
         let selected = targets
             .iter()
@@ -328,6 +341,7 @@ impl Desktop {
             .selected_index(selected)
             .on_click(cx.listener(move |desktop, index: &usize, window, cx| {
                 if let Some(&target) = targets.get(*index) {
+                    desktop.split.end_resize(window, cx);
                     let group = &mut desktop.groups[area as usize];
                     group.show_picker = target.is_none();
                     if target.is_some() {
@@ -349,12 +363,18 @@ impl Desktop {
                         desktop.open_picker(area, window, cx)
                     })),
             );
-        let content = group.active().map(|tab| tab.view.element()).or_else(|| {
-            group
-                .picker
-                .as_ref()
-                .map(|(view, _)| view.clone().into_any_element())
-        });
+        let content = group
+            .active()
+            .map(|tab| match area {
+                Area::Terminal => self.split.render(tab.id, &group.tabs, window, cx),
+                Area::Files => tab.view.element(),
+            })
+            .or_else(|| {
+                group
+                    .picker
+                    .as_ref()
+                    .map(|(view, _)| view.clone().into_any_element())
+            });
         div()
             .flex()
             .flex_col()
@@ -366,7 +386,7 @@ impl Desktop {
 }
 
 impl Render for Desktop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = |id: &'static str,
                    label: String,
                    icon: Icon,
@@ -417,7 +437,7 @@ impl Render for Desktop {
                 &ShowSettings,
             ));
         let content = match self.area {
-            Some(area) => self.render_group(area, cx),
+            Some(area) => self.render_group(area, window, cx),
             None => self.settings.clone().into_any_element(),
         };
         div()
@@ -428,6 +448,12 @@ impl Render for Desktop {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .key_context("SshWorkspace")
+            .capture_key_down(cx.listener(|desktop, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && desktop.split.cancel_drag(window, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &NewConnection, window, cx| this.open_connection(window, cx)),
             )

@@ -1,3 +1,5 @@
+mod resize_preview;
+mod split;
 mod tabs;
 #[cfg(test)]
 mod tests;
@@ -5,8 +7,8 @@ mod tests;
 use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui_kit::{
-    App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, PromptButton, PromptLevel,
-    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    App, Context, Entity, Focusable, KeyBinding, Menu, MenuItem, OperatingSystem, PromptButton,
+    PromptLevel, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
     component::{ActiveTheme, Theme, WindowExt},
     div,
     prelude::*,
@@ -15,6 +17,7 @@ use gpui_kit::{
 use iterm_core::session::SessionManager;
 use tokio::runtime::{Builder, Handle};
 
+use split::SplitLayout;
 use tabs::{Area, Group, SessionTab, TabView};
 
 use crate::{
@@ -206,6 +209,7 @@ struct Desktop {
     manager: SessionManager,
     connections: Result<ConnectionStore, String>,
     groups: [Group; 2],
+    split: SplitLayout,
     area: Option<Area>,
     settings: Entity<SettingsPage>,
     pending: HashMap<u64, Pending>,
@@ -238,6 +242,14 @@ impl Desktop {
         window
             .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
             .detach();
+        cx.observe_window_activation(window, |desktop, window, cx| {
+            if !window.is_window_active() {
+                desktop.split.cancel_drag(window, cx);
+                desktop.split.end_resize(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let desktop = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             desktop
@@ -251,6 +263,7 @@ impl Desktop {
             manager,
             connections,
             groups: Default::default(),
+            split: SplitLayout::default(),
             area: Some(Area::Terminal),
             settings: cx.new(SettingsPage::new),
             pending: HashMap::new(),
@@ -265,6 +278,7 @@ impl Desktop {
     }
 
     fn open_picker(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
+        self.split.end_resize(window, cx);
         let group = &mut self.groups[area as usize];
         if let Some((picker, _)) = &group.picker {
             picker.update(cx, |picker, cx| {
@@ -338,13 +352,28 @@ impl Desktop {
                                 setup: Setup::Terminal(term, sub),
                             }) = desktop.pending.remove(&id)
                             {
+                                let focus = cx.on_focus(
+                                    &term.focus_handle(cx),
+                                    window,
+                                    move |desktop, window, cx| {
+                                        let group = &mut desktop.groups[Area::Terminal as usize];
+                                        if desktop.area == Some(Area::Terminal)
+                                            && !group.show_picker
+                                            && group.selected != Some(id)
+                                        {
+                                            group.selected = Some(id);
+                                            desktop.update_title(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                );
                                 desktop.ready(
                                     origin,
                                     SessionTab {
                                         id,
                                         name,
                                         view: TabView::Terminal(term),
-                                        _subscription: sub,
+                                        _subscriptions: vec![sub, focus],
                                     },
                                     window,
                                     cx,
@@ -386,7 +415,7 @@ impl Desktop {
                                                 id,
                                                 name: p.name,
                                                 view: TabView::Files(panel),
-                                                _subscription: sub,
+                                                _subscriptions: vec![sub],
                                             },
                                             window,
                                             cx,
@@ -472,6 +501,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.split.end_resize(window, cx);
         let area = origin.area();
         if origin == Origin::Dialog {
             self.dismiss_connection(window, cx);
@@ -528,6 +558,7 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return;
         }
+        self.split.end_resize(window, cx);
         let form = cx.new(|cx| ConnectionDialog::new(self.connections.clone(), window, cx));
         self._form_subscription = Some(cx.subscribe_in(
             &form,
