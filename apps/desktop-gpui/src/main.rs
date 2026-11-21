@@ -6,6 +6,7 @@ mod files_window;
 mod i18n;
 mod input;
 mod saved_connections;
+mod scroll_area;
 mod session;
 mod terminal_output;
 mod terminal_preview;

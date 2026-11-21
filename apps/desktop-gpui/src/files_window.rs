@@ -21,7 +21,10 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::{
     files_backend::{FilesBackend, RemoteEntry},
     i18n::{tr, tr_args, tr_count},
+    scroll_area::with_vertical_scrollbar,
 };
+
+const ENTRY_ROW_HEIGHT: f32 = 32.;
 
 enum Operation {
     Picker,
@@ -119,6 +122,20 @@ impl FilesWindow {
         self.connected() && self.operation.is_none() && !self.confirming_close
     }
 
+    fn parent_directory(&self) -> Option<&str> {
+        let path = self.directory.as_deref()?.trim_end_matches('/');
+        let (parent, _) = path.rsplit_once('/')?;
+        Some(if parent.is_empty() { "/" } else { parent })
+    }
+
+    fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ready()
+            && let Some(parent) = self.parent_directory()
+        {
+            self.list(parent.to_owned(), None, window, cx);
+        }
+    }
+
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_close(window, cx) {
             window.remove_window();
@@ -209,8 +226,8 @@ impl FilesWindow {
             move |this, result, window, cx| {
                 match result {
                     Ok((directory, entries)) => {
-                        if this.directory.as_ref() != Some(&directory) && !entries.is_empty() {
-                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        if this.directory.as_ref() != Some(&directory) {
+                            this.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
                         }
                         this.directory = Some(directory);
                         this.entries = entries;
@@ -515,10 +532,7 @@ fn entry_columns(name: Div, size: String, modified: String, permissions: impl In
 impl Render for FilesWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.ready();
-        let parent = self.directory.as_deref().and_then(|path| {
-            let (parent, _) = path.trim_end_matches('/').rsplit_once('/')?;
-            Some(if parent.is_empty() { "/" } else { parent }.to_owned())
-        });
+        let has_parent = self.parent_directory().is_some();
         let navigation = div()
             .flex()
             .items_center()
@@ -528,12 +542,8 @@ impl Render for FilesWindow {
                     .small()
                     .icon(IconName::ArrowUp)
                     .label(tr("files-up"))
-                    .disabled(!ready || parent.is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(parent) = &parent {
-                            this.list(parent.clone(), None, window, cx);
-                        }
-                    })),
+                    .disabled(!ready || !has_parent)
+                    .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
             )
             .child(
                 div().flex_1().min_w_0().child(
@@ -577,13 +587,46 @@ impl Render for FilesWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             );
 
+        let first_entry = usize::from(has_parent);
+        let show_empty = self.directory.is_some() && self.entries.is_empty();
         let entries = uniform_list(
             "remote-entries",
-            self.entries.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            first_entry + self.entries.len() + usize::from(show_empty),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
-                    .map(|index| {
-                        let entry = &this.entries[index];
+                    .map(|row_index| {
+                        let row = div()
+                            .w_full()
+                            .h(px(ENTRY_ROW_HEIGHT))
+                            .px_2()
+                            .flex()
+                            .items_center();
+                        let Some(index) = row_index.checked_sub(first_entry) else {
+                            let label = tr("files-parent-directory");
+                            return row
+                                .id("files-parent-row")
+                                .aria_label(label.clone())
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::ArrowUp)
+                                        .small()
+                                        .text_color(cx.theme().link),
+                                )
+                                .child(label)
+                                .when(this.ready(), |row| {
+                                    let hover = cx.theme().list_hover;
+                                    row.cursor_pointer().hover(|row| row.bg(hover)).on_click(
+                                        cx.listener(|this, _, window, cx| this.go_up(window, cx)),
+                                    )
+                                })
+                                .test_support();
+                        };
+                        let Some(entry) = this.entries.get(index) else {
+                            return row
+                                .id("files-empty-row")
+                                .child(tr("files-empty"))
+                                .test_support();
+                        };
                         let (icon, kind, tint) = if entry.is_dir {
                             (IconName::Folder, "files-kind-folder", cx.theme().link)
                         } else if entry.is_file {
@@ -620,14 +663,8 @@ impl Render for FilesWindow {
                         let permissions = entry.permissions.map(format_permissions);
                         let active = this.ready() && (entry.is_dir || entry.is_file);
                         let hover = cx.theme().list_hover;
-                        div()
-                            .id(("entry", index))
+                        row.id(("entry", index))
                             .aria_label(format!("{} {}", tr(kind), entry.name))
-                            .w_full()
-                            .h(px(32.))
-                            .px_2()
-                            .flex()
-                            .items_center()
                             .when(this.selected == Some(index), |row| {
                                 row.bg(cx.theme().list_active)
                             })
@@ -704,11 +741,7 @@ impl Render for FilesWindow {
                     ))
                     .test_support(),
             )
-            .when(
-                self.directory.is_some() && self.entries.is_empty(),
-                |view| view.child(tr("files-empty")),
-            )
-            .child(entries)
+            .child(with_vertical_scrollbar("files-scrollbar", &self.scroll, entries).flex_1())
             .when(!self.status.is_empty(), |view| {
                 view.child(div().flex_shrink_0().child(self.status.clone()))
             })
@@ -916,6 +949,91 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn parent_row_is_first_even_in_an_empty_child_directory(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("files-parent-row").is_none());
+            })
+            .unwrap();
+        server.files.lock().unwrap().remove("/nested/inside.bin");
+        click(handle, ("entry", 0_usize), cx);
+        wait_for_directory("/nested", &view, &runtime, cx);
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.find("files-parent-row").bounds().top()
+                        < window.find("files-empty-row").bounds().top()
+                );
+            })
+            .unwrap();
+        click(handle, "files-parent-row", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        assert_eq!(
+            cx.update(|cx| view.read(cx).path_input.read(cx).value().to_string()),
+            "/"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dragging_the_file_scrollbar_reaches_the_last_entry(cx: &mut TestAppContext) {
+        use gpui_kit::component::scroll::ScrollbarHandle;
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (_server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        // Load the view directly to exercise large-directory rendering independently of network I/O.
+        cx.update(|cx| {
+            view.update(cx, |panel, cx| {
+                panel.entries = (0..10_000)
+                    .map(|i| {
+                        let name = format!("file-{i:05}");
+                        RemoteEntry {
+                            path: format!("/{name}"),
+                            name,
+                            is_file: true,
+                            is_dir: false,
+                            size: Some(0),
+                            modified: None,
+                            permissions: Some(0o100644),
+                        }
+                    })
+                    .collect();
+                cx.notify();
+            })
+        });
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let panel = view.read(cx);
+                let bounds = panel.scroll.viewport_bounds();
+                let last = ("entry", panel.entries.len() - 1);
+                assert!(window.try_find(last).is_none());
+                let max_visible =
+                    (f32::from(bounds.size.height) / ENTRY_ROW_HEIGHT).ceil() as usize + 1;
+                assert!(window.find_all("entry-name").len() <= max_visible);
+                let x = bounds.right() - px(8.);
+                window.drag(
+                    gpui_kit::point(x, bounds.top() + px(12.)),
+                    gpui_kit::point(x, bounds.bottom() - px(1.)),
+                    cx,
+                );
+                window.render_frame(cx);
+                let scroll = &view.read(cx).scroll;
+                assert!(
+                    window.try_find(last).is_some_and(|row| row.visible()),
+                    "viewport {bounds:?}, content {:?}, offset {:?}",
+                    scroll.content_size(),
+                    scroll.offset()
+                );
+                assert!(window.find_all("entry-name").len() <= max_visible);
+                assert!(view.read(cx).selected.is_none());
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]
