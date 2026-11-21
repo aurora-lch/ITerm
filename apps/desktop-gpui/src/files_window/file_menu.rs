@@ -27,14 +27,14 @@ impl FileMenu {
     fn render(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let motion = &cx.theme().motion;
         let surface = div().child(self.popup.clone());
-        let surface = if motion.duration_fast.is_zero() || cx.reduce_motion() {
+        let surface = if motion.duration_normal.is_zero() || cx.reduce_motion() {
             surface.into_any_element()
         } else {
             let ease = motion.easing_enter.clone();
             surface
                 .with_animation(
                     ("file-menu-entrance", self.popup.entity_id()),
-                    Animation::new(motion.duration_fast).with_easing(move |t| ease.sample(t)),
+                    Animation::new(motion.duration_normal).with_easing(move |t| ease.sample(t)),
                     |surface, opacity| surface.opacity(opacity),
                 )
                 .into_any_element()

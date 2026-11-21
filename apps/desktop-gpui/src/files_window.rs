@@ -4,10 +4,11 @@ mod file_menu;
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, InteractiveText, MouseButton,
-    PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy, SharedString, StyledText,
-    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
+    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, InteractiveText,
+    MouseButton, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy, SharedString,
+    StyledText, Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
     assets::IconName,
+    base::motion::{Interpolate, Transition, TransitionState},
     component::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
@@ -528,6 +529,31 @@ fn format_permissions(mode: u32) -> String {
     result
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct RowHighlight(Hsla);
+
+impl Interpolate for RowHighlight {
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        if self == target || progress <= 0. {
+            return *self;
+        }
+        if progress >= 1. {
+            return *target;
+        }
+        // Crossfade in RGB, weighting each endpoint by its visible contribution.
+        let target_alpha = target.0.a * progress;
+        let alpha = self.0.a * (1. - progress) + target_alpha;
+        if target_alpha == 0. {
+            return Self(self.0.alpha(alpha));
+        }
+        Self(
+            self.0
+                .blend(target.0.alpha(target_alpha / alpha))
+                .alpha(alpha),
+        )
+    }
+}
+
 fn file_row(
     id: ElementId,
     selected: bool,
@@ -535,8 +561,6 @@ fn file_row(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Stateful<Div> {
-    use gpui_kit::base::motion::{Transition, TransitionState};
-
     // Key the feedback by the remote path so a recycled row never inherits another item's color.
     let state = window.use_keyed_state(id.clone(), cx, |_, _| (false, TransitionState::default()));
     let (hovered, transition) = state.read(cx).clone();
@@ -549,8 +573,10 @@ fn file_row(
         theme.list_hover.opacity(0.)
     };
     let policy =
-        Transition::new(theme.motion.duration_fast).easing(theme.motion.easing_move.clone());
-    let color = transition.sample(target, policy, window, cx).value;
+        Transition::new(theme.motion.duration_slow).easing(theme.motion.easing_move.clone());
+    let RowHighlight(color) = transition
+        .sample(RowHighlight(target), policy, window, cx)
+        .value;
     let inset = window.rem_size() * 0.375;
     div()
         .id(id)

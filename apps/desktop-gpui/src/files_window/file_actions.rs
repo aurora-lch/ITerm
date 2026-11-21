@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use gpui_kit::{
     Action, App, KeyBinding, OperatingSystem, WeakEntity,
-    base::actions::{Cancel, Confirm, SelectDown, SelectUp},
+    base::actions::{Confirm, SelectDown, SelectUp},
     component::{
         WindowExt,
         button::ButtonVariants,
@@ -259,65 +259,30 @@ impl FilesWindow {
     }
 
     fn confirm_delete(&mut self, entry: RemoteEntry, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = cx.weak_entity();
-        let cancel = cx.focus_handle();
-        let first_frame = Cell::new(true);
         self.operation = Some(Operation::Picker);
-        window.open_alert_dialog(cx, move |alert, window, cx| {
-            if first_frame.replace(false) {
-                cancel.focus(window, cx);
-            }
-            let panel_for_delete = panel.clone();
-            let panel_for_cancel = panel.clone();
-            let entry = entry.clone();
-            alert
-                .centered()
-                .title(Label::new(tr_args(
-                    "files-action-confirm-delete",
-                    &[("name", &entry.name)],
-                )))
-                .description(
-                    Label::new(tr("files-action-delete-detail"))
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().trigger(|button| {
-                            // The dialog maps Enter to Confirm, even when Cancel has focus.
-                            div()
-                                .on_action(|_: &Confirm, window, cx| {
-                                    window.dispatch_action(Box::new(Cancel), cx);
-                                })
-                                .child(
-                                    button
-                                        .track_focus(&cancel)
-                                        .label(tr("files-action-cancel"))
-                                        .accessibility_label(tr("files-action-cancel")),
-                                )
-                        }))
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("file-confirm-delete")
-                                    .danger()
-                                    .label(tr("files-action-delete")),
-                            ),
-                        ),
-                )
-                .on_cancel(move |_, _, cx| {
-                    let _ = panel_for_cancel.update(cx, |this, cx| {
-                        this.operation = None;
-                        cx.notify();
-                    });
-                    true
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &tr_args("files-action-confirm-delete", &[("name", &entry.name)]),
+            Some(&tr("files-action-delete-detail")),
+            &[
+                PromptButton::cancel(tr("files-action-cancel")),
+                PromptButton::new(tr("files-action-delete")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = matches!(answer.await, Ok(1));
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    this.operation = None;
+                    if confirmed {
+                        this.mutate(Mutation::Delete(entry), window, cx);
+                    }
+                    cx.notify();
                 })
-                .on_ok(move |_, window, cx| {
-                    let _ = panel_for_delete.update(cx, |this, cx| {
-                        this.operation = None;
-                        this.mutate(Mutation::Delete(entry.clone()), window, cx);
-                    });
-                    true
-                })
-        });
+            });
+        })
+        .detach();
         cx.notify();
     }
 
