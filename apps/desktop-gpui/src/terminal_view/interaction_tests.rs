@@ -35,7 +35,7 @@ fn open_terminal(
 }
 
 #[gpui_kit::test]
-fn remote_files_reuses_its_window_and_closes_independently(cx: &mut TestAppContext) {
+fn remote_files_switches_in_place_and_reuses_its_panel(cx: &mut TestAppContext) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -50,24 +50,16 @@ fn remote_files_reuses_its_window_and_closes_independently(cx: &mut TestAppConte
             window.click("remote-files", cx);
         })
         .unwrap();
-    let first = cx.update(|cx| terminal.read(cx).files_window.unwrap());
+    let first = cx.update(|cx| terminal.read(cx).files_panel.clone().unwrap());
     handle
         .update(cx, |_, window, cx| {
-            window.activate_window();
+            assert!(terminal.read(cx).showing_files);
+            window.render_frame(cx);
+            window.click("ssh-view", cx);
+            assert!(!terminal.read(cx).showing_files);
             window.render_frame(cx);
             window.click("remote-files", cx);
-        })
-        .unwrap();
-    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
-    assert_eq!(
-        cx.update(|cx| terminal.read(cx).files_window.unwrap()),
-        first
-    );
-    first
-        .update(cx, |_, window, cx| {
-            window.activate_window();
-            window.render_frame(cx);
-            window.press("cmd-w", cx);
+            assert_eq!(terminal.read(cx).files_panel.as_ref(), Some(&first));
         })
         .unwrap();
     assert_eq!(cx.update(|cx| cx.windows().len()), 1);
