@@ -28,6 +28,8 @@ pub(crate) fn init_app(cx: &mut App) {
     let locale = component_locale();
     gpui_kit::component::set_locale(locale);
     gpui_kit::base::LayoutDirection::from_locale(locale).set_global(cx);
+    // Root layers paint in registration order, behind the kit's modal surfaces.
+    crate::dialog_backdrop::init(cx);
     gpui_kit::init(cx);
     FilesWindow::bind_keys(cx);
     let (terminal_key, files_key, settings_key) = if cx.platform_info().os == OperatingSystem::Mac {

@@ -4,7 +4,6 @@ use gpui_kit::{
         ActiveTheme, Disableable, IndexPath,
         button::ButtonVariants,
         checkbox::Checkbox,
-        dialog::DialogFooter,
         form::{Field, Form},
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement,
@@ -444,24 +443,23 @@ impl ConnectionDialog {
                         });
                     })
             };
-            return div().child(
-                DialogFooter::new()
-                    .child(choice(
-                        "reject-key",
-                        tr("connection-reject"),
-                        HostKeyDecision::Reject,
-                    ))
-                    .child(choice(
-                        "accept-once",
-                        tr("connection-accept-once"),
-                        HostKeyDecision::AcceptOnce,
-                    ))
-                    .child(choice(
-                        "save-key",
-                        tr("connection-accept-save"),
-                        HostKeyDecision::AcceptAndStore,
-                    )),
-            );
+            return div().child(crate::ui::dialog_footer([
+                choice(
+                    "reject-key",
+                    tr("connection-reject"),
+                    HostKeyDecision::Reject,
+                ),
+                choice(
+                    "accept-once",
+                    tr("connection-accept-once"),
+                    HostKeyDecision::AcceptOnce,
+                ),
+                choice(
+                    "save-key",
+                    tr("connection-accept-save"),
+                    HostKeyDecision::AcceptAndStore,
+                ),
+            ]));
         }
         let busy = dialog.busy || dialog.preparing_connection.is_some();
         let connect_label = if dialog.busy {
@@ -491,25 +489,20 @@ impl ConnectionDialog {
                     ),
                 )
             })
-            .child(
-                DialogFooter::new()
-                    .child(
-                        crate::ui::button("cancel-connection", true)
-                            .label(tr("connection-cancel"))
-                            .ghost()
-                            .on_click(move |_, _, cx| {
-                                cancel.update(cx, |_, cx| cx.emit(DialogEvent::Cancel));
-                            }),
-                    )
-                    .child(
-                        crate::ui::button("connect-ssh", !busy)
-                            .label(connect_label)
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                connect.update(cx, |this, cx| this.submit(window, cx));
-                            }),
-                    ),
-            )
+            .child(crate::ui::dialog_footer([
+                crate::ui::button("cancel-connection", true)
+                    .label(tr("connection-cancel"))
+                    .ghost()
+                    .on_click(move |_, _, cx| {
+                        cancel.update(cx, |_, cx| cx.emit(DialogEvent::Cancel));
+                    }),
+                crate::ui::button("connect-ssh", !busy)
+                    .label(connect_label)
+                    .primary()
+                    .on_click(move |_, window, cx| {
+                        connect.update(cx, |this, cx| this.submit(window, cx));
+                    }),
+            ]))
     }
 }
 

@@ -382,6 +382,54 @@ fn context_menu_disables_copy_when_only_trailing_empty_cells_are_selected(cx: &m
 }
 
 #[gpui_kit::test]
+fn terminal_context_menu_fades_in_with_copy_and_paste_icons(cx: &mut TestAppContext) {
+    let runtime = Runtime::new().unwrap();
+    let (handle, view) = open_terminal(&runtime, None, OUTPUT, cx);
+    let icons = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
+    cx.update(|cx| {
+        cx.set_reduce_motion(false);
+        let icons = icons.clone();
+        gpui_kit::component::set_icon_resolver(cx, move |path, _| {
+            icons.borrow_mut().insert(path.to_owned());
+            None
+        });
+    });
+    handle
+        .update(cx, |_, window, cx| {
+            right_click(cell_position(view.read(cx), 4.5, 3), window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let opacity = |cx: &mut TestAppContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let bounds = window
+                    .find("popup-menu")
+                    .bounds()
+                    .scale(window.scale_factor());
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.bounds == bounds)
+                    .filter_map(|quad| quad.background.as_solid().map(|color| color.a))
+                    .fold(0.0_f32, f32::max)
+            })
+            .unwrap()
+    };
+    let start = opacity(cx);
+    let duration = cx.update(|cx| cx.theme().motion.duration_normal);
+    cx.executor().advance_clock(duration / 2);
+    let midway = opacity(cx);
+    assert!(start < midway && midway < 1.);
+    cx.executor().advance_clock(duration);
+    assert_eq!(opacity(cx), 1.);
+    let icons = icons.borrow();
+    assert!(icons.contains("icons/copy.svg"));
+    assert!(icons.contains("icons/clipboard-paste.svg"));
+}
+
+#[gpui_kit::test]
 fn context_menu_copies_disconnected_output_and_disables_paste(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
     let (handle, view) = open_terminal(&runtime, None, OUTPUT, cx);

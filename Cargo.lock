@@ -1687,6 +1687,8 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "gpui-kit",
+ "gpui-pre-platform",
+ "image",
  "rand 0.10.4",
  "russh",
  "russh-sftp",

@@ -29,6 +29,7 @@ use crate::{
     files_backend::{FilesBackend, RemoteEntry},
     i18n::{tr, tr_args, tr_count},
     scroll_area::with_vertical_scrollbar,
+    ui::ContextPopup,
 };
 
 enum Operation {
@@ -68,7 +69,7 @@ pub struct FilesWindow {
     selected_row: Option<usize>,
     list_focus: FocusHandle,
     clipboard: Option<file_actions::RemoteClipboard>,
-    file_menu: Option<file_menu::FileMenu>,
+    file_menu: Option<ContextPopup>,
     scroll: UniformListScrollHandle,
     operation: Option<Operation>,
     confirming_close: bool,
@@ -934,7 +935,7 @@ impl Render for FilesWindow {
                     .test_support(),
             )
             .child(self.file_menu_surface(surface, window, cx))
-            .children(self.file_menu_overlay(window, cx))
+            .children(ContextPopup::overlay(&mut self.file_menu, window, cx))
             .when(!self.status.is_empty(), |view| {
                 view.child(
                     div()
