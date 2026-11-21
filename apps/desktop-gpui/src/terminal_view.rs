@@ -5,17 +5,17 @@ mod pointer;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task,
-    UTF16Selection, Window, WindowBounds, WindowOptions,
+    UTF16Selection, Window,
     component::{
-        ActiveTheme,
+        ActiveTheme, Placement, Selectable,
         button::{Button, ButtonVariants},
         menu::ContextMenuExt,
     },
     div, point,
     prelude::*,
-    px, rgb, size,
+    px, rgb, size, svg,
 };
 use iterm_core::ssh::{TerminalEvent, TerminalSize as RemoteSize};
 use terminal_alacritty::{Scroll, TermMode, TerminalSize};
@@ -40,14 +40,16 @@ pub enum Notice {
     Ended,
 }
 
+const SIDEBAR_WIDTH: f32 = 52.;
+
 pub struct TerminalView {
     runtime: Handle,
     pub focus: FocusHandle,
     terminal: SharedTerminal,
     session: Option<Session>,
     files: Option<FilesBackend>,
-    files_window: Option<AnyWindowHandle>,
-    files_error: Option<String>,
+    pub(crate) files_panel: Option<Entity<FilesWindow>>,
+    showing_files: bool,
     _reader: Option<Task<()>>,
     _redraw_reader: Option<Task<()>>,
     pub connecting: bool,
@@ -76,8 +78,8 @@ impl TerminalView {
             }),
             session: None,
             files: None,
-            files_window: None,
-            files_error: None,
+            files_panel: None,
+            showing_files: false,
             _reader: None,
             _redraw_reader: None,
             connecting: false,
@@ -162,8 +164,7 @@ impl TerminalView {
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.finish_drag();
         self.files = None;
-        self.files_window = None;
-        self.files_error = None;
+        self.files_panel = None;
         self._reader = None;
         self._redraw_reader = None;
         self.session = None;
@@ -172,33 +173,6 @@ impl TerminalView {
         self.composition.clear();
         self.composition_selection = 0..0;
         self.status = "Disconnected".into();
-        cx.notify();
-    }
-
-    fn open_files(&mut self, cx: &mut Context<Self>) {
-        let Some(files) = self.files.clone().filter(|_| self.connected) else {
-            return;
-        };
-        if let Some(handle) = self.files_window
-            && handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        {
-            return;
-        }
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(720.), px(540.)), cx)),
-            ..Default::default()
-        };
-        match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| FilesWindow::new(files, window, cx))
-        }) {
-            Ok((handle, _)) => {
-                self.files_window = Some(handle);
-                self.files_error = None;
-            }
-            Err(error) => self.files_error = Some(error.to_string()),
-        }
         cx.notify();
     }
 
@@ -216,6 +190,9 @@ impl TerminalView {
         match event {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready(files) => {
+                if self.showing_files {
+                    self.files_panel = Some(cx.new(|cx| FilesWindow::new(files.clone(), window, cx)));
+                }
                 self.files = Some(files);
                 self.connecting = false;
                 self.connected = true;
@@ -444,8 +421,8 @@ impl TerminalView {
     }
 }
 
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl TerminalView {
+    fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let family = cx.theme().mono_font_family.clone();
         let font_id = window
             .text_system()
@@ -576,22 +553,6 @@ impl Render for TerminalView {
                     .child(terminal_area)
                     .child(scrollbar),
             )
-            .when(self.connected && self.files.is_some(), |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("remote-files")
-                                .label("Remote Files")
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| this.open_files(cx))),
-                        )
-                        .children(self.files_error.clone()),
-                )
-            })
             .when(!self.connected && !self.connecting, |view| {
                 view.child(
                     div()
@@ -614,6 +575,92 @@ impl Render for TerminalView {
                         ),
                 )
             })
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon_color = cx.theme().foreground;
+        let button = |id: &'static str, label: &'static str, bytes: &[u8], selected| {
+            Button::new(id)
+                .ghost()
+                .size(px(40.))
+                .px_0()
+                .child(svg().data(bytes).size(px(20.)).text_color(icon_color))
+                .selected(selected)
+                .accessibility_label(label)
+                .tooltip(label)
+                .tooltip_placement(Placement::Right)
+        };
+        let sidebar = div()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt_2()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                button(
+                    "ssh-view",
+                    "SSH Terminal",
+                    include_bytes!("../assets/icons/ssh.svg"),
+                    !self.showing_files,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.showing_files = false;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "remote-files",
+                    "SFTP Files",
+                    include_bytes!("../assets/icons/sftp.svg"),
+                    self.showing_files,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.finish_drag();
+                    window.blur(cx);
+                    this.showing_files = true;
+                    if this.files_panel.is_none() && let Some(backend) = this.files.clone() {
+                        this.files_panel = Some(cx.new(|cx| FilesWindow::new(backend, window, cx)));
+                    }
+                    cx.notify();
+                })),
+            );
+        let content = if !self.showing_files {
+            self.render_terminal(window, cx).into_any_element()
+        } else if let Some(panel) = &self.files_panel {
+            panel.clone().into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child("Connect to SSH to browse remote files.")
+                .child(
+                    Button::new("files-connect")
+                        .label("Connect to SSH")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(NewConnection), cx);
+                        }),
+                )
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .flex()
+            .child(sidebar)
+            .child(div().flex_1().min_w_0().h_full().child(content))
     }
 }
 
@@ -892,7 +939,7 @@ mod tests {
                 window.render_frame(cx);
                 window.dispatch_event(
                     gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
-                        position: point(px(10.), px(10.)),
+                        position: view.read(cx).bounds.origin + point(px(10.), px(10.)),
                         delta: ScrollDelta::Lines(point(0., 2.)),
                         ..Default::default()
                     }),
@@ -1056,7 +1103,7 @@ mod tests {
                 let view = view.read(cx);
                 assert_eq!(view.bounds.size.height, window.viewport_size().height);
                 assert_eq!(
-                    view.bounds.size.width + px(terminal_scrollbar::GUTTER_WIDTH),
+                    view.bounds.size.width + px(terminal_scrollbar::GUTTER_WIDTH) + px(SIDEBAR_WIDTH),
                     window.viewport_size().width
                 );
                 assert_eq!(

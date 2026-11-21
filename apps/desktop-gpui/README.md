@@ -33,7 +33,7 @@ trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
 ## Remote files
 
-After connecting, click **Remote Files** to open a separate window on the same SSH connection. Open a directory to browse it, or use **Up** to return to its parent. **Upload** picks a local file for the current directory. Select a remote file and choose **Download** to pick its destination. Both operations preserve existing destination files. Closing the file window during a transfer lets you keep waiting or cancel the transfer. Cancellation may leave a partial destination.
+Use the left sidebar to switch between **SSH Terminal** and **SFTP Files**. Both views share the SSH connection. Switching views preserves the terminal output, current directory, and any running file transfer. Open a directory to browse it, or use **Up** to return to its parent. **Upload** picks a local file for the current directory. Select a remote file and choose **Download** to pick its destination. Both operations preserve existing destination files. Closing the main window during a transfer lets you keep waiting or cancel the transfer. Cancellation may leave a partial destination.
 
 ## Connect to SSH
 

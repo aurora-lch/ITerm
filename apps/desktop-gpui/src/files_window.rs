@@ -45,7 +45,6 @@ pub struct FilesWindow {
 
 impl FilesWindow {
     pub fn new(backend: FilesBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        window.set_window_title(&format!("Remote Files — {}", backend.host));
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             view.update(cx, |view, cx| view.can_close(window, cx))
@@ -473,6 +472,7 @@ impl Render for FilesWindow {
             .gap_2()
             .font_family(cx.theme().font_family.clone())
             .text_sm()
+            .child(format!("SFTP — {}", self.backend.host))
             .child(toolbar)
             .when_some(self.directory.clone(), |view, path| {
                 view.child(

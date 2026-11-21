@@ -36,10 +36,16 @@ pub(crate) fn init_app(cx: &mut App) {
         if let Some(window) = cx.active_window() {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |root, window, cx| {
-                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                        && let Ok(files) = root.read(cx).view().clone().downcast::<FilesWindow>()
-                    {
-                        files.update(cx, |files, cx| files.request_close(window, cx));
+                    let panel = root.downcast::<gpui_kit::base::Root>().ok().and_then(|root| {
+                        let view = root.read(cx).view().clone();
+                        if let Ok(desktop) = view.clone().downcast::<Desktop>() {
+                            desktop.read(cx).terminal.read(cx).files_panel.clone()
+                        } else {
+                            view.downcast::<FilesWindow>().ok()
+                        }
+                    });
+                    if let Some(panel) = panel {
+                        panel.update(cx, |files, cx| files.request_close(window, cx));
                     } else {
                         window.remove_window();
                     }
