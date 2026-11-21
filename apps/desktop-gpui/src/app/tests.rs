@@ -388,6 +388,20 @@ fn default_picker_and_new_tab_open_saved_profiles_in_the_current_area(cx: &mut T
     app.wait_for(cx, "second shell from tab bar", |desktop, _| {
         desktop.groups[Area::Terminal as usize].tabs.len() == 2
     });
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let tabs = &app.desktop.read(cx).groups[Area::Terminal as usize].tabs;
+            let last = tabs.last().unwrap();
+            let close = window.find(("close-session", last.id as usize)).bounds();
+            let add = window.find("new-tab").bounds();
+            let gap = add.left() - close.right();
+            assert!(
+                gap >= px(0.) && gap <= px(32.),
+                "gap after last tab: {gap:?}"
+            );
+        })
+        .unwrap();
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
 }
 
@@ -575,4 +589,33 @@ fn windows_help_menu_opens_from_the_workspace(cx: &mut TestAppContext) {
         cx.opened_url().as_deref(),
         Some("https://github.com/aurora-lch/ITerm/issues/new")
     );
+}
+
+#[gpui_kit::test]
+fn new_tab_scrolls_into_reach_after_overflowing_file_tabs(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let app = Fixture::new(cx);
+    cx.simulate_window_resize(app.window, size(px(640.), px(480.)));
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        ids.push(app.add(Area::Files, "Saved production connection", &server, cx));
+    }
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("new-tab").bounds().left() >= window.viewport_size().width);
+            window.scroll(
+                ("close-session", ids[0] as usize),
+                ScrollDelta::Pixels(point(px(-1800.), px(0.))),
+                cx,
+            );
+            window.render_frame(cx);
+            let add = window.find("new-tab").bounds();
+            let last = window.find(("close-session", ids[5] as usize)).bounds();
+            assert!(add.left() >= last.right() && add.right() <= window.viewport_size().width);
+            window.click("new-tab", cx);
+        })
+        .unwrap();
+    cx.update(|cx| assert!(app.desktop.read(cx).groups[Area::Files as usize].show_picker));
 }
