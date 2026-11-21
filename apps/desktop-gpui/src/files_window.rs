@@ -688,14 +688,20 @@ impl Render for FilesWindow {
         let ready = self.ready();
         let has_parent = self.parent_directory().is_some();
         let listing = matches!(self.operation, Some(Operation::Listing(_)));
+        let icon_button = |id: &'static str, icon, enabled| {
+            let label = tr(id);
+            crate::ui::button(id, enabled)
+                .ghost()
+                .icon(icon)
+                .accessibility_label(label.clone())
+                .tooltip(label)
+        };
         let navigation = div()
             .flex()
             .items_center()
             .gap_2()
             .child(
-                crate::ui::button("files-up", ready && has_parent)
-                    .icon(IconName::ArrowUp)
-                    .label(tr("files-up"))
+                icon_button("files-up", IconName::ArrowUp, ready && has_parent)
                     .on_click(cx.listener(|this, _, window, cx| this.open_row(None, window, cx))),
             )
             .child(
@@ -706,14 +712,6 @@ impl Render for FilesWindow {
                         .disabled(!ready),
                 ),
             );
-        let icon_button = |id: &'static str, icon, enabled| {
-            let label = tr(id);
-            crate::ui::button(id, enabled)
-                .ghost()
-                .icon(icon)
-                .accessibility_label(label.clone())
-                .tooltip(label)
-        };
         let toolbar = div()
             .flex()
             .items_center()
@@ -1091,7 +1089,7 @@ mod tests {
             handle
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
-                    for id in ["files-refresh", "files-upload", "files-download"] {
+                    for id in ["files-up", "files-refresh", "files-upload", "files-download"] {
                         let button = window.find(id);
                         assert_eq!(button.label(), Some(tr(id).as_str()));
                         let size = button.bounds().size;
