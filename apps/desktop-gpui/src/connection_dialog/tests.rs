@@ -1,8 +1,6 @@
 use super::*;
 use gpui_kit::{
-    AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions,
-    component::WindowExt,
-    px, size,
+    AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions, px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use iterm_core::ssh::Authentication;
@@ -31,9 +29,8 @@ fn open_dialog(
         .update(cx, |_, window, cx| {
             let form = cx.new(|cx| ConnectionDialog::new(store, window, cx));
             let view = form.clone();
-            window.open_dialog(cx, move |dialog, _, cx| {
+            crate::ui::open_dialog(window, cx, "Connect to SSH", move |dialog, _, cx| {
                 dialog
-                    .title("Connect to SSH")
                     .centered()
                     .width(px(480.))
                     .child(view.clone())
@@ -56,6 +53,56 @@ fn test_profile(name: &str, host: &str, remember_password: bool) -> SavedConnect
         fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
         remember_password,
     }
+}
+
+#[gpui_kit::test]
+fn dialog_fades_in_place_on_open_and_close(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (handle, _) = open_dialog(Err("No saved connections".into()), cx);
+    let duration = cx.update(|cx| cx.theme().motion.duration_normal);
+    let sample = |cx: &mut TestAppContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let bounds = window.find("surface").bounds();
+                let scaled = bounds.scale(window.scale_factor());
+                let opacity = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.bounds == scaled)
+                    .filter_map(|quad| quad.background.as_solid().map(|color| color.a))
+                    .fold(0.0_f32, f32::max);
+                (bounds, opacity)
+            })
+            .unwrap()
+    };
+    let (bounds, opening) = sample(cx);
+    cx.executor().advance_clock(duration / 2);
+    let (mid_open, fading_in) = sample(cx);
+    assert_eq!(mid_open, bounds);
+    assert!(
+        opening < fading_in && fading_in < 1.,
+        "{opening} -> {fading_in}"
+    );
+    cx.executor().advance_clock(duration);
+    assert_eq!(sample(cx), (bounds, 1.));
+
+    handle
+        .update(cx, |_, window, cx| window.click("close", cx))
+        .unwrap();
+    assert_eq!(sample(cx), (bounds, 1.));
+    cx.executor().advance_clock(duration / 2);
+    let (mid_close, fading_out) = sample(cx);
+    assert_eq!(mid_close, bounds);
+    assert!(0. < fading_out && fading_out < 1., "{fading_out}");
+    cx.executor().advance_clock(duration);
+    cx.run_until_parked();
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("surface").is_none());
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]

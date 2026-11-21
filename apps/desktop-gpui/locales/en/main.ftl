@@ -3,6 +3,7 @@ menu-new = New Connection…
 menu-close = Close Window
 menu-quit = Quit ITerm
 dialog-connect-title = Connect to SSH
+dialog-close = Close
 terminal-welcome = Connect to an SSH host
 session-disconnected = Disconnected
 session-ended = Connection closed

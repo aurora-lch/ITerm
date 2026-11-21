@@ -48,28 +48,14 @@ fn press(handle: AnyWindowHandle, key: &str, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-fn assert_delete_dialog(handle: AnyWindowHandle, name: &str, cx: &mut TestAppContext) {
-    handle
-        .update(cx, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("file-confirm-delete").is_some());
-            let title = tr_args("files-action-confirm-delete", &[("name", name)]);
-            assert!(
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|t| t.visible() && t.text() == title)
-            );
-        })
-        .unwrap();
-}
-
-fn assert_no_delete_dialog(handle: AnyWindowHandle, cx: &mut TestAppContext) {
-    handle
-        .update(cx, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("file-confirm-delete").is_none());
-        })
-        .unwrap();
+fn assert_delete_prompt(name: &str, cx: &TestAppContext) {
+    assert_eq!(
+        cx.pending_prompt(),
+        Some((
+            tr_args("files-action-confirm-delete", &[("name", name)]),
+            tr("files-action-delete-detail"),
+        ))
+    );
 }
 
 fn check_menu_hints(
@@ -86,6 +72,7 @@ fn check_menu_hints(
             window.render_frame(cx);
             let painted = texts(window);
             let menu = window.within("popup-menu");
+            let mut commands = Vec::new();
             for (label, key) in [
                 ("Download", "secondary-s"),
                 ("Refresh", refresh),
@@ -105,19 +92,22 @@ fn check_menu_hints(
                         && text.path().starts_with(item.path())),
                     "{label} should display {hint}"
                 );
+                commands.push((label, item));
             }
 
             let items = menu.find_all_by_role(Role::MenuItem);
-            let delete_label = menu.find_by_label("Delete…");
             let labels: Vec<_> = items
                 .iter()
                 .map(|item| {
-                    item.label().or_else(|| {
-                        delete_label
-                            .path()
-                            .starts_with(item.path())
-                            .then_some("Delete…")
-                    })
+                    let (label, content) = commands
+                        .iter()
+                        .find(|(_, content)| content.path().starts_with(item.path()))?;
+                    assert_eq!(
+                        content.bounds(),
+                        item.bounds(),
+                        "{label} cursor should cover the whole menu item"
+                    );
+                    Some(*label)
                 })
                 .collect();
             let groups: Vec<Vec<_>> = labels
@@ -212,14 +202,14 @@ fn exercise_file_shortcuts(
     wait_for_directory("/target", &view, &runtime, cx);
     click(handle, "files-parent-row", cx);
     press(handle, delete, cx);
-    assert_no_delete_dialog(handle, cx);
+    assert!(cx.pending_prompt().is_none());
     fs::write(root.join("target/new.txt"), b"new").unwrap();
     press(handle, refresh, cx);
     wait_for_directory("/target", &view, &runtime, cx);
     click(handle, row(handle, "File new.txt", cx), cx);
     press(handle, delete, cx);
-    assert_delete_dialog(handle, "new.txt", cx);
-    press(handle, "escape", cx);
+    assert_delete_prompt("new.txt", cx);
+    cx.simulate_prompt_answer("Cancel");
     wait_for_directory("/target", &view, &runtime, cx);
     assert_eq!(fs::read(root.join("target/new.txt")).unwrap(), b"new");
 }
@@ -394,7 +384,7 @@ fn background_and_parent_menus_do_not_act_on_a_previous_selection(cx: &mut TestA
         for label in ["Rename…", "Delete…", "Copy", "Cut", "Paste"] {
             // An enabled menu item dismisses the menu when clicked.
             click_item(handle, label, cx);
-            assert_no_delete_dialog(handle, cx);
+            assert!(cx.pending_prompt().is_none());
             handle
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
@@ -491,15 +481,11 @@ fn folder_name_dialogs_and_delete_confirmation_apply_to_the_right_clicked_folder
     assert!(!root.join("reports").exists());
 
     fs::write(root.join("reports 2026/inside.txt"), b"report").unwrap();
-    for answer in ["enter", "Cancel", "Delete"] {
+    for answer in ["Cancel", "Delete"] {
         right_click(handle, row(handle, "Folder reports 2026", cx), cx);
         click_item(handle, "Delete…", cx);
-        assert_delete_dialog(handle, "reports 2026", cx);
-        match answer {
-            "enter" => press(handle, "enter", cx),
-            "Cancel" => click(handle, "close", cx),
-            _ => click(handle, "file-confirm-delete", cx),
-        }
+        assert_delete_prompt("reports 2026", cx);
+        cx.simulate_prompt_answer(answer);
         wait_for_directory("/", &view, &runtime, cx);
         if answer != "Delete" {
             assert_eq!(
@@ -526,7 +512,7 @@ fn menu_fades_on_open_and_reopen_and_settles_immediately_with_reduced_motion(
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let (_server, _session, handle, _) = open(Behavior::Nested, &runtime, cx);
     let target = row(handle, "File hello.bin", cx);
-    let duration = cx.update(|cx| cx.theme().motion.duration_fast);
+    let duration = cx.update(|cx| cx.theme().motion.duration_normal);
     let opacity = |cx: &mut TestAppContext| {
         handle
             .update(cx, |_, window, cx| {
@@ -552,7 +538,7 @@ fn menu_fades_on_open_and_reopen_and_settles_immediately_with_reduced_motion(
         if reduce {
             assert_eq!(opening, 1.);
         } else {
-            cx.executor().advance_clock(duration / 3);
+            cx.executor().advance_clock(duration * 3 / 4);
             let intermediate = opacity(cx);
             assert!(
                 opening < intermediate && intermediate < 1.,
@@ -572,7 +558,7 @@ fn menu_fades_on_open_and_reopen_and_settles_immediately_with_reduced_motion(
 }
 
 #[gpui_kit::test]
-fn touch_hold_targets_the_pressed_row_and_keyboard_can_confirm_deletion(cx: &mut TestAppContext) {
+fn touch_hold_deletes_the_pressed_row_after_native_confirmation(cx: &mut TestAppContext) {
     use gpui_kit::{LongPressEvent, PlatformInput};
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let disk = tempfile::tempdir().unwrap();
@@ -598,25 +584,8 @@ fn touch_hold_targets_the_pressed_row_and_keyboard_can_confirm_deletion(cx: &mut
         .unwrap();
     cx.run_until_parked();
     click_item(handle, "Delete…", cx);
-    assert_delete_dialog(handle, "second", cx);
-    handle
-        .update(cx, |_, window, cx| {
-            window.render_frame(cx);
-            let bounds = window
-                .find("file-confirm-delete")
-                .bounds()
-                .scale(window.scale_factor());
-            let danger = cx.theme().tokens.button_danger.into();
-            assert!(
-                window
-                    .painted_quads()
-                    .iter()
-                    .any(|q| q.bounds == bounds && q.background == danger)
-            );
-        })
-        .unwrap();
-    press(handle, "tab", cx);
-    press(handle, "enter", cx);
+    assert_delete_prompt("second", cx);
+    cx.simulate_prompt_answer("Delete");
     wait_for_directory("/", &view, &runtime, cx);
     assert!(!disk.path().join("second").exists());
     assert!(disk.path().join("first").is_file());

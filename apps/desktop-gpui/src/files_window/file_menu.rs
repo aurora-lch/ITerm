@@ -2,14 +2,13 @@ use gpui_kit::{
     Anchor, Animation, AnimationExt, DismissEvent, HitboxBehavior, LongPressEvent, MouseDownEvent,
     Pixels, Point, Role, TouchPhase, anchored,
     base::{
-        LayoutDirection, LogicalStyledExt, POPUP_PRIORITY,
+        LayoutDirection, POPUP_PRIORITY,
         actions::{Confirm, SelectDown, SelectUp},
         logical_anchor,
     },
     canvas,
     component::{
-        ThemeStyled, h_flex,
-        kbd::Kbd,
+        ThemeStyled,
         menu::{PopupMenu, PopupMenuItem},
     },
     deferred, px,
@@ -27,14 +26,14 @@ impl FileMenu {
     fn render(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let motion = &cx.theme().motion;
         let surface = div().child(self.popup.clone());
-        let surface = if motion.duration_fast.is_zero() || cx.reduce_motion() {
+        let surface = if motion.duration_normal.is_zero() || cx.reduce_motion() {
             surface.into_any_element()
         } else {
             let ease = motion.easing_enter.clone();
             surface
                 .with_animation(
                     ("file-menu-entrance", self.popup.entity_id()),
-                    Animation::new(motion.duration_fast).with_easing(move |t| ease.sample(t)),
+                    Animation::new(motion.duration_normal).with_easing(move |t| ease.sample(t)),
                     |surface, opacity| surface.opacity(opacity),
                 )
                 .into_any_element()
@@ -154,11 +153,11 @@ impl FilesWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let popup = PopupMenu::build(window, cx, |menu, _, cx| {
+        let popup = PopupMenu::build(window, cx, |menu, _, _| {
             let mut menu = menu.action_context(self.list_focus.clone());
             if self.selected_file().is_some() {
                 menu = menu
-                    .item(self.file_menu_item(Command::Download, cx))
+                    .item(self.file_menu_item(Command::Download))
                     .separator();
             }
             for cmd in [
@@ -173,7 +172,7 @@ impl FilesWindow {
                 if matches!(cmd, Command::Copy | Command::Rename) {
                     menu = menu.separator();
                 }
-                menu = menu.item(self.file_menu_item(cmd, cx));
+                menu = menu.item(self.file_menu_item(cmd));
             }
             menu
         });
@@ -190,40 +189,21 @@ impl FilesWindow {
         cx.notify();
     }
 
-    fn file_menu_item(&self, cmd: Command, cx: &App) -> PopupMenuItem {
+    fn file_menu_item(&self, cmd: Command) -> PopupMenuItem {
         let (action_label, icon) = cmd.presentation();
-        let label = tr(match cmd {
+        let label = match cmd {
             Command::Create => "files-menu-create",
             Command::Rename => "files-menu-rename",
             Command::Delete => "files-menu-delete",
             _ => action_label,
-        });
-        let enabled = self.command_enabled(cmd);
-        let item = if cmd == Command::Delete && enabled {
-            let focus = self.list_focus.clone();
-            PopupMenuItem::element(move |window, cx| {
-                h_flex()
-                    .id("file-menu-delete-label")
-                    .test_support()
-                    .aria_label(label.clone())
-                    .flex_row_dir(cx)
-                    .flex_1()
-                    .gap_3()
-                    .justify_between()
-                    .child(Label::new(label.clone()).text_color(cx.theme().danger))
-                    .children(
-                        Kbd::binding_for_action_in(&cmd, &focus, window).map(|hint| {
-                            hint.p_0()
-                                .flex_nowrap()
-                                .border_0()
-                                .bg(gpui_kit::transparent_white())
-                        }),
-                    )
-            })
-            .icon(Icon::new(icon).text_color(cx.theme().danger))
-        } else {
-            PopupMenuItem::new(label).icon(icon)
         };
-        item.action(Box::new(cmd)).disabled(!enabled)
+        crate::ui::menu_action(
+            label,
+            cmd,
+            &self.list_focus,
+            Some(icon),
+            self.command_enabled(cmd),
+            cmd == Command::Delete,
+        )
     }
 }

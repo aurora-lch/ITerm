@@ -16,6 +16,12 @@ fn assert_color(actual: Hsla, expected: Hsla) {
 fn hover_and_selection_transition_independently_on_virtual_rows(cx: &mut TestAppContext) {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let (_server, _session, handle, _view) = open(Behavior::Nested, &runtime, cx);
+    cx.update(|cx| {
+        gpui_kit::component::Theme::update(cx, |theme| {
+            theme.list_hover = gpui_kit::rgba(0x80808080).into();
+            theme.list_active = gpui_kit::rgba(0x0000ff40).into();
+        })
+    });
     let (folder, file, duration, hover, selected) = handle
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
@@ -24,7 +30,7 @@ fn hover_and_selection_transition_independently_on_virtual_rows(cx: &mut TestApp
             (
                 id("Folder nested"),
                 id("File hello.bin"),
-                theme.motion.duration_fast,
+                theme.motion.duration_slow,
                 theme.list_hover,
                 theme.list_active,
             )
@@ -95,6 +101,13 @@ fn hover_and_selection_transition_independently_on_virtual_rows(cx: &mut TestApp
     let midway = background(&folder, cx);
     assert_ne!(midway, hover);
     assert_ne!(midway, selected);
+    // Gray and blue contribute equally to red and green throughout a crossfade.
+    let rgb = midway.to_rgb();
+    assert!(
+        (rgb.r - rgb.g).abs() < 0.00001 && rgb.b > rgb.r,
+        "{midway:?}"
+    );
+    assert!(selected.a < midway.a && midway.a < hover.a);
     settle(cx);
     assert_color(background(&folder, cx), selected);
     hover_row(&file, cx);

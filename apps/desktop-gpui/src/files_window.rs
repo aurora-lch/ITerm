@@ -4,13 +4,14 @@ mod file_menu;
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, InteractiveText, MouseButton,
-    PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy, SharedString, StyledText,
-    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
+    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, InteractiveText,
+    MouseButton, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy, SharedString,
+    StyledText, Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
     assets::IconName,
+    base::motion::{Interpolate, Transition, TransitionState},
     component::{
-        ActiveTheme, Disableable, Icon, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Icon, Sizable,
+        button::ButtonVariants,
         empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         label::Label,
@@ -528,6 +529,31 @@ fn format_permissions(mode: u32) -> String {
     result
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct RowHighlight(Hsla);
+
+impl Interpolate for RowHighlight {
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        if self == target || progress <= 0. {
+            return *self;
+        }
+        if progress >= 1. {
+            return *target;
+        }
+        // Crossfade in RGB, weighting each endpoint by its visible contribution.
+        let target_alpha = target.0.a * progress;
+        let alpha = self.0.a * (1. - progress) + target_alpha;
+        if target_alpha == 0. {
+            return Self(self.0.alpha(alpha));
+        }
+        Self(
+            self.0
+                .blend(target.0.alpha(target_alpha / alpha))
+                .alpha(alpha),
+        )
+    }
+}
+
 fn file_row(
     id: ElementId,
     selected: bool,
@@ -535,8 +561,6 @@ fn file_row(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Stateful<Div> {
-    use gpui_kit::base::motion::{Transition, TransitionState};
-
     // Key the feedback by the remote path so a recycled row never inherits another item's color.
     let state = window.use_keyed_state(id.clone(), cx, |_, _| (false, TransitionState::default()));
     let (hovered, transition) = state.read(cx).clone();
@@ -549,11 +573,14 @@ fn file_row(
         theme.list_hover.opacity(0.)
     };
     let policy =
-        Transition::new(theme.motion.duration_fast).easing(theme.motion.easing_move.clone());
-    let color = transition.sample(target, policy, window, cx).value;
+        Transition::new(theme.motion.duration_slow).easing(theme.motion.easing_move.clone());
+    let RowHighlight(color) = transition
+        .sample(RowHighlight(target), policy, window, cx)
+        .value;
     let inset = window.rem_size() * 0.375;
     div()
         .id(id)
+        .cursor(crate::ui::action_cursor(enabled))
         .relative()
         .child(
             div()
@@ -665,10 +692,9 @@ impl Render for FilesWindow {
             .items_center()
             .gap_2()
             .child(
-                Button::new("files-up")
+                crate::ui::button("files-up", ready && has_parent)
                     .icon(IconName::ArrowUp)
                     .label(tr("files-up"))
-                    .disabled(!ready || !has_parent)
                     .on_click(cx.listener(|this, _, window, cx| this.open_row(None, window, cx))),
             )
             .child(
@@ -679,9 +705,9 @@ impl Render for FilesWindow {
                         .disabled(!ready),
                 ),
             );
-        let icon_button = |id: &'static str, icon| {
+        let icon_button = |id: &'static str, icon, enabled| {
             let label = tr(id);
-            Button::new(id)
+            crate::ui::button(id, enabled)
                 .ghost()
                 .icon(icon)
                 .accessibility_label(label.clone())
@@ -692,26 +718,32 @@ impl Render for FilesWindow {
             .items_center()
             .gap_2()
             .child(
-                icon_button("files-refresh", IconName::RefreshCw)
-                    .disabled(!ready)
-                    .on_click(cx.listener(|this, _, window, cx| {
+                icon_button("files-refresh", IconName::RefreshCw, ready).on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.list(
                             this.directory.clone().unwrap_or_else(|| ".".into()),
                             None,
                             window,
                             cx,
                         );
-                    })),
+                    },
+                )),
             )
             .child(
-                icon_button("files-upload", IconName::Upload)
-                    .disabled(!ready || self.directory.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
+                icon_button(
+                    "files-upload",
+                    IconName::Upload,
+                    ready && self.directory.is_some(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             )
             .child(
-                icon_button("files-download", IconName::Download)
-                    .disabled(!ready || self.selected_file().is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
+                icon_button(
+                    "files-download",
+                    IconName::Download,
+                    ready && self.selected_file().is_some(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             );
 
         let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;

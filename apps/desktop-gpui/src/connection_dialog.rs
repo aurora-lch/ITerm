@@ -2,7 +2,7 @@ use gpui_kit::{
     App, Context, Entity, EventEmitter, SharedString, Subscription, Task, TestSupportExt, Window,
     component::{
         ActiveTheme, Disableable, IndexPath,
-        button::{Button, ButtonVariants},
+        button::ButtonVariants,
         checkbox::Checkbox,
         dialog::DialogFooter,
         form::{Field, Form},
@@ -37,6 +37,10 @@ struct ProfileChoice {
 
 impl SelectItem for ProfileChoice {
     type Value = Option<Uuid>;
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().w_full().cursor_pointer().child(self.title())
+    }
 
     fn value(&self) -> &Self::Value {
         &self.id
@@ -429,14 +433,16 @@ impl ConnectionDialog {
         if dialog.host_key.is_some() {
             let choice = |id: &'static str, label: String, decision| {
                 let form = form.clone();
-                Button::new(id).label(label).on_click(move |_, _, cx| {
-                    form.update(cx, |form, cx| {
-                        if let Some(prompt) = form.host_key.take() {
-                            let _ = prompt.reply.try_send(decision);
-                            cx.notify();
-                        }
-                    });
-                })
+                crate::ui::button(id, true)
+                    .label(label)
+                    .on_click(move |_, _, cx| {
+                        form.update(cx, |form, cx| {
+                            if let Some(prompt) = form.host_key.take() {
+                                let _ = prompt.reply.try_send(decision);
+                                cx.notify();
+                            }
+                        });
+                    })
             };
             return div().child(
                 DialogFooter::new()
@@ -488,7 +494,7 @@ impl ConnectionDialog {
             .child(
                 DialogFooter::new()
                     .child(
-                        Button::new("cancel-connection")
+                        crate::ui::button("cancel-connection", true)
                             .label(tr("connection-cancel"))
                             .ghost()
                             .on_click(move |_, _, cx| {
@@ -496,10 +502,9 @@ impl ConnectionDialog {
                             }),
                     )
                     .child(
-                        Button::new("connect-ssh")
+                        crate::ui::button("connect-ssh", !busy)
                             .label(connect_label)
                             .primary()
-                            .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 connect.update(cx, |this, cx| this.submit(window, cx));
                             }),
@@ -557,6 +562,9 @@ impl Render for ConnectionDialog {
                 .min_w_0()
                 .child(Input::new(input).id(id).aria_label(label).disabled(busy))
         };
+        let profile_enabled = !self.busy && !self.profiles.is_empty();
+        let can_save = !busy && self.store.is_some() && self.loading_profiles.is_none();
+        let can_remember = !busy && self.save_connection;
         let profile = Field::new()
             .min_w_0()
             .label(tr("connection-saved-profile"))
@@ -566,7 +574,8 @@ impl Render for ConnectionDialog {
                     .id("connection-profile")
                     .accessibility_label(tr("connection-saved-profile"))
                     .menu_max_h(rems(10.))
-                    .disabled(self.busy || self.profiles.is_empty()),
+                    .cursor(crate::ui::action_cursor(profile_enabled))
+                    .disabled(!profile_enabled),
             )
             .when_some(self.storage_error.clone(), |field, error| {
                 field.description_fn(move |_, cx| {
@@ -611,9 +620,8 @@ impl Render for ConnectionDialog {
                         Checkbox::new("save-connection")
                             .label(tr("connection-save"))
                             .checked(self.save_connection)
-                            .disabled(
-                                busy || self.store.is_none() || self.loading_profiles.is_some(),
-                            )
+                            .cursor(crate::ui::action_cursor(can_save))
+                            .disabled(!can_save)
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.save_connection = *checked;
                                 cx.notify();
@@ -623,7 +631,8 @@ impl Render for ConnectionDialog {
                         Checkbox::new("remember-password")
                             .label(tr("connection-remember-password"))
                             .checked(self.save_connection && self.remember_password)
-                            .disabled(busy || !self.save_connection)
+                            .cursor(crate::ui::action_cursor(can_remember))
+                            .disabled(!can_remember)
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.remember_password = *checked;
                                 cx.notify();
