@@ -3,7 +3,7 @@ use std::{cell::Cell, time::Duration};
 use gpui_kit::{
     App, Context, Entity, Focusable, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription,
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    component::{ActiveTheme, Theme, WindowExt},
+    component::{ActiveTheme, GlobalState, Theme, WindowExt, menu::AppMenuBar},
     div,
     prelude::*,
     px, size,
@@ -22,7 +22,10 @@ use crate::{
     },
 };
 
-actions!(desktop, [Quit, CloseWindow, NewConnection]);
+actions!(
+    desktop,
+    [Quit, CloseWindow, NewConnection, CheckForUpdates, ReportBug]
+);
 
 pub(crate) fn init_app(cx: &mut App) {
     let locale = component_locale();
@@ -74,6 +77,10 @@ pub(crate) fn init_app(cx: &mut App) {
             });
         }
     });
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        cx.open_url("https://github.com/aurora-lch/ITerm/releases")
+    });
+    cx.on_action(|_: &ReportBug, cx| cx.open_url("https://github.com/aurora-lch/ITerm/issues/new"));
     cx.set_menus(vec![
         Menu {
             name: "ITerm".into(),
@@ -94,7 +101,16 @@ pub(crate) fn init_app(cx: &mut App) {
                 MenuItem::action(tr("settings-title"), ShowSettings),
             ],
         },
+        Menu::new(tr("menu-help")).items([
+            MenuItem::action(tr("menu-check-updates"), CheckForUpdates),
+            MenuItem::action(tr("menu-report-bug"), ReportBug),
+        ]),
     ]);
+    if cx.platform_info().os == OperatingSystem::Windows {
+        // AppMenuBar reads the component catalog; GPUI stores the platform copy.
+        let menus = cx.get_menus().unwrap_or_default();
+        GlobalState::global_mut(cx).set_app_menus(menus);
+    }
 }
 
 pub fn run() {
@@ -136,6 +152,7 @@ pub fn run() {
 }
 
 struct Desktop {
+    menu_bar: Option<Entity<AppMenuBar>>,
     terminal: Entity<TerminalView>,
     connections: Result<ConnectionStore, String>,
     form: Option<Entity<ConnectionDialog>>,
@@ -202,6 +219,8 @@ impl Desktop {
         );
         cx.defer_in(window, |this, window, cx| this.open_connection(window, cx));
         Self {
+            menu_bar: (cx.platform_info().os == OperatingSystem::Windows)
+                .then(|| AppMenuBar::new(cx)),
             terminal,
             connections,
             form: None,
@@ -284,7 +303,18 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &NewConnection, window, cx| this.open_connection(window, cx)),
             )
-            .child(self.terminal.clone())
+            .flex()
+            .flex_col()
+            .children(self.menu_bar.iter().map(|bar| {
+                div()
+                    .h_8()
+                    .flex_shrink_0()
+                    .bg(cx.theme().background)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(bar.clone())
+            }))
+            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
     }
 }
 
@@ -292,6 +322,84 @@ impl Render for Desktop {
 mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn help_menu_opens_project_pages(cx: &mut TestAppContext) {
+        cx.update(init_app);
+        let menu = cx.update(|cx| {
+            cx.get_menus()
+                .unwrap()
+                .into_iter()
+                .find(|menu| menu.name.as_ref() == "Help")
+                .expect("Help menu")
+        });
+        assert_eq!(menu.items.len(), 2);
+        for (item, (label, url)) in menu.items.iter().zip([
+            (
+                "Check for Updates…",
+                "https://github.com/aurora-lch/ITerm/releases",
+            ),
+            (
+                "Report a Bug…",
+                "https://github.com/aurora-lch/ITerm/issues/new",
+            ),
+        ]) {
+            let gpui_kit::OwnedMenuItem::Action { name, action, .. } = item else {
+                panic!("expected a Help action");
+            };
+            assert_eq!(name, label);
+            cx.update(|cx| cx.dispatch_action(action.as_ref()));
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn windows_help_menu_opens_from_the_workspace(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            MouseButton, PlatformInfo, PlatformTarget,
+            test::{TestEventExt, TestQueryExt},
+        };
+
+        cx.set_platform_info(PlatformInfo {
+            os: OperatingSystem::Windows,
+            target: PlatformTarget::Native,
+        });
+        cx.update(init_app);
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    Desktop::new(
+                        runtime.handle().clone(),
+                        Err("No test store.".into()),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("escape", cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                for label in ["Help", "Report a Bug…"] {
+                    let point = window.find_by_label(label).bounds().center();
+                    window.pointer_down(point, MouseButton::Left, cx);
+                    window.pointer_up(point, MouseButton::Left, cx);
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/aurora-lch/ITerm/issues/new")
+        );
+    }
 
     #[gpui_kit::test]
     fn reconnecting_from_files_restores_keyboard_focus_to_the_new_file_list(
