@@ -422,7 +422,35 @@ fn file_size(bytes: u64) -> String {
     format!("{size:.1} {unit}")
 }
 
-fn entry_columns(name: Div, size: String, modified: String, permissions: String) -> Div {
+fn format_permissions(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o100000 => '-',
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o060000 => 'b',
+        0o020000 => 'c',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '?',
+    };
+    let mut result = String::with_capacity(10);
+    result.push(kind);
+    for (shift, special_bit, special_exec) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')]
+    {
+        let bits = mode >> shift;
+        result.push(if bits & 4 != 0 { 'r' } else { '-' });
+        result.push(if bits & 2 != 0 { 'w' } else { '-' });
+        result.push(match (bits & 1 != 0, mode & special_bit != 0) {
+            (true, true) => special_exec,
+            (false, true) => special_exec.to_ascii_uppercase(),
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    result
+}
+
+fn entry_columns(name: Div, size: String, modified: String, permissions: impl IntoElement) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -450,7 +478,7 @@ fn entry_columns(name: Div, size: String, modified: String, permissions: String)
         .child(
             div()
                 .id("permissions-column")
-                .w(px(76.))
+                .w(px(100.))
                 .flex_shrink_0()
                 .child(permissions)
                 .test_support(),
@@ -562,9 +590,7 @@ impl Render for FilesWindow {
                                 .format("%Y-%m-%d %H:%M")
                                 .to_string()
                         });
-                        let permissions = entry
-                            .permissions
-                            .map(|mode| format!("{:04o}", mode & 0o7777));
+                        let permissions = entry.permissions.map(format_permissions);
                         let active = this.ready() && (entry.is_dir || entry.is_file);
                         let hover = cx.theme().list_hover;
                         div()
@@ -600,7 +626,9 @@ impl Render for FilesWindow {
                                 name,
                                 size.unwrap_or_else(|| "—".into()),
                                 modified.unwrap_or_else(|| "—".into()),
-                                permissions.unwrap_or_else(|| "—".into()),
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(permissions.unwrap_or_else(|| "—".into())),
                             ))
                             .test_support()
                     })
@@ -677,6 +705,27 @@ mod tests {
         test::TestWindowExt,
     };
     use tokio::runtime::{Builder, Runtime};
+
+    #[test]
+    fn permissions_match_ls_long_format() {
+        for (mode, expected) in [
+            (0o100644, "-rw-r--r--"),
+            (0o040755, "drwxr-xr-x"),
+            (0o120777, "lrwxrwxrwx"),
+            (0o100000, "----------"),
+            (0o106755, "-rwsr-sr-x"),
+            (0o106600, "-rwS--S---"),
+            (0o041777, "drwxrwxrwt"),
+            (0o041666, "drw-rw-rwT"),
+            (0o060660, "brw-rw----"),
+            (0o020600, "crw-------"),
+            (0o010600, "prw-------"),
+            (0o140600, "srw-------"),
+            (0o644, "?rw-r--r--"),
+        ] {
+            assert_eq!(format_permissions(mode), expected, "{mode:o}");
+        }
+    }
 
     #[test]
     fn suggested_save_name_is_a_portable_basename() {
