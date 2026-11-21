@@ -738,7 +738,7 @@ impl Render for FilesWindow {
                             .aria_size_of_set(row_count)
                             .w_full()
                             .h_8()
-                            .pl_3()
+                            .pl_5()
                             .pr(column_right_padding)
                             .flex()
                             .items_center()
@@ -886,7 +886,7 @@ impl Render for FilesWindow {
             .child(
                 div()
                     .id("files-header")
-                    .pl_3()
+                    .pl_5()
                     .pr(column_right_padding)
                     .py_1()
                     .text_xs()
