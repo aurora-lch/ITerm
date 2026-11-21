@@ -9,8 +9,7 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta,
     Task, UTF16Selection, Window,
     component::{
-        ActiveTheme, Icon, IconName, Placement, Selectable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Icon, IconName, Placement, Selectable, button::ButtonVariants,
         menu::ContextMenuExt,
     },
     div, point,
@@ -581,12 +580,22 @@ impl TerminalView {
             .context_menu(move |menu, _, cx| {
                 let view = menu_view.read(cx);
                 menu.action_context(view.focus.clone())
-                    .menu_with_enable(
-                        tr("terminal-copy"),
-                        Box::new(CopySelection),
+                    .item(crate::ui::menu_action(
+                        "terminal-copy",
+                        CopySelection,
+                        &view.focus,
+                        None,
                         view.copyable_text().is_some(),
-                    )
-                    .menu_with_enable(tr("terminal-paste"), Box::new(Paste), view.connected)
+                        false,
+                    ))
+                    .item(crate::ui::menu_action(
+                        "terminal-paste",
+                        Paste,
+                        &view.focus,
+                        None,
+                        view.connected,
+                        false,
+                    ))
             });
         let scrollbar_view = cx.entity();
         let scrollbar = terminal_scrollbar::render(history, offset, rows, move |offset, _, cx| {
@@ -622,7 +631,7 @@ impl TerminalView {
                         .text_sm()
                         .child(self.status.clone())
                         .child(
-                            Button::new("new-connection")
+                            crate::ui::button("new-connection", true)
                                 .label(tr_args(
                                     "terminal-connect-shortcut",
                                     &[("shortcut", &window.keystroke_text_for(&NewConnection, cx))],
@@ -642,7 +651,7 @@ impl Render for TerminalView {
         let button =
             |id: &'static str, label: String, icon: Icon, pane: Pane, action: &dyn Action| {
                 let selected = self.pane == pane;
-                Button::new(id)
+                crate::ui::button(id, true)
                     .ghost()
                     .icon(icon)
                     .selected(selected)
@@ -703,7 +712,7 @@ impl Render for TerminalView {
                     .text_color(cx.theme().muted_foreground)
                     .child(tr("sidebar-files-connect-hint"))
                     .child(
-                        Button::new("files-connect")
+                        crate::ui::button("files-connect", true)
                             .track_focus(&self.files_connect_focus)
                             .label(tr("dialog-connect-title"))
                             .on_click(|_, window, cx| {

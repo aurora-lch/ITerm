@@ -10,8 +10,8 @@ use gpui_kit::{
     assets::IconName,
     base::motion::{Interpolate, Transition, TransitionState},
     component::{
-        ActiveTheme, Disableable, Icon, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Icon, Sizable,
+        button::ButtonVariants,
         empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         label::Label,
@@ -580,6 +580,7 @@ fn file_row(
     let inset = window.rem_size() * 0.375;
     div()
         .id(id)
+        .cursor(crate::ui::action_cursor(enabled))
         .relative()
         .child(
             div()
@@ -691,10 +692,9 @@ impl Render for FilesWindow {
             .items_center()
             .gap_2()
             .child(
-                Button::new("files-up")
+                crate::ui::button("files-up", ready && has_parent)
                     .icon(IconName::ArrowUp)
                     .label(tr("files-up"))
-                    .disabled(!ready || !has_parent)
                     .on_click(cx.listener(|this, _, window, cx| this.open_row(None, window, cx))),
             )
             .child(
@@ -705,9 +705,9 @@ impl Render for FilesWindow {
                         .disabled(!ready),
                 ),
             );
-        let icon_button = |id: &'static str, icon| {
+        let icon_button = |id: &'static str, icon, enabled| {
             let label = tr(id);
-            Button::new(id)
+            crate::ui::button(id, enabled)
                 .ghost()
                 .icon(icon)
                 .accessibility_label(label.clone())
@@ -718,26 +718,32 @@ impl Render for FilesWindow {
             .items_center()
             .gap_2()
             .child(
-                icon_button("files-refresh", IconName::RefreshCw)
-                    .disabled(!ready)
-                    .on_click(cx.listener(|this, _, window, cx| {
+                icon_button("files-refresh", IconName::RefreshCw, ready).on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.list(
                             this.directory.clone().unwrap_or_else(|| ".".into()),
                             None,
                             window,
                             cx,
                         );
-                    })),
+                    },
+                )),
             )
             .child(
-                icon_button("files-upload", IconName::Upload)
-                    .disabled(!ready || self.directory.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
+                icon_button(
+                    "files-upload",
+                    IconName::Upload,
+                    ready && self.directory.is_some(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             )
             .child(
-                icon_button("files-download", IconName::Download)
-                    .disabled(!ready || self.selected_file().is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
+                icon_button(
+                    "files-download",
+                    IconName::Download,
+                    ready && self.selected_file().is_some(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             );
 
         let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;

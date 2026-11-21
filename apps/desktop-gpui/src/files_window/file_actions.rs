@@ -4,7 +4,6 @@ use gpui_kit::{
     Action, App, KeyBinding, OperatingSystem, WeakEntity,
     base::actions::{Confirm, SelectDown, SelectUp},
     component::{
-        WindowExt,
         button::ButtonVariants,
         dialog::{DialogAction, DialogClose, DialogFooter},
         form::Field,
@@ -174,7 +173,8 @@ impl FilesWindow {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
         let panel: WeakEntity<Self> = cx.weak_entity();
         let first_frame = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        let title = tr(action.presentation().0);
+        crate::ui::open_dialog(window, cx, title, move |dialog, window, cx| {
             if first_frame.replace(false) {
                 input.update(cx, |state, cx| {
                     state.focus(window, cx);
@@ -220,22 +220,21 @@ impl FilesWindow {
                     })
                 });
             dialog
-                .title(tr(action.presentation().0))
                 .centered()
                 .child(field)
                 .footer(
                     DialogFooter::new()
                         .child(DialogClose::new().trigger(|button| {
                             button
+                                .cursor_pointer()
                                 .label(tr("files-action-cancel"))
                                 .accessibility_label(tr("files-action-cancel"))
                         }))
                         .child(
                             DialogAction::new().child(
-                                Button::new("file-action-ok")
+                                crate::ui::button("file-action-ok", !disabled)
                                     .primary()
-                                    .label(tr(commit_label))
-                                    .disabled(disabled),
+                                    .label(tr(commit_label)),
                             ),
                         ),
                 )

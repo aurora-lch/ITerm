@@ -3,6 +3,7 @@ menu-new = 新建连接…
 menu-close = 关闭窗口
 menu-quit = 退出 ITerm
 dialog-connect-title = 连接到 SSH 服务器
+dialog-close = 关闭
 terminal-welcome = 连接到 SSH 主机
 session-disconnected = 已断开连接
 session-ended = 连接已关闭

@@ -236,14 +236,14 @@ impl Desktop {
         ));
         self.form = Some(form.clone());
         let initial_focus = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        let title = tr("dialog-connect-title");
+        crate::ui::open_dialog(window, cx, title, move |dialog, window, cx| {
             if initial_focus.replace(false) {
                 form.update(cx, |form, cx| form.focus(window, cx));
             }
             let confirm_form = form.clone();
             let cancel_form = form.clone();
             dialog
-                .title(tr("dialog-connect-title"))
                 .centered()
                 .width(px(480.))
                 .overlay_closable(false)

@@ -72,6 +72,7 @@ fn check_menu_hints(
             window.render_frame(cx);
             let painted = texts(window);
             let menu = window.within("popup-menu");
+            let mut commands = Vec::new();
             for (label, key) in [
                 ("Download", "secondary-s"),
                 ("Refresh", refresh),
@@ -91,19 +92,22 @@ fn check_menu_hints(
                         && text.path().starts_with(item.path())),
                     "{label} should display {hint}"
                 );
+                commands.push((label, item));
             }
 
             let items = menu.find_all_by_role(Role::MenuItem);
-            let delete_label = menu.find_by_label("Delete…");
             let labels: Vec<_> = items
                 .iter()
                 .map(|item| {
-                    item.label().or_else(|| {
-                        delete_label
-                            .path()
-                            .starts_with(item.path())
-                            .then_some("Delete…")
-                    })
+                    let (label, content) = commands
+                        .iter()
+                        .find(|(_, content)| content.path().starts_with(item.path()))?;
+                    assert_eq!(
+                        content.bounds(),
+                        item.bounds(),
+                        "{label} cursor should cover the whole menu item"
+                    );
+                    Some(*label)
                 })
                 .collect();
             let groups: Vec<Vec<_>> = labels

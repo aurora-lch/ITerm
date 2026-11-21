@@ -11,8 +11,7 @@ use gpui_kit::{
     App, Context, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, Role,
     Subscription, TestSupportExt, Window,
     component::{
-        ActiveTheme, Disableable,
-        button::Button,
+        ActiveTheme,
         form::{Field, Form},
         label::Label,
         scroll::ScrollableElement,
@@ -229,10 +228,9 @@ impl Render for SettingsPage {
                         )
                     })
                     .child(
-                        Button::new("settings-choose-download-directory")
+                        crate::ui::button("settings-choose-download-directory", !settings.choosing)
                             .label(tr("settings-choose-directory"))
                             .track_focus(&self.choose_folder)
-                            .disabled(settings.choosing)
                             .on_click(cx.listener(|this, _, _, cx| this.choose_directory(cx))),
                     )
                     .when_some(error, |el, error| {
