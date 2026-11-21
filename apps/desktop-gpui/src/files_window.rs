@@ -1,13 +1,16 @@
 use std::{future::Future, path::PathBuf};
 
 use gpui_kit::{
-    Context, Div, Entity, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy,
-    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
+    Context, Div, Entity, InteractiveText, PathPromptOptions, PromptButton, PromptLevel,
+    ScrollStrategy, SharedString, StyledText, Subscription, Task, TestSupportExt,
+    UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::Button,
         input::{Input, InputEvent, InputState},
+        label::Label,
+        tooltip::Tooltip,
     },
     div,
     prelude::*,
@@ -422,7 +425,59 @@ fn file_size(bytes: u64) -> String {
     format!("{size:.1} {unit}")
 }
 
-fn entry_columns(name: Div, size: String, modified: String, permissions: String) -> Div {
+fn format_permissions(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o100000 => '-',
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o060000 => 'b',
+        0o020000 => 'c',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '?',
+    };
+    let mut result = String::with_capacity(10);
+    result.push(kind);
+    for (shift, special_bit, special_exec) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')]
+    {
+        let bits = mode >> shift;
+        result.push(if bits & 4 != 0 { 'r' } else { '-' });
+        result.push(if bits & 2 != 0 { 'w' } else { '-' });
+        result.push(match (bits & 1 != 0, mode & special_bit != 0) {
+            (true, true) => special_exec,
+            (false, true) => special_exec.to_ascii_uppercase(),
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    result
+}
+
+fn entry_name(full_name: SharedString) -> impl IntoElement {
+    let text = StyledText::new(full_name.clone());
+    let layout = text.layout().clone();
+    div()
+        .id("entry-name")
+        .min_w_0()
+        .truncate()
+        .child(
+            InteractiveText::new(full_name.clone(), text).tooltip(move |_, window, cx| {
+                if layout.text() == full_name.as_ref() {
+                    return None;
+                }
+                let name = full_name.clone();
+                Some(
+                    Tooltip::element(move |_, _| Label::new(name.clone()).id("full-entry-name"))
+                        .max_w(window.viewport_size().width - px(32.))
+                        .whitespace_normal()
+                        .build(window, cx),
+                )
+            }),
+        )
+        .test_support()
+}
+
+fn entry_columns(name: Div, size: String, modified: String, permissions: impl IntoElement) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -430,9 +485,31 @@ fn entry_columns(name: Div, size: String, modified: String, permissions: String)
         .gap_2()
         .items_center()
         .child(name.flex_1().min_w_0())
-        .child(div().w(px(78.)).flex_shrink_0().text_right().child(size))
-        .child(div().w(px(132.)).flex_shrink_0().child(modified))
-        .child(div().w(px(76.)).flex_shrink_0().child(permissions))
+        .child(
+            div()
+                .id("size-column")
+                .w(px(78.))
+                .flex_shrink_0()
+                .text_right()
+                .child(size)
+                .test_support(),
+        )
+        .child(
+            div()
+                .id("modified-column")
+                .w(px(132.))
+                .flex_shrink_0()
+                .child(modified)
+                .test_support(),
+        )
+        .child(
+            div()
+                .id("permissions-column")
+                .w(px(100.))
+                .flex_shrink_0()
+                .child(permissions)
+                .test_support(),
+        )
 }
 
 impl Render for FilesWindow {
@@ -527,7 +604,7 @@ impl Render for FilesWindow {
                             .items_center()
                             .gap_2()
                             .child(Icon::new(icon).small().text_color(tint))
-                            .child(div().min_w_0().truncate().child(entry.name.clone()));
+                            .child(entry_name(entry.name.clone().into()));
                         let size = if entry.is_file {
                             entry.size.map(file_size)
                         } else {
@@ -540,14 +617,13 @@ impl Render for FilesWindow {
                                 .format("%Y-%m-%d %H:%M")
                                 .to_string()
                         });
-                        let permissions = entry
-                            .permissions
-                            .map(|mode| format!("{:04o}", mode & 0o7777));
+                        let permissions = entry.permissions.map(format_permissions);
                         let active = this.ready() && (entry.is_dir || entry.is_file);
                         let hover = cx.theme().list_hover;
                         div()
                             .id(("entry", index))
                             .aria_label(format!("{} {}", tr(kind), entry.name))
+                            .w_full()
                             .h(px(32.))
                             .px_2()
                             .flex()
@@ -577,7 +653,9 @@ impl Render for FilesWindow {
                                 name,
                                 size.unwrap_or_else(|| "—".into()),
                                 modified.unwrap_or_else(|| "—".into()),
-                                permissions.unwrap_or_else(|| "—".into()),
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(permissions.unwrap_or_else(|| "—".into())),
                             ))
                             .test_support()
                     })
@@ -611,6 +689,7 @@ impl Render for FilesWindow {
             .child(navigation)
             .child(
                 div()
+                    .id("files-header")
                     .px_2()
                     .py_1()
                     .text_xs()
@@ -622,7 +701,8 @@ impl Render for FilesWindow {
                         tr("files-size"),
                         tr("files-modified"),
                         tr("files-permissions"),
-                    )),
+                    ))
+                    .test_support(),
             )
             .when(
                 self.directory.is_some() && self.entries.is_empty(),
@@ -652,6 +732,27 @@ mod tests {
         test::TestWindowExt,
     };
     use tokio::runtime::{Builder, Runtime};
+
+    #[test]
+    fn permissions_match_ls_long_format() {
+        for (mode, expected) in [
+            (0o100644, "-rw-r--r--"),
+            (0o040755, "drwxr-xr-x"),
+            (0o120777, "lrwxrwxrwx"),
+            (0o100000, "----------"),
+            (0o106755, "-rwsr-sr-x"),
+            (0o106600, "-rwS--S---"),
+            (0o041777, "drwxrwxrwt"),
+            (0o041666, "drw-rw-rwT"),
+            (0o060660, "brw-rw----"),
+            (0o020600, "crw-------"),
+            (0o010600, "prw-------"),
+            (0o140600, "srw-------"),
+            (0o644, "?rw-r--r--"),
+        ] {
+            assert_eq!(format_permissions(mode), expected, "{mode:o}");
+        }
+    }
 
     #[test]
     fn suggested_save_name_is_a_portable_basename() {
@@ -730,6 +831,91 @@ mod tests {
             .update(cx, |_, window, cx| window.click(id, cx))
             .unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn entry_columns_align_with_header_after_resize(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        let long_name = format!("/{}.txt", "long-name-".repeat(20));
+        server.files.lock().unwrap().insert(long_name, vec![]);
+        click(handle, "files-refresh", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        let count = cx.update(|cx| view.read(cx).entries.len());
+        assert!(count >= 3);
+        for width in [1080., 640.] {
+            cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(480.)));
+            cx.run_until_parked();
+            handle
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let header = window.find("files-header").bounds();
+                    for index in 0..count {
+                        let row_id = ("entry", index);
+                        for column in ["size-column", "modified-column", "permissions-column"] {
+                            let expected = window.within("files-header").find(column).bounds();
+                            let actual = window.within(row_id).find(column).bounds();
+                            assert_eq!(
+                                (actual.left(), actual.right()),
+                                (expected.left(), expected.right()),
+                                "{column} in row {index} at window width {width}"
+                            );
+                        }
+                        let row = window.find(row_id).bounds();
+                        assert_eq!((row.left(), row.right()), (header.left(), header.right()));
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn hovering_a_truncated_name_reveals_the_complete_filename(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        let name = format!("{}报告.txt", "LongName".repeat(24));
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert(format!("/{name}"), vec![]);
+        click(handle, "files-refresh", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        cx.simulate_window_resize(handle, gpui_kit::size(px(640.), px(480.)));
+        cx.run_until_parked();
+        let index = cx.update(|cx| {
+            view.read(cx)
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap()
+        });
+
+        for (row, expected) in [(index, Some(name.as_str())), (0, None)] {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.within(("entry", row)).hover("entry-name", cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            handle
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let tooltip = window.try_find("full-entry-name");
+                    assert_eq!(tooltip.as_ref().and_then(|label| label.value()), expected);
+                    if let Some(label) = tooltip {
+                        assert!(label.visible());
+                        assert!(label.bounds().right() <= window.viewport_size().width);
+                        assert!(
+                            label.bounds().size.height > px(32.),
+                            "long names should wrap"
+                        );
+                    }
+                })
+                .unwrap();
+        }
     }
 
     #[gpui_kit::test]
