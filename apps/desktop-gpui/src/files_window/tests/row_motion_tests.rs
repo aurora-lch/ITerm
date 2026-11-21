@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::{Hsla, test::TestQueryExt};
+use gpui_kit::{Hsla, component::scroll::Scrollbar, test::TestQueryExt};
 
 fn assert_color(actual: Hsla, expected: Hsla) {
     for (a, b) in [
@@ -38,11 +38,39 @@ fn hover_and_selection_transition_independently_on_virtual_rows(cx: &mut TestApp
                     .find(id.clone())
                     .bounds()
                     .scale(window.scale_factor());
+                let track_width = Scrollbar::width().scale(window.scale_factor());
                 window
                     .painted_quads()
                     .into_iter()
-                    .find(|quad| quad.bounds == bounds)
-                    .and_then(|quad| quad.background.as_solid())
+                    .find(|quad| {
+                        quad.bounds.top() == bounds.top()
+                            && quad.bounds.size.height == bounds.size.height
+                            && quad.bounds.left() >= bounds.left()
+                            && quad.bounds.right() <= bounds.right()
+                    })
+                    .and_then(|quad| {
+                        let color = quad.background.as_solid()?;
+                        if color.a > 0. {
+                            assert!(
+                                quad.bounds.left() > bounds.left(),
+                                "highlight touches the list edge"
+                            );
+                            assert!(
+                                quad.bounds.right() < bounds.right() - track_width,
+                                "highlight overlaps the scrollbar track"
+                            );
+                            let corners = quad.corner_radii;
+                            for radius in [
+                                corners.top_left,
+                                corners.top_right,
+                                corners.bottom_left,
+                                corners.bottom_right,
+                            ] {
+                                assert!(radius.0 > 0., "highlight must have rounded corners");
+                            }
+                        }
+                        Some(color)
+                    })
                     .unwrap_or_default()
             })
             .unwrap()

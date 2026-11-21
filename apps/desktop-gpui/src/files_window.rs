@@ -14,7 +14,7 @@ use gpui_kit::{
         empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         label::Label,
-        scroll::ScrollableElement,
+        scroll::{ScrollableElement, Scrollbar},
         spinner::Spinner,
         tooltip::Tooltip,
     },
@@ -551,12 +551,26 @@ fn file_row(
     let policy =
         Transition::new(theme.motion.duration_fast).easing(theme.motion.easing_move.clone());
     let color = transition.sample(target, policy, window, cx).value;
-    div().id(id).bg(color).on_hover(move |hovered, _, cx| {
-        state.update(cx, |(over, _), cx| {
-            *over = *hovered;
-            cx.notify();
-        });
-    })
+    let inset = window.rem_size() * 0.375;
+    div()
+        .id(id)
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(inset)
+                .right(Scrollbar::width() + inset)
+                .rounded(cx.theme().radius)
+                .bg(color),
+        )
+        .on_hover(move |hovered, _, cx| {
+            state.update(cx, |(over, _), cx| {
+                *over = *hovered;
+                cx.notify();
+            });
+        })
 }
 
 fn entry_name(full_name: SharedString) -> impl IntoElement {
@@ -703,6 +717,7 @@ impl Render for FilesWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             );
 
+        let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;
         let first_entry = usize::from(has_parent);
         let row_count = first_entry + self.entries.len();
         let show_empty =
@@ -727,7 +742,7 @@ impl Render for FilesWindow {
                             .w_full()
                             .h_8()
                             .pl_3()
-                            .pr_5()
+                            .pr(column_right_padding)
                             .flex()
                             .items_center()
                             .when(selected, |row| row.aria_active_descendant())
@@ -875,7 +890,7 @@ impl Render for FilesWindow {
                 div()
                     .id("files-header")
                     .pl_3()
-                    .pr_5()
+                    .pr(column_right_padding)
                     .py_1()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
