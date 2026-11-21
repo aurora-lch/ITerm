@@ -184,6 +184,10 @@ impl ConnectionDialog {
         self.host.update(cx, |field, cx| field.focus(window, cx));
     }
 
+    pub fn display_name(&self, cx: &App) -> String {
+        self.name.read(cx).value().trim().to_owned()
+    }
+
     fn clear_password(&self, window: &mut Window, cx: &mut Context<Self>) {
         // set_value also clears the input's undo history.
         self.password
@@ -257,21 +261,9 @@ impl ConnectionDialog {
 
     fn update_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mut options = vec![ProfileChoice::new_connection()];
-        options.extend(self.profiles.iter().map(|profile| {
-            let address = connection_address(&profile.username, &profile.host, profile.port);
-            let name = profile.name.trim();
-            let title = if name.is_empty() || name == address {
-                address
-            } else {
-                tr_args(
-                    "connection-profile-title",
-                    &[("name", name), ("address", &address)],
-                )
-            };
-            ProfileChoice {
-                id: Some(profile.id),
-                title: title.into(),
-            }
+        options.extend(self.profiles.iter().map(|profile| ProfileChoice {
+            id: Some(profile.id),
+            title: profile.list_title().into(),
         }));
         self.picker.update(cx, |picker, cx| {
             picker.set_items(options, window, cx);
@@ -290,7 +282,7 @@ impl ConnectionDialog {
             password: self.password.read(cx).value().to_string(),
             fingerprint: self.fingerprint.read(cx).value().to_string(),
         };
-        let known_hosts = std::env::home_dir().map(|home| home.join(".ssh").join("known_hosts"));
+        let known_hosts = crate::connection::known_hosts();
         let selected = self.selected_profile();
         let lookup_password =
             form.password.is_empty() && selected.is_some_and(|profile| profile.remember_password);
@@ -353,12 +345,8 @@ impl ConnectionDialog {
                     let store = store.clone();
                     password = cx
                         .background_executor()
-                        .spawn(async move { store.password(&source) })
-                        .await
-                        .map_err(|error| {
-                            tr_args("connection-password-retry", &[("error", &error)])
-                        })?
-                        .ok_or_else(|| tr("connection-password-missing"))?;
+                        .spawn(async move { store.connection_password(&source) })
+                        .await?;
                 }
                 if password.is_empty() {
                     return Err(tr("connection-enter-password"));
@@ -430,36 +418,7 @@ impl ConnectionDialog {
     pub fn footer(form: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
         let dialog = form.read(cx);
         if dialog.host_key.is_some() {
-            let choice = |id: &'static str, label: String, decision| {
-                let form = form.clone();
-                crate::ui::button(id, true)
-                    .label(label)
-                    .on_click(move |_, _, cx| {
-                        form.update(cx, |form, cx| {
-                            if let Some(prompt) = form.host_key.take() {
-                                let _ = prompt.reply.try_send(decision);
-                                cx.notify();
-                            }
-                        });
-                    })
-            };
-            return div().child(crate::ui::dialog_footer([
-                choice(
-                    "reject-key",
-                    tr("connection-reject"),
-                    HostKeyDecision::Reject,
-                ),
-                choice(
-                    "accept-once",
-                    tr("connection-accept-once"),
-                    HostKeyDecision::AcceptOnce,
-                ),
-                choice(
-                    "save-key",
-                    tr("connection-accept-save"),
-                    HostKeyDecision::AcceptAndStore,
-                ),
-            ]));
+            return div().child(host_key_actions(form, |form| form.host_key.take()));
         }
         let busy = dialog.busy || dialog.preparing_connection.is_some();
         let connect_label = if dialog.busy {
@@ -506,6 +465,75 @@ impl ConnectionDialog {
     }
 }
 
+pub(crate) fn host_key_details(prompt: &HostKeyConfirmation, cx: &App) -> gpui_kit::Div {
+    let key = &prompt.key;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(tr("connection-verify-host")),
+        )
+        .child(tr_args(
+            "connection-server-address",
+            &[("host", &key.host), ("port", &key.port.to_string())],
+        ))
+        .child(tr_args(
+            "connection-key-algorithm",
+            &[("algorithm", &key.algorithm)],
+        ))
+        .child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .child(key.fingerprint.clone()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr("connection-verify-hint")),
+        )
+}
+
+pub(crate) fn host_key_actions<V: 'static>(
+    view: &Entity<V>,
+    take: fn(&mut V) -> Option<HostKeyConfirmation>,
+) -> impl IntoElement + use<V> {
+    let choice = |id: &'static str, label: String, decision| {
+        let view = view.clone();
+        crate::ui::button(id, true)
+            .label(label)
+            .on_click(move |_, _, cx| {
+                view.update(cx, |view, cx| {
+                    if let Some(prompt) = take(view) {
+                        let _ = prompt.reply.try_send(decision);
+                        cx.notify();
+                    }
+                });
+            })
+    };
+    crate::ui::dialog_footer([
+        choice(
+            "reject-key",
+            tr("connection-reject"),
+            HostKeyDecision::Reject,
+        ),
+        choice(
+            "accept-once",
+            tr("connection-accept-once"),
+            HostKeyDecision::AcceptOnce,
+        ),
+        choice(
+            "save-key",
+            tr("connection-accept-save"),
+            HostKeyDecision::AcceptAndStore,
+        ),
+    ])
+}
+
 fn match_target(profile: &SavedConnection, config: &SshConfig, fingerprint: &str) -> bool {
     profile.host == config.host
         && profile.port == config.port
@@ -517,36 +545,7 @@ impl Render for ConnectionDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy || self.preparing_connection.is_some();
         if let Some(prompt) = &self.host_key {
-            let key = &prompt.key;
-            return div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(tr("connection-verify-host")),
-                )
-                .child(tr_args(
-                    "connection-server-address",
-                    &[("host", &key.host), ("port", &key.port.to_string())],
-                ))
-                .child(tr_args(
-                    "connection-key-algorithm",
-                    &[("algorithm", &key.algorithm)],
-                ))
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_sm()
-                        .child(key.fingerprint.clone()),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr("connection-verify-hint")),
-                );
+            return host_key_details(prompt, cx);
         }
         let field = |id: &'static str, input: &Entity<InputState>| {
             let label = tr(id);

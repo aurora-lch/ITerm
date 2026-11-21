@@ -62,6 +62,7 @@ pub struct TestServer {
     task: JoinHandle<()>,
     transport: Arc<Mutex<Vec<std::net::TcpStream>>>,
     pub connections: Arc<AtomicUsize>,
+    pub password_attempts: Arc<AtomicUsize>,
     disconnects: watch::Receiver<usize>,
 }
 
@@ -109,7 +110,9 @@ impl TestServer {
         let read_started = Arc::new(Notify::new());
         let file_open_started = Arc::new(Notify::new());
         let allow_file_open = Arc::new(Notify::new());
+        let password_attempts = Arc::new(AtomicUsize::new(0));
         let handler = SshHandler {
+            password_attempts: password_attempts.clone(),
             root,
             files: files.clone(),
             behavior,
@@ -161,6 +164,7 @@ impl TestServer {
             task,
             transport,
             connections,
+            password_attempts,
             disconnects,
             open_started,
             allow_open,
@@ -226,6 +230,7 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    password_attempts: Arc<AtomicUsize>,
     root: Option<PathBuf>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
@@ -244,6 +249,7 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            password_attempts: self.password_attempts.clone(),
             root: self.root.clone(),
             files: self.files.clone(),
             behavior: self.behavior,
@@ -273,6 +279,7 @@ impl server::Handler for SshHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.password_attempts.fetch_add(1, Ordering::SeqCst);
         Ok(if user == "tester" && password == "secret" {
             Auth::Accept
         } else {
@@ -377,7 +384,11 @@ impl server::Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.terminals.contains(&channel) {
-            if matches!(self.behavior, Behavior::BurstTerminal) && bytes == b"burst" {
+            if bytes == b"exit\r" {
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else if matches!(self.behavior, Behavior::BurstTerminal) && bytes == b"burst" {
                 for _ in 0..200 {
                     session.data(channel, vec![b'x'; 8 * 1024])?;
                 }

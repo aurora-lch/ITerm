@@ -67,3 +67,10 @@ session-window-closed = 窗口已关闭。
 session-lifecycle-overflow = 终端状态事件队列已满，会话已关闭。
 session-input-full = 无法将输入加入队列，会话已关闭。请重新连接以继续。
 session-input-too-large = 输入超过 1 MiB 限制，会话已关闭。
+
+## Saved connection picker
+
+picker-title = 已保存的连接
+picker-loading = 正在读取已保存的连接…
+picker-empty = 暂无已保存的连接。可从 ITerm 菜单选择“新建连接…”来保存连接。
+picker-reload = 重新读取连接

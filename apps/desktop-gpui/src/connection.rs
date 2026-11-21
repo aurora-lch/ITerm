@@ -18,6 +18,10 @@ pub struct ConnectRequest {
     pub auth: Authentication,
 }
 
+pub(crate) fn known_hosts() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".ssh").join("known_hosts"))
+}
+
 pub(crate) fn connection_address(username: &str, host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("{username}@[{host}]:{port}")

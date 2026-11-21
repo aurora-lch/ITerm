@@ -1,6 +1,7 @@
 mod app;
 mod connection;
 mod connection_dialog;
+mod connection_picker;
 mod dialog_backdrop;
 mod files_backend;
 mod files_window;

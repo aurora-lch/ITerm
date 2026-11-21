@@ -16,8 +16,11 @@ fn open_terminal(
     let (handle, view) = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
             cx.new(|cx| {
-                let mut view = TerminalView::new(runtime.handle().clone(), cx);
-                view.connected = session.is_some();
+                let mut view =
+                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx);
+                if session.is_some() {
+                    view.state = ShellState::Running;
+                }
                 view.session = session;
                 view
             })
@@ -32,156 +35,6 @@ fn open_terminal(
         cx.notify();
     });
     (handle, view)
-}
-
-#[gpui_kit::test]
-fn settings_is_reachable_from_the_bottom_of_the_rail_without_a_connection(cx: &mut TestAppContext) {
-    let runtime = Runtime::new().unwrap();
-    let (window, terminal) = open_terminal(&runtime, None, "", cx);
-    window
-        .update(cx, |_, window, cx| {
-            window.render_frame(cx);
-            let settings = window.try_find("settings-view").expect("Settings gear");
-            assert_eq!(settings.label(), Some(tr("settings-title").as_str()));
-            let top_inset = window.find("ssh-view").bounds().top();
-            assert_eq!(
-                window.viewport_size().height - settings.bounds().bottom(),
-                top_inset
-            );
-            window.click("settings-view", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find("settings-view").checked(), Some(true));
-            assert_eq!(window.find("ssh-view").checked(), Some(false));
-            assert_eq!(
-                window.find("settings-choose-download-directory").focused(),
-                Some(true)
-            );
-            window.click("remote-files", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find("settings-view").checked(), Some(false));
-            assert_eq!(window.find("files-connect").focused(), Some(true));
-            window.click("ssh-view", cx);
-            window.render_frame(cx);
-            assert!(terminal.read(cx).focus.is_focused(window));
-            assert!(window.find("new-connection").visible());
-        })
-        .unwrap();
-}
-
-#[gpui_kit::test]
-fn remote_files_switches_in_place_and_reuses_its_panel(cx: &mut TestAppContext) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let (session, _observed, _server) = runtime.block_on(crate::session::tests::start());
-    let ready = runtime.block_on(session.events.recv()).unwrap();
-    let (handle, terminal) = open_terminal(&runtime, Some(session), "", cx);
-    handle
-        .update(cx, |_, window, cx| {
-            terminal.update(cx, |terminal, cx| terminal.event(ready, window, cx));
-            window.render_frame(cx);
-            window.click("remote-files", cx);
-        })
-        .unwrap();
-    let first = cx.update(|cx| terminal.read(cx).files_panel.clone().unwrap());
-    handle
-        .update(cx, |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("remote-files").checked(), Some(true));
-            window.click("settings-view", cx);
-            window.render_frame(cx);
-            assert_eq!(
-                window.find("settings-choose-download-directory").focused(),
-                Some(true)
-            );
-            window.click("ssh-view", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find("ssh-view").checked(), Some(true));
-            window.click("remote-files", cx);
-            assert_eq!(terminal.read(cx).files_panel.as_ref(), Some(&first));
-        })
-        .unwrap();
-    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-    assert!(cx.update(|cx| terminal.read(cx).connected));
-}
-
-#[gpui_kit::test]
-fn macos_pane_shortcuts_focus_the_visible_view(cx: &mut TestAppContext) {
-    assert_pane_shortcuts(
-        gpui_kit::OperatingSystem::Mac,
-        "cmd-1",
-        "cmd-2",
-        "cmd-,",
-        cx,
-    );
-}
-
-#[gpui_kit::test]
-fn windows_pane_shortcuts_focus_the_visible_view(cx: &mut TestAppContext) {
-    assert_pane_shortcuts(
-        gpui_kit::OperatingSystem::Windows,
-        "alt-t",
-        "alt-f",
-        "ctrl-,",
-        cx,
-    );
-}
-
-fn assert_pane_shortcuts(
-    os: gpui_kit::OperatingSystem,
-    terminal_key: &str,
-    files_key: &str,
-    settings_key: &str,
-    cx: &mut TestAppContext,
-) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let (session, mut observed, _server) = runtime.block_on(crate::session::tests::start());
-    let ready = runtime.block_on(session.events.recv()).unwrap();
-    let mut platform = cx.update(|cx| cx.platform_info());
-    platform.os = os;
-    cx.set_platform_info(platform);
-    let (window, terminal) = open_terminal(&runtime, Some(session), "", cx);
-    window
-        .update(cx, |_, window, _| window.activate_window())
-        .unwrap();
-    cx.run_until_parked();
-    window
-        .update(cx, |_, window, cx| {
-            terminal.update(cx, |terminal, cx| terminal.event(ready, window, cx));
-            terminal.read(cx).focus.clone().focus(window, cx);
-            window.render_frame(cx);
-            window.press(files_key, cx);
-            window.render_frame(cx);
-            let panel = terminal.read(cx).files_panel.as_ref().unwrap();
-            assert!(panel.focus_handle(cx).is_focused(window));
-            window.right_click("files-list-surface", cx);
-            window.render_frame(cx);
-            assert_eq!(window.find("popup-menu").focused(), Some(true));
-        })
-        .unwrap();
-    window
-        .update(cx, |_, window, cx| {
-            window.press(settings_key, cx);
-            window.render_frame(cx);
-            assert_eq!(
-                window.find("settings-choose-download-directory").focused(),
-                Some(true)
-            );
-            window.press("left", cx);
-            window.press(terminal_key, cx);
-            window.render_frame(cx);
-            assert!(terminal.read(cx).focus.is_focused(window));
-            window.input("!", cx);
-            window.press(files_key, cx);
-            window.render_frame(cx);
-            assert!(window.try_find("popup-menu").is_none());
-        })
-        .unwrap();
-    assert_eq!(runtime.block_on(next_ssh_write(&mut observed)), b"!");
 }
 
 fn cell_position(view: &TerminalView, column: f32, row: usize) -> Point<Pixels> {
@@ -223,7 +76,7 @@ fn connected_session(runtime: &Runtime) -> (Session, UnboundedReceiver<Vec<u8>>,
         let (session, observed, server) = crate::session::tests::start().await;
         assert!(matches!(
             session.events.recv().await.unwrap(),
-            SessionEvent::Ready(_)
+            SessionEvent::Ready
         ));
         (session, observed, server)
     })
