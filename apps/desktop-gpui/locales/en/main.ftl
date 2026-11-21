@@ -1,3 +1,4 @@
+menu-view = View
 menu-new = New Connection…
 menu-close = Close Window
 menu-quit = Quit ITerm

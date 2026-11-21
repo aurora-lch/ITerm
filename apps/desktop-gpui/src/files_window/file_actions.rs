@@ -2,10 +2,13 @@ use std::cell::Cell;
 
 use gpui_kit::{
     Action, App, KeyBinding, MouseButton, MouseDownEvent, OperatingSystem, WeakEntity,
+    base::actions::{Confirm, SelectDown, SelectUp},
     component::{
-        WindowExt,
+        ThemeStyled, WindowExt,
         button::ButtonVariants,
         dialog::{DialogAction, DialogClose, DialogFooter},
+        form::Field,
+        input::InputGroup,
         menu::{ContextMenuExt, PopupMenuItem},
     },
 };
@@ -56,6 +59,15 @@ impl FilesWindow {
     pub(crate) fn bind_keys(cx: &mut App) {
         let context = Some("SftpFileList");
         let mac = cx.platform_info().os == OperatingSystem::Mac;
+        cx.bind_keys([
+            KeyBinding::new("up", SelectUp, context),
+            KeyBinding::new("down", SelectDown, context),
+            KeyBinding::new(
+                if mac { "cmd-down" } else { "enter" },
+                Confirm { secondary: false },
+                context,
+            ),
+        ]);
         for (command, mac_key, windows_key) in [
             (Command::Refresh, "cmd-r", "f5"),
             (Command::Create, "cmd-shift-n", "ctrl-shift-n"),
@@ -77,7 +89,7 @@ impl FilesWindow {
     }
 
     fn command_enabled(&self, cmd: Command) -> bool {
-        let target = self.selected.and_then(|i| self.entries.get(i));
+        let target = self.selected_entry();
         self.ready()
             && match cmd {
                 Command::Refresh => true,
@@ -93,14 +105,26 @@ impl FilesWindow {
     pub(super) fn file_menu_surface(
         &self,
         surface: Div,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let panel = cx.weak_entity();
+        let focus_visible = self.list_focus.is_focused(window) && window.last_input_was_keyboard();
         surface
             .id("files-list-surface")
             .test_support()
+            .role(gpui_kit::Role::ListBox)
+            .aria_label(tr("sidebar-files"))
             .key_context("SftpFileList")
             .track_focus(&self.list_focus)
+            .when(focus_visible, |surface| {
+                surface.focus_ring_style(window, cx)
+            })
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &Confirm, window, cx| this.open_selected_folder(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, action: &Command, window, cx| this.command(*action, window, cx)),
             )
@@ -108,9 +132,8 @@ impl FilesWindow {
                 if matches!(event.button, MouseButton::Left | MouseButton::Right) {
                     this.list_focus.focus(window, cx);
                 }
-                if event.button == MouseButton::Right {
-                    this.selected = None;
-                    this.parent_selected = false;
+                if event.button == MouseButton::Right && this.ready() {
+                    this.selected_row = None;
                     cx.notify();
                 }
             }))
@@ -132,7 +155,13 @@ impl FilesWindow {
                     if matches!(cmd, Command::Copy | Command::Rename) {
                         menu = menu.separator();
                     }
-                    let (label, icon) = cmd.presentation();
+                    let (action_label, icon) = cmd.presentation();
+                    let label = match cmd {
+                        Command::Create => "files-menu-create",
+                        Command::Rename => "files-menu-rename",
+                        Command::Delete => "files-menu-delete",
+                        _ => action_label,
+                    };
                     menu = menu.item(
                         PopupMenuItem::new(tr(label))
                             .icon(icon)
@@ -148,7 +177,7 @@ impl FilesWindow {
         if !self.command_enabled(cmd) {
             return;
         }
-        let entry = self.selected.and_then(|i| self.entries.get(i)).cloned();
+        let entry = self.selected_entry().cloned();
         match cmd {
             Command::Refresh => self.list(
                 self.directory.clone().unwrap_or_else(|| ".".into()),
@@ -223,30 +252,63 @@ impl FilesWindow {
             let target = target.clone();
             let panel = panel.clone();
             let directory = directory.clone();
+            let name = input.read(cx).value();
+            let error = FilesBackend::validate_name(&directory, &name).err();
+            let disabled = error.is_some();
+            let invalid = disabled && !name.is_empty();
+            let commit_label = if target.is_some() {
+                "files-action-rename"
+            } else {
+                "files-action-create-confirm"
+            };
+            let field = Field::new()
+                .label(tr("files-action-name"))
+                .child(
+                    InputGroup::new("file-action-name-group")
+                        .invalid(invalid)
+                        .input(
+                            Input::new(&input)
+                                .id("file-action-name")
+                                .aria_label(tr("files-action-name")),
+                        ),
+                )
+                .when_some(error, |field, message| {
+                    if !invalid {
+                        return field.description(message);
+                    }
+                    field.description_fn(move |_, cx| {
+                        div()
+                            .id("file-action-name-error")
+                            .test_support()
+                            .role(gpui_kit::Role::Alert)
+                            .aria_label(message.clone())
+                            .text_color(cx.theme().danger)
+                            .child(message.clone())
+                    })
+                });
             dialog
                 .title(tr(action.presentation().0))
                 .centered()
-                .child(
-                    Input::new(&input)
-                        .id("file-action-name")
-                        .aria_label(tr("files-action-name")),
-                )
+                .child(field)
                 .footer(
                     DialogFooter::new()
-                        .child(DialogClose::new().child(
-                            Button::new("file-action-cancel").label(tr("files-action-cancel")),
-                        ))
+                        .child(DialogClose::new().trigger(|button| {
+                            button
+                                .label(tr("files-action-cancel"))
+                                .accessibility_label(tr("files-action-cancel"))
+                        }))
                         .child(
                             DialogAction::new().child(
                                 Button::new("file-action-ok")
                                     .primary()
-                                    .label(tr(action.presentation().0)),
+                                    .label(tr(commit_label))
+                                    .disabled(disabled),
                             ),
                         ),
                 )
                 .on_ok(move |_, window, cx| {
                     let name = input_for_ok.read(cx).value().to_string();
-                    if name.is_empty() {
+                    if FilesBackend::validate_name(&directory, &name).is_err() {
                         return false;
                     }
                     let _ = panel.update(cx, |this, cx| {

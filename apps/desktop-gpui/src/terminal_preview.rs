@@ -11,8 +11,9 @@ use terminal_alacritty::{
     point_to_viewport,
 };
 
-const FOREGROUND: u32 = 0xe4e7ef;
-const BACKGROUND: u32 = 0x15181e;
+pub(super) const FOREGROUND: u32 = 0xe4e7ef;
+pub(super) const BACKGROUND: u32 = 0x15181e;
+pub(super) const COMPOSITION_BACKGROUND: u32 = 0x282d40;
 const CURSOR: u32 = 0xa5b4fc;
 const SELECTION_BACKGROUND: u32 = 0x394e70;
 #[derive(Clone, Copy)]

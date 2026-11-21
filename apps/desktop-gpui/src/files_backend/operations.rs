@@ -7,6 +7,10 @@ use super::{FilesBackend, RemoteEntry, child_path, operation_error, valid_direct
 use crate::i18n::{tr, tr_args};
 
 impl FilesBackend {
+    pub(crate) fn validate_name(directory: &str, name: &str) -> Result<(), String> {
+        mutation_path(directory, name).map(drop)
+    }
+
     pub async fn create_directory(&self, directory: String, name: String) -> Result<(), String> {
         self.while_connected(async {
             let path = mutation_path(&directory, &name)?;
@@ -78,17 +82,23 @@ fn is_within(path: &str, directory: &str) -> bool {
 fn mutation_path(directory: &str, name: &str) -> Result<String, String> {
     // Some SFTP servers also interpret backslashes as separators. A drive root
     // presented as a child of "/" must never be a recursive mutation target.
-    if directory.contains('\\')
-        || directory.contains("//")
-        || name.contains('\\')
-        || (directory == "/"
-            && name.len() == 2
-            && name.as_bytes()[0].is_ascii_alphabetic()
-            && name.ends_with(':'))
+    if !valid_directory(directory) || directory.contains('\\') || directory.contains("//") {
+        return Err(tr("files-invalid-path"));
+    }
+    if name.is_empty() {
+        return Err(tr("files-name-required"));
+    }
+    if directory == "/"
+        && name.len() == 2
+        && name.as_bytes()[0].is_ascii_alphabetic()
+        && name.ends_with(':')
     {
         return Err(tr("files-fs-unsafe-name"));
     }
-    child_path(directory, name)
+    if name.contains('\\') {
+        return Err(tr("files-invalid-name"));
+    }
+    child_path(directory, name).map_err(|_| tr("files-invalid-name"))
 }
 
 fn split_path(path: &str) -> Result<(&str, &str), String> {

@@ -64,12 +64,12 @@ fn check_menu_hints(
             let menu = window.within("popup-menu");
             for (label, key) in [
                 ("Refresh", refresh),
-                ("New folder", "secondary-shift-n"),
+                ("New folder…", "secondary-shift-n"),
                 ("Copy", "secondary-c"),
                 ("Cut", "secondary-x"),
                 ("Paste", "secondary-v"),
-                ("Rename", rename),
-                ("Delete", delete),
+                ("Rename…", rename),
+                ("Delete…", delete),
             ] {
                 let item = menu.find_by_label(label);
                 let hint =
@@ -90,9 +90,9 @@ fn check_menu_hints(
             assert_eq!(
                 groups,
                 [
-                    vec!["Refresh", "New folder"],
+                    vec!["Refresh", "New folder…"],
                     vec!["Copy", "Cut", "Paste"],
-                    vec!["Rename", "Delete"],
+                    vec!["Rename…", "Delete…"],
                 ]
             );
         })
@@ -130,7 +130,13 @@ fn exercise_file_shortcuts(
 
     click(handle, row(handle, "File source.bin", cx), cx);
     press(handle, "secondary-c", cx);
-    double_click(handle, row(handle, "Folder target", cx), cx);
+    press(handle, "up", cx);
+    let open_key = if os == OperatingSystem::Mac {
+        "cmd-down"
+    } else {
+        "enter"
+    };
+    press(handle, open_key, cx);
     wait_for_directory("/target", &view, &runtime, cx);
     press(handle, "secondary-v", cx);
     wait_for_directory("/target", &view, &runtime, cx);
@@ -156,7 +162,8 @@ fn exercise_file_shortcuts(
     let mac = os == OperatingSystem::Mac;
     click(handle, row(handle, "File renamed.bin", cx), cx);
     press(handle, if mac { "cmd-c" } else { "ctrl-x" }, cx);
-    double_click(handle, "files-parent-row", cx);
+    press(handle, "up", cx);
+    press(handle, open_key, cx);
     wait_for_directory("/", &view, &runtime, cx);
     press(handle, if mac { "alt-cmd-v" } else { "ctrl-v" }, cx);
     wait_for_directory("/", &view, &runtime, cx);
@@ -177,6 +184,65 @@ fn exercise_file_shortcuts(
     cx.simulate_prompt_answer("Cancel");
     wait_for_directory("/target", &view, &runtime, cx);
     assert_eq!(fs::read(root.join("target/new.txt")).unwrap(), b"new");
+}
+
+#[gpui_kit::test]
+fn refresh_preserves_row_identity_and_selection_until_the_remote_path_disappears(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+    let original = row(handle, "File hello.bin", cx);
+    click(handle, original.clone(), cx);
+    server.files.lock().unwrap().insert("/a.txt".into(), vec![]);
+    click(handle, "files-refresh", cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(row(handle, "File hello.bin", cx), original);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(original).selected(), Some(true));
+            assert_eq!(view.read(cx).selected_file().unwrap().path, "/hello.bin");
+        })
+        .unwrap();
+    server.files.lock().unwrap().remove("/hello.bin");
+    click(handle, "files-refresh", cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert!(cx.update(|cx| view.read(cx).selected_file().is_none()));
+}
+
+#[gpui_kit::test]
+fn arrows_reveal_selected_rows_beyond_the_viewport_and_stop_at_the_edges(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+    for index in 0..30 {
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert(format!("/nested/file-{index:02}"), vec![]);
+    }
+    cx.simulate_window_resize(handle, gpui_kit::size(px(640.), px(320.)));
+    double_click(handle, row(handle, "Folder nested", cx), cx);
+    wait_for_directory("/nested", &view, &runtime, cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("File inside.bin").is_none());
+            window.press("down", cx);
+            assert_eq!(window.find("files-parent-row").selected(), Some(true));
+            window.press("up", cx);
+            assert_eq!(window.find("files-parent-row").selected(), Some(true));
+            for _ in 0..32 {
+                window.press("down", cx);
+            }
+            let last = window.find_by_label("File inside.bin");
+            assert!(last.visible());
+            assert_eq!(last.selected(), Some(true));
+            window.press("up", cx);
+            assert_eq!(window.find_by_label("File file-29").selected(), Some(true));
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]
@@ -285,8 +351,8 @@ fn background_and_parent_menus_do_not_act_on_a_previous_selection(cx: &mut TestA
         click(handle, row(handle, "File inside.bin", cx), cx);
         assert!(cx.update(|cx| view.read(cx).selected_file().is_some()));
         right_click(handle, target, cx);
-        assert!(cx.update(|cx| view.read(cx).selected.is_none()));
-        for label in ["Rename", "Delete", "Copy", "Cut", "Paste"] {
+        assert!(cx.update(|cx| view.read(cx).selected_entry().is_none()));
+        for label in ["Rename…", "Delete…", "Copy", "Cut", "Paste"] {
             // An enabled menu item dismisses the menu when clicked.
             click_item(handle, label, cx);
             assert!(!cx.has_pending_prompt());
@@ -366,14 +432,14 @@ fn folder_name_dialogs_and_delete_confirmation_apply_to_the_right_clicked_folder
     let (_server, _session, handle, view) = open_server(server, &runtime, cx);
 
     right_click(handle, "files-list-surface", cx);
-    click_item(handle, "New folder", cx);
+    click_item(handle, "New folder…", cx);
     submit_name(handle, "reports", cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert!(root.join("reports").is_dir());
 
     click(handle, row(handle, "File keep.txt", cx), cx);
     right_click(handle, row(handle, "Folder reports", cx), cx);
-    click_item(handle, "Rename", cx);
+    click_item(handle, "Rename…", cx);
     submit_name(handle, "reports 2026", cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert!(root.join("reports 2026").is_dir());
@@ -382,7 +448,7 @@ fn folder_name_dialogs_and_delete_confirmation_apply_to_the_right_clicked_folder
     fs::write(root.join("reports 2026/inside.txt"), b"report").unwrap();
     for answer in ["Cancel", "Delete"] {
         right_click(handle, row(handle, "Folder reports 2026", cx), cx);
-        click_item(handle, "Delete", cx);
+        click_item(handle, "Delete…", cx);
         assert!(cx.pending_prompt().unwrap().0.contains("reports 2026"));
         cx.simulate_prompt_answer(answer);
         wait_for_directory("/", &view, &runtime, cx);

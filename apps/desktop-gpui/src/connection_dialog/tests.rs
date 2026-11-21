@@ -1,7 +1,9 @@
 use super::*;
 use gpui_kit::{
-    AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions, component::WindowExt, size,
-    test::TestWindowExt,
+    AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions,
+    component::WindowExt,
+    px, size,
+    test::{TestQueryExt, TestWindowExt},
 };
 use iterm_core::ssh::Authentication;
 
@@ -54,6 +56,65 @@ fn test_profile(name: &str, host: &str, remember_password: bool) -> SavedConnect
         fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
         remember_password,
     }
+}
+
+#[gpui_kit::test]
+fn tab_follows_the_form_from_host_to_the_footer(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
+    let (handle, form) = open_dialog(Ok(store), cx);
+    handle
+        .update(cx, |_, window, cx| {
+            form.update(cx, |form, cx| form.focus(window, cx));
+            window.render_frame(cx);
+            for label in [
+                "Port",
+                "Username",
+                "Password",
+                "SHA256 fingerprint",
+                "Save connection",
+                "Cancel",
+                "Connect",
+            ] {
+                window.press("tab", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find_by_label(label).focused(), Some(true), "{label}");
+            }
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn long_connection_errors_keep_the_form_and_actions_reachable(cx: &mut TestAppContext) {
+    let (handle, form) = open_dialog(Err("Saved connections are unavailable.".into()), cx);
+    handle
+        .update(cx, |_, window, cx| {
+            let error = "The server returned a detailed connection error. ".repeat(120);
+            form.update(cx, |form, cx| {
+                form.error = Some(error.clone());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let cancel = window.find("cancel-connection");
+            let connect = window.find("connect-ssh");
+            assert!(cancel.visible() && connect.visible());
+            assert!(connect.bounds().bottom() <= window.viewport_size().height);
+            assert!(window.find("connection-profile").visible());
+            let feedback = window.find("connection-error");
+            assert_eq!(feedback.label(), Some(error.as_str()));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                    position: feedback.bounds().origin + gpui_kit::point(px(4.), px(4.)),
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -4.)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.find("connection-error").bounds().top() < feedback.bounds().top());
+            assert_eq!(window.find("connect-ssh").bounds(), connect.bounds());
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]
