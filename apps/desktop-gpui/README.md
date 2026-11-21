@@ -42,7 +42,7 @@ are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH m
 
 ## Remote files
 
-Use the sidebar to switch between **SSH Terminal** and **SFTP Files**. The workspace shortcuts are ⌘1 and ⌘2 on macOS, or Alt+1 and Alt+2 on Windows. Both views share the SSH connection. Switching views preserves the terminal output, current directory and running transfers.
+Use the sidebar to switch between **SSH Terminal** and **SFTP Files**. The workspace shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. Both views share the SSH connection. Switching views preserves the terminal output, current directory and running transfers.
 
 Single-click an entry to select it, or move the selection with the Up and Down arrow keys. With a folder selected, press ⌘↓ on macOS or Enter on Windows to open it. Double-click a folder to open it or double-click `..` to go up one level. The **Up** button also opens the parent. To jump to a directory, enter an absolute or relative path and press Enter. The path field follows the displayed directory. A spinner marks a pending directory request. Refresh keeps the current rows visible and restores the selection if the same remote entry still exists. Long listings use a virtualized list with a draggable scrollbar. Each row shows the name, file size when applicable, local modification time and symbolic permissions (for example, `drwxr-xr-x`). Hover over a truncated name to see it in full.
 

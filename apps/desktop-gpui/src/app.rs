@@ -32,7 +32,7 @@ pub(crate) fn init_app(cx: &mut App) {
     let (terminal_key, files_key) = if cx.platform_info().os == OperatingSystem::Mac {
         ("cmd-1", "cmd-2")
     } else {
-        ("alt-1", "alt-2")
+        ("alt-t", "alt-f")
     };
     cx.bind_keys([
         KeyBinding::new(terminal_key, ShowTerminal, Some("SshWorkspace")),

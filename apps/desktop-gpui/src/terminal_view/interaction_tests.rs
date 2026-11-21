@@ -73,7 +73,7 @@ fn macos_pane_shortcuts_focus_the_visible_view(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn windows_pane_shortcuts_focus_the_visible_view(cx: &mut TestAppContext) {
-    assert_pane_shortcuts(gpui_kit::OperatingSystem::Windows, "alt-1", "alt-2", cx);
+    assert_pane_shortcuts(gpui_kit::OperatingSystem::Windows, "alt-t", "alt-f", cx);
 }
 
 fn assert_pane_shortcuts(
