@@ -414,6 +414,8 @@ fn attrs(size: usize) -> FileAttributes {
     FileAttributes {
         size: Some(size as u64),
         permissions: Some(0o100644),
+        atime: Some(1_700_000_000),
+        mtime: Some(1_700_000_000),
         ..FileAttributes::empty()
     }
 }

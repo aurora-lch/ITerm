@@ -1,9 +1,14 @@
 use std::{future::Future, path::PathBuf};
 
 use gpui_kit::{
-    Context, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy, Task, TestSupportExt,
-    UniformListScrollHandle, Window,
-    component::{ActiveTheme, Disableable, Sizable, button::Button},
+    Context, Div, Entity, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy,
+    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme, Disableable, Icon, Sizable,
+        button::Button,
+        input::{Input, InputEvent, InputState},
+    },
     div,
     prelude::*,
     px, uniform_list,
@@ -37,6 +42,8 @@ enum Transfer {
 pub struct FilesWindow {
     backend: FilesBackend,
     directory: Option<String>,
+    path_input: Entity<InputState>,
+    _path_subscription: Subscription,
     entries: Vec<RemoteEntry>,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -54,6 +61,26 @@ impl FilesWindow {
                 .unwrap_or(true)
         });
 
+        let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("files-path")));
+        let path_subscription =
+            cx.subscribe_in(&path_input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.ready() {
+                    let value = input.read(cx).value();
+                    if value.is_empty() {
+                        let path = this.directory.clone().unwrap_or_default();
+                        input.update(cx, |field, cx| field.set_value(path, window, cx));
+                        return;
+                    }
+                    let path = match &this.directory {
+                        Some(base) if !value.starts_with('/') => {
+                            format!("{}/{value}", base.trim_end_matches('/'))
+                        }
+                        _ => value.to_string(),
+                    };
+                    this.list(path, None, window, cx);
+                }
+            });
+
         let mut closed = backend.closed.clone();
         let disconnect = cx.spawn_in(window, async move |this, cx| {
             let _ = closed.wait_for(|closed| *closed).await;
@@ -69,6 +96,8 @@ impl FilesWindow {
         Self {
             backend,
             directory: None,
+            path_input,
+            _path_subscription: path_subscription,
             entries: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::default(),
@@ -174,25 +203,30 @@ impl FilesWindow {
         self.run(
             task,
             Operation::Listing,
-            move |this, result, _, _| match result {
-                Ok((directory, entries)) => {
-                    if this.directory.as_ref() != Some(&directory) && !entries.is_empty() {
-                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            move |this, result, window, cx| {
+                match result {
+                    Ok((directory, entries)) => {
+                        if this.directory.as_ref() != Some(&directory) && !entries.is_empty() {
+                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                        this.directory = Some(directory);
+                        this.entries = entries;
+                        this.selected = None;
+                        this.status = transfer_result.unwrap_or_default();
                     }
-                    this.directory = Some(directory);
-                    this.entries = entries;
-                    this.selected = None;
-                    this.status = transfer_result.unwrap_or_default();
+                    Err(error) => {
+                        this.status = match transfer_result {
+                            Some(message) => tr_args(
+                                "files-refresh-error",
+                                &[("message", &message), ("error", &error)],
+                            ),
+                            None => tr_args("files-load-error", &[("error", &error)]),
+                        };
+                    }
                 }
-                Err(error) => {
-                    this.status = match transfer_result {
-                        Some(message) => tr_args(
-                            "files-refresh-error",
-                            &[("message", &message), ("error", &error)],
-                        ),
-                        None => tr_args("files-load-error", &[("error", &error)]),
-                    };
-                }
+                let path = this.directory.clone().unwrap_or_default();
+                this.path_input
+                    .update(cx, |field, cx| field.set_value(path, window, cx));
             },
             window,
             cx,
@@ -372,6 +406,35 @@ fn suggested_filename(name: &str) -> &str {
     }
 }
 
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1024.;
+    let mut unit = "KiB";
+    for next in ["MiB", "GiB", "TiB", "PiB", "EiB"] {
+        if size < 1024. {
+            break;
+        }
+        size /= 1024.;
+        unit = next;
+    }
+    format!("{size:.1} {unit}")
+}
+
+fn entry_columns(name: Div, size: String, modified: String, permissions: String) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .gap_2()
+        .items_center()
+        .child(name.flex_1().min_w_0())
+        .child(div().w(px(78.)).flex_shrink_0().text_right().child(size))
+        .child(div().w(px(132.)).flex_shrink_0().child(modified))
+        .child(div().w(px(76.)).flex_shrink_0().child(permissions))
+}
+
 impl Render for FilesWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.ready();
@@ -379,13 +442,14 @@ impl Render for FilesWindow {
             let (parent, _) = path.trim_end_matches('/').rsplit_once('/')?;
             Some(if parent.is_empty() { "/" } else { parent }.to_owned())
         });
-        let toolbar = div()
+        let navigation = div()
             .flex()
             .items_center()
             .gap_2()
             .child(
                 Button::new("files-up")
                     .small()
+                    .icon(IconName::ArrowUp)
                     .label(tr("files-up"))
                     .disabled(!ready || parent.is_none())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -394,6 +458,19 @@ impl Render for FilesWindow {
                         }
                     })),
             )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.path_input)
+                        .id("files-path")
+                        .small()
+                        .aria_label(tr("files-path"))
+                        .disabled(!ready),
+                ),
+            );
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(
                 Button::new("files-refresh")
                     .small()
@@ -430,23 +507,51 @@ impl Render for FilesWindow {
                 range
                     .map(|index| {
                         let entry = &this.entries[index];
-                        let kind = if entry.is_dir {
-                            tr("files-kind-folder")
+                        let (icon, kind, tint) = if entry.is_dir {
+                            (IconName::Folder, "files-kind-folder", cx.theme().link)
                         } else if entry.is_file {
-                            tr("files-kind-file")
+                            (
+                                IconName::File,
+                                "files-kind-file",
+                                cx.theme().muted_foreground,
+                            )
                         } else {
-                            tr("files-kind-other")
+                            (
+                                IconName::Info,
+                                "files-kind-other",
+                                cx.theme().muted_foreground,
+                            )
                         };
+                        let name = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(icon).small().text_color(tint))
+                            .child(div().min_w_0().truncate().child(entry.name.clone()));
+                        let size = if entry.is_file {
+                            entry.size.map(file_size)
+                        } else {
+                            None
+                        };
+                        let modified = entry.modified.map(|seconds| {
+                            let time = chrono::DateTime::from_timestamp(i64::from(seconds), 0)
+                                .expect("a u32 timestamp fits in chrono");
+                            time.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string()
+                        });
+                        let permissions = entry
+                            .permissions
+                            .map(|mode| format!("{:04o}", mode & 0o7777));
                         let active = this.ready() && (entry.is_dir || entry.is_file);
                         let hover = cx.theme().list_hover;
                         div()
                             .id(("entry", index))
+                            .aria_label(format!("{} {}", tr(kind), entry.name))
                             .h(px(32.))
                             .px_2()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
                             .when(this.selected == Some(index), |row| {
                                 row.bg(cx.theme().list_active)
                             })
@@ -468,14 +573,12 @@ impl Render for FilesWindow {
                                     }),
                                 )
                             })
-                            .child(div().truncate().child(entry.name.clone()))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(kind),
-                            )
+                            .child(entry_columns(
+                                name,
+                                size.unwrap_or_else(|| "—".into()),
+                                modified.unwrap_or_else(|| "—".into()),
+                                permissions.unwrap_or_else(|| "—".into()),
+                            ))
                             .test_support()
                     })
                     .collect()
@@ -493,18 +596,34 @@ impl Render for FilesWindow {
             .gap_2()
             .font_family(cx.theme().font_family.clone())
             .text_sm()
-            .child(tr_args(
-                "files-panel-title",
-                &[("host", &self.backend.host)],
-            ))
-            .child(toolbar)
-            .when_some(self.directory.clone(), |view, path| {
-                view.child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(path),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().truncate().child(tr_args(
+                        "files-panel-title",
+                        &[("host", &self.backend.host)],
+                    )))
+                    .child(toolbar.flex_shrink_0()),
+            )
+            .child(navigation)
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(entry_columns(
+                        div().child(tr("files-name")),
+                        tr("files-size"),
+                        tr("files-modified"),
+                        tr("files-permissions"),
+                    )),
+            )
             .when(
                 self.directory.is_some() && self.entries.is_empty(),
                 |view| view.child(tr("files-empty")),
@@ -611,6 +730,43 @@ mod tests {
             .update(cx, |_, window, cx| window.click(id, cx))
             .unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn path_bar_tracks_clicked_and_typed_navigation(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (_server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        let path_text = |cx: &mut TestAppContext| {
+            cx.update(|cx| view.read(cx).path_input.read(cx).value().to_string())
+        };
+        let enter_path = |path: &str, cx: &mut TestAppContext| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.click("files-path", cx);
+                    window.press("secondary-a", cx);
+                    window.input(path, cx);
+                    window.press("enter", cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        assert_eq!(path_text(cx), "/");
+        click(handle, ("entry", 0_usize), cx);
+        wait_for_directory("/nested", &view, &runtime, cx);
+        assert_eq!(path_text(cx), "/nested");
+        enter_path("..", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        assert_eq!(path_text(cx), "/");
+        enter_path("/nested", cx);
+        wait_for_directory("/nested", &view, &runtime, cx);
+        enter_path("/missing", cx);
+        wait_for_directory("/nested", &view, &runtime, cx);
+        assert_eq!(path_text(cx), "/nested");
+        assert!(cx.update(|cx| !view.read(cx).status.is_empty()));
+        click(handle, "files-up", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        assert_eq!(path_text(cx), "/");
     }
 
     #[gpui_kit::test]

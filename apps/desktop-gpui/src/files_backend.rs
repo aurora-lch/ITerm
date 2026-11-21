@@ -16,6 +16,9 @@ pub struct RemoteEntry {
     pub path: String,
     pub is_dir: bool,
     pub is_file: bool,
+    pub size: Option<u64>,
+    pub modified: Option<u32>,
+    pub permissions: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -75,12 +78,16 @@ impl FilesBackend {
                 .filter_map(|entry| {
                     let name = entry.file_name();
                     let path = child_path(&directory, &name).ok()?;
-                    let kind = entry.file_type();
+                    let metadata = entry.metadata();
+                    let kind = metadata.file_type();
                     Some(RemoteEntry {
                         name,
                         path,
                         is_dir: kind.is_dir(),
                         is_file: kind.is_file(),
+                        size: metadata.size,
+                        modified: metadata.mtime,
+                        permissions: metadata.permissions,
                     })
                 })
                 .collect();
@@ -238,12 +245,20 @@ pub(crate) mod transfer_tests {
             let nested = &entries[0];
             assert_eq!(nested.path, "/nested");
             assert!(nested.is_dir);
+            assert_eq!(nested.permissions, Some(0o040755));
+            assert_eq!(nested.modified, None);
             assert!(!nested.is_file);
             let (path, children) = files.list(nested.path.clone()).await.unwrap();
             assert_eq!(path, "/nested");
             assert_eq!(children.len(), 1);
             assert_eq!(children[0].path, "/nested/inside.bin");
             assert!(children[0].is_file);
+            assert_eq!(children[0].permissions, Some(0o100644));
+            assert_eq!(children[0].modified, Some(1_700_000_000));
+            assert_eq!(
+                children[0].size,
+                Some(server.files.lock().unwrap()["/nested/inside.bin"].len() as u64)
+            );
             assert_eq!(files.list(format!("{path}/..")).await.unwrap().0, root);
         })
         .await

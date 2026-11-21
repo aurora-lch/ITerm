@@ -1,5 +1,10 @@
 files-panel-title = SFTP — { $host }
 files-up = Up
+files-path = Remote directory path
+files-name = Name
+files-size = Size
+files-modified = Last modified
+files-permissions = Permissions
 files-refresh = Refresh
 files-upload = Upload…
 files-download = Download…

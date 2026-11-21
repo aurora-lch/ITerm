@@ -1,5 +1,10 @@
 files-panel-title = SFTP — { $host }
 files-up = 上一级
+files-path = 远程目录路径
+files-name = 名称
+files-size = 大小
+files-modified = 最近修改时间
+files-permissions = 权限
 files-refresh = 刷新
 files-upload = 上传…
 files-download = 下载…
