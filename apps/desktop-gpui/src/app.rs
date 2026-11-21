@@ -1,9 +1,9 @@
 use std::{cell::Cell, time::Duration};
 
 use gpui_kit::{
-    App, Context, Entity, KeyBinding, Menu, MenuItem, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions,
-    component::{ActiveTheme, Theme, ThemeMode, WindowExt},
+    App, Context, Entity, Focusable, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    component::{ActiveTheme, Theme, WindowExt},
     div,
     prelude::*,
     px, size,
@@ -16,7 +16,9 @@ use crate::{
     files_window::FilesWindow,
     i18n::{component_locale, tr, tr_args},
     saved_connections::ConnectionStore,
-    terminal_view::{CopySelection, Notice, Paste, SendBacktab, SendTab, TerminalView},
+    terminal_view::{
+        CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowTerminal, TerminalView,
+    },
 };
 
 actions!(desktop, [Quit, CloseWindow, NewConnection]);
@@ -27,15 +29,21 @@ pub(crate) fn init_app(cx: &mut App) {
     gpui_kit::base::LayoutDirection::from_locale(locale).set_global(cx);
     gpui_kit::init(cx);
     FilesWindow::bind_keys(cx);
-    Theme::change(ThemeMode::Dark, None, cx);
+    let (terminal_key, files_key) = if cx.platform_info().os == OperatingSystem::Mac {
+        ("cmd-1", "cmd-2")
+    } else {
+        ("alt-1", "alt-2")
+    };
     cx.bind_keys([
+        KeyBinding::new(terminal_key, ShowTerminal, Some("SshWorkspace")),
+        KeyBinding::new(files_key, ShowFiles, Some("SshWorkspace")),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-n", NewConnection, None),
         KeyBinding::new("cmd-c", CopySelection, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
-        KeyBinding::new("tab", SendTab, Some("Terminal")),
-        KeyBinding::new("shift-tab", SendBacktab, Some("Terminal")),
+        KeyBinding::new("tab", SendTab, Some("Terminal && connected")),
+        KeyBinding::new("shift-tab", SendBacktab, Some("Terminal && connected")),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
@@ -62,16 +70,26 @@ pub(crate) fn init_app(cx: &mut App) {
             });
         }
     });
-    cx.set_menus(vec![Menu {
-        name: "ITerm".into(),
-        disabled: false,
-        items: vec![
-            MenuItem::action(tr("menu-new"), NewConnection),
-            MenuItem::action(tr("menu-close"), CloseWindow),
-            MenuItem::separator(),
-            MenuItem::action(tr("menu-quit"), Quit),
-        ],
-    }]);
+    cx.set_menus(vec![
+        Menu {
+            name: "ITerm".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action(tr("menu-new"), NewConnection),
+                MenuItem::action(tr("menu-close"), CloseWindow),
+                MenuItem::separator(),
+                MenuItem::action(tr("menu-quit"), Quit),
+            ],
+        },
+        Menu {
+            name: tr("menu-view").into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action(tr("sidebar-terminal"), ShowTerminal),
+                MenuItem::action(tr("sidebar-files"), ShowFiles),
+            ],
+        },
+    ]);
 }
 
 pub fn run() {
@@ -127,8 +145,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Theme::sync_system_appearance(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+            })
+            .detach();
         let terminal = cx.new(|cx| TerminalView::new(runtime, cx));
-        terminal.read(cx).focus.clone().focus(window, cx);
+        cx.focus_view(&terminal, window);
         let subscription = cx.subscribe_in(
             &terminal,
             window,
@@ -143,7 +167,7 @@ impl Desktop {
                 }
                 Notice::Connected => {
                     if this.form.is_some() {
-                        let focus = terminal.read(cx).focus.clone();
+                        let focus = terminal.focus_handle(cx);
                         this.dismiss_connection(window, cx);
                         window.defer(cx, move |window, cx| {
                             focus.focus(window, cx);
@@ -263,6 +287,81 @@ impl Render for Desktop {
 mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn reconnecting_from_files_restores_keyboard_focus_to_the_new_file_list(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            connection::ConnectRequest,
+            files_backend::server::{Behavior, DEADLINE, TestServer},
+        };
+        use iterm_core::ssh::Authentication;
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let server = runtime.block_on(TestServer::start(Behavior::Nested));
+        cx.update(init_app);
+        let (window, desktop) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    Desktop::new(
+                        runtime.handle().clone(),
+                        Err("No test store.".into()),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let terminal = cx.update(|cx| desktop.read(cx).terminal.clone());
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("escape", cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("remote-files", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("files-connect").focused(), Some(true));
+                window.press("enter", cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.has_active_dialog(cx));
+                terminal.update(cx, |this, cx| {
+                    this.connect(
+                        ConnectRequest {
+                            config: server.config(),
+                            auth: Authentication::Password("secret".into()),
+                        },
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while cx.update(|cx| desktop.read(cx).form.is_some()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "SSH connection did not complete"
+            );
+            cx.run_until_parked();
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let panel = terminal.read(cx).files_panel.as_ref().unwrap();
+                assert!(panel.focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
+    }
 
     #[gpui_kit::test]
     fn command_w_closes_the_window_while_a_dialog_is_focused(cx: &mut TestAppContext) {

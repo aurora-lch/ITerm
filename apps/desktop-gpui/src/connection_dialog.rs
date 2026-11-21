@@ -1,16 +1,18 @@
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, SharedString, Subscription, Task, Window,
+    App, Context, Entity, EventEmitter, SharedString, Subscription, Task, TestSupportExt, Window,
     component::{
-        Disableable, IndexPath, Sizable,
+        ActiveTheme, Disableable, IndexPath, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         dialog::DialogFooter,
+        form::{Field, Form},
         input::{Input, InputEvent, InputState},
+        scroll::ScrollableElement,
         select::{Select, SelectEvent, SelectItem, SelectState},
     },
     div,
     prelude::*,
-    px, rgb,
+    rems,
 };
 use iterm_core::ssh::{HostKeyDecision, SshConfig};
 use uuid::Uuid;
@@ -470,7 +472,18 @@ impl ConnectionDialog {
             .flex_col()
             .gap_2()
             .when_some(dialog.error.clone(), |view, error| {
-                view.child(div().text_sm().text_color(rgb(0xed8796)).child(error))
+                view.child(
+                    div().h_auto().max_h_16().overflow_y_scrollbar().child(
+                        div()
+                            .id("connection-error")
+                            .role(gpui_kit::Role::Alert)
+                            .aria_label(error.clone())
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error)
+                            .test_support(),
+                    ),
+                )
             })
             .child(
                 DialogFooter::new()
@@ -511,7 +524,11 @@ impl Render for ConnectionDialog {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(tr("connection-verify-host"))
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(tr("connection-verify-host")),
+                )
                 .child(tr_args(
                     "connection-server-address",
                     &[("host", &key.host), ("port", &key.port.to_string())],
@@ -520,106 +537,84 @@ impl Render for ConnectionDialog {
                     "connection-key-algorithm",
                     &[("algorithm", &key.algorithm)],
                 ))
-                .child(key.fingerprint.clone())
-                .child(tr("connection-verify-hint"));
-        }
-        let field = |label: String, input: &Entity<InputState>, index| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_sm().child(label.clone()))
                 .child(
-                    Input::new(input)
-                        .small()
-                        .aria_label(label)
-                        .tab_index(index)
-                        .disabled(busy),
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
+                        .child(key.fingerprint.clone()),
                 )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr("connection-verify-hint")),
+                );
+        }
+        let field = |id: &'static str, input: &Entity<InputState>| {
+            let label = tr(id);
+            Field::new().label(label.clone()).min_w_0().child(
+                Input::new(input)
+                    .id(id)
+                    .small()
+                    .aria_label(label)
+                    .disabled(busy),
+            )
         };
-        let hint = |text: String| div().text_xs().text_color(rgb(0x9098aa)).child(text);
+        let profile = Field::new()
+            .min_w_0()
+            .label(tr("connection-saved-profile"))
+            .col_span(if self.save_connection { 2 } else { 4 })
+            .child(
+                Select::new(&self.picker)
+                    .id("connection-profile")
+                    .accessibility_label(tr("connection-saved-profile"))
+                    .small()
+                    .menu_max_h(rems(10.))
+                    .disabled(self.busy || self.profiles.is_empty()),
+            )
+            .when_some(self.storage_error.clone(), |field, error| {
+                field.description_fn(move |_, cx| {
+                    div()
+                        .id("connection-storage-error")
+                        .role(gpui_kit::Role::Alert)
+                        .aria_label(error.clone())
+                        .text_color(cx.theme().danger)
+                        .child(error.clone())
+                })
+            });
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
-                div()
-                    .flex()
-                    .gap_3()
+                Form::new()
+                    .small()
+                    .columns(4)
+                    .gap_x_3()
+                    .gap_y_2()
+                    .child(profile)
+                    .when(self.save_connection, |form| {
+                        form.child(field("connection-display-name", &self.name).col_span(2))
+                    })
+                    .child(field("connection-host", &self.host).col_span(3))
+                    .child(field("connection-port", &self.port))
+                    .child(field("connection-username", &self.username).col_span(2))
+                    .child(field("connection-password", &self.password).col_span(2))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().child(tr("connection-saved-profile")))
-                            .child(
-                                Select::new(&self.picker)
-                                    .id("connection-profile")
-                                    .accessibility_label(tr("connection-saved-profile"))
-                                    .small()
-                                    .menu_max_h(px(160.))
-                                    .disabled(self.busy || self.profiles.is_empty()),
-                            ),
-                    )
-                    .when(self.save_connection, |row| {
-                        row.child(div().flex_1().min_w_0().child(field(
-                            tr("connection-display-name"),
-                            &self.name,
-                            1,
-                        )))
-                    }),
-            )
-            .when_some(self.storage_error.clone(), |view, error| {
-                view.child(div().text_xs().text_color(rgb(0xed8796)).child(error))
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(field(
-                        tr("connection-host"),
-                        &self.host,
-                        2,
-                    )))
-                    .child(
-                        div()
-                            .w(px(90.))
-                            .child(field(tr("connection-port"), &self.port, 3)),
+                        field("connection-fingerprint", &self.fingerprint)
+                            .col_span(4)
+                            .description(tr("connection-known-hosts-hint")),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(field(
-                        tr("connection-username"),
-                        &self.username,
-                        4,
-                    )))
-                    .child(div().flex_1().min_w_0().child(field(
-                        tr("connection-password"),
-                        &self.password,
-                        5,
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(field(tr("connection-fingerprint"), &self.fingerprint, 6))
-                    .child(hint(tr("connection-known-hosts-hint"))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .gap_y_2()
                     .child(
                         Checkbox::new("save-connection")
                             .label(tr("connection-save"))
-                            .tab_index(7)
                             .small()
                             .checked(self.save_connection)
                             .disabled(
@@ -633,7 +628,6 @@ impl Render for ConnectionDialog {
                     .child(
                         Checkbox::new("remember-password")
                             .label(tr("connection-remember-password"))
-                            .tab_index(8)
                             .small()
                             .checked(self.save_connection && self.remember_password)
                             .disabled(busy || !self.save_connection)
@@ -644,7 +638,12 @@ impl Render for ConnectionDialog {
                     ),
             )
             .when(self.save_connection, |view| {
-                view.child(hint(tr("connection-save-hint")))
+                view.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr("connection-save-hint")),
+                )
             })
     }
 }

@@ -5,9 +5,9 @@ mod pointer;
 use std::time::Duration;
 
 use gpui_kit::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task, UTF16Selection,
-    Window,
+    Action, App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta,
+    Task, UTF16Selection, Window,
     component::{
         ActiveTheme, Placement, Selectable,
         button::{Button, ButtonVariants},
@@ -15,7 +15,7 @@ use gpui_kit::{
     },
     div, point,
     prelude::*,
-    px, rgb, size, svg,
+    px, rems, rgb, size, svg,
 };
 use iterm_core::ssh::{TerminalEvent, TerminalSize as RemoteSize};
 use terminal_alacritty::{Scroll, TermMode, TerminalSize};
@@ -41,11 +41,12 @@ pub enum Notice {
     Ended,
 }
 
-const SIDEBAR_WIDTH: f32 = 52.;
+const SIDEBAR_WIDTH_REMS: f32 = 3.25;
 
 pub struct TerminalView {
     runtime: Handle,
-    pub focus: FocusHandle,
+    focus: FocusHandle,
+    files_connect_focus: FocusHandle,
     terminal: SharedTerminal,
     session: Option<Session>,
     files: Option<FilesBackend>,
@@ -68,11 +69,25 @@ pub struct TerminalView {
 
 impl EventEmitter<Notice> for TerminalView {}
 
+impl Focusable for TerminalView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.showing_files {
+            self.files_panel
+                .as_ref()
+                .map(|panel| panel.focus_handle(cx))
+                .unwrap_or_else(|| self.files_connect_focus.clone())
+        } else {
+            self.focus.clone()
+        }
+    }
+}
+
 impl TerminalView {
     pub fn new(runtime: Handle, cx: &mut Context<Self>) -> Self {
         Self {
             runtime,
             focus: cx.focus_handle(),
+            files_connect_focus: cx.focus_handle().tab_stop(true),
             terminal: new_terminal(TerminalSize {
                 columns: 80,
                 rows: 24,
@@ -432,6 +447,19 @@ impl TerminalView {
 }
 
 impl TerminalView {
+    fn show_pane(&mut self, files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag();
+        self.showing_files = files;
+        if files
+            && self.files_panel.is_none()
+            && let Some(backend) = self.files.clone()
+        {
+            self.files_panel = Some(cx.new(|cx| FilesWindow::new(backend, window, cx)));
+        }
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let family = cx.theme().mono_font_family.clone();
         let font_id = window
@@ -464,7 +492,11 @@ impl TerminalView {
         };
         let terminal_area = div()
             .id("ssh-terminal")
-            .key_context("Terminal")
+            .key_context(if self.connected {
+                "Terminal connected"
+            } else {
+                "Terminal"
+            })
             .track_focus(&self.focus)
             .relative()
             .flex_1()
@@ -472,8 +504,8 @@ impl TerminalView {
             .h_full()
             .overflow_hidden()
             .cursor_text()
-            .bg(rgb(0x15181e))
-            .text_color(rgb(0xe4e7ef))
+            .bg(rgb(terminal_preview::BACKGROUND))
+            .text_color(rgb(terminal_preview::FOREGROUND))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &SendTab, window, cx| {
@@ -528,7 +560,7 @@ impl TerminalView {
                         .absolute()
                         .left(px(f32::from(cursor.point.column.0 as u16) * metrics.width))
                         .top(px((cursor.point.line.0.max(0) as f32) * metrics.height))
-                        .bg(rgb(0x282d40))
+                        .bg(rgb(terminal_preview::COMPOSITION_BACKGROUND))
                         .font_family(family)
                         .text_size(px(14.))
                         .underline()
@@ -572,7 +604,10 @@ impl TerminalView {
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .bg(rgb(0x191c23))
+                        .bg(cx.theme().background)
+                        .text_color(cx.theme().foreground)
+                        .border_t_1()
+                        .border_color(cx.theme().border)
                         .text_sm()
                         .child(self.status.clone())
                         .child(
@@ -593,20 +628,22 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon_color = cx.theme().foreground;
-        let button = |id: &'static str, label: String, bytes: &[u8], selected| {
-            Button::new(id)
-                .ghost()
-                .size(px(40.))
-                .px_0()
-                .child(svg().data(bytes).size(px(20.)).text_color(icon_color))
-                .selected(selected)
-                .accessibility_label(label.clone())
-                .tooltip(label)
-                .tooltip_placement(Placement::Right)
-        };
+        let icon_color = cx.theme().sidebar_foreground;
+        let button =
+            |id: &'static str, label: String, bytes: &[u8], selected, action: &dyn Action| {
+                Button::new(id)
+                    .ghost()
+                    .size(window.rem_size() * 2.5)
+                    .px_0()
+                    .child(svg().data(bytes).size_5().text_color(icon_color))
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(label.clone())
+                    .tooltip_with_action(label, action, Some("SshWorkspace"))
+                    .tooltip_placement(Placement::Right)
+            };
         let sidebar = div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(rems(SIDEBAR_WIDTH_REMS))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -616,19 +653,16 @@ impl Render for TerminalView {
             .gap_1()
             .bg(cx.theme().sidebar)
             .border_r_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().sidebar_border)
             .child(
                 button(
                     "ssh-view",
                     tr("sidebar-terminal"),
                     include_bytes!("../assets/icons/ssh.svg"),
                     !self.showing_files,
+                    &ShowTerminal,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.showing_files = false;
-                    this.focus.focus(window, cx);
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.show_pane(false, window, cx))),
             )
             .child(
                 button(
@@ -636,22 +670,9 @@ impl Render for TerminalView {
                     tr("sidebar-files"),
                     include_bytes!("../assets/icons/sftp.svg"),
                     self.showing_files,
+                    &ShowFiles,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.finish_drag();
-                    this.showing_files = true;
-                    if this.files_panel.is_none()
-                        && let Some(backend) = this.files.clone()
-                    {
-                        this.files_panel = Some(cx.new(|cx| FilesWindow::new(backend, window, cx)));
-                    }
-                    if let Some(panel) = &this.files_panel {
-                        cx.focus_view(panel, window);
-                    } else {
-                        window.blur(cx);
-                    }
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.show_pane(true, window, cx))),
             );
         let content = if !self.showing_files {
             self.render_terminal(window, cx).into_any_element()
@@ -665,9 +686,11 @@ impl Render for TerminalView {
                 .items_center()
                 .justify_center()
                 .gap_3()
+                .text_color(cx.theme().muted_foreground)
                 .child(tr("sidebar-files-connect-hint"))
                 .child(
                     Button::new("files-connect")
+                        .track_focus(&self.files_connect_focus)
                         .label(tr("dialog-connect-title"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(NewConnection), cx);
@@ -678,12 +701,31 @@ impl Render for TerminalView {
         div()
             .size_full()
             .flex()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .key_context("SshWorkspace")
+            .on_action(
+                cx.listener(|this, _: &ShowTerminal, window, cx| this.show_pane(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowFiles, window, cx| this.show_pane(true, window, cx)),
+            )
             .child(sidebar)
             .child(div().flex_1().min_w_0().h_full().child(content))
     }
 }
 
-gpui_kit::actions!(terminal, [CopySelection, Paste, SendTab, SendBacktab]);
+gpui_kit::actions!(
+    terminal,
+    [
+        CopySelection,
+        Paste,
+        SendTab,
+        SendBacktab,
+        ShowFiles,
+        ShowTerminal
+    ]
+);
 
 /// Convert native UTF-16 ranges to UTF-8 boundaries without splitting a scalar.
 /// Native text services may ask for a subrange inside a surrogate pair.
@@ -930,11 +972,12 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.press("tab", cx);
                 window.press("shift-tab", cx);
+                window.press("ctrl-shift-2", cx);
                 window.input("界", cx);
             })
             .unwrap();
         runtime.block_on(async {
-            for expected in [b"\t".as_slice(), b"\x1b[Z", "界".as_bytes()] {
+            for expected in [b"\t".as_slice(), b"\x1b[Z", b"\0", "界".as_bytes()] {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
                         let actual = observed.recv().await.unwrap();
@@ -1124,7 +1167,7 @@ mod tests {
                 assert_eq!(
                     view.bounds.size.width
                         + px(terminal_scrollbar::GUTTER_WIDTH)
-                        + px(SIDEBAR_WIDTH),
+                        + window.rem_size() * SIDEBAR_WIDTH_REMS,
                     window.viewport_size().width
                 );
                 assert_eq!(

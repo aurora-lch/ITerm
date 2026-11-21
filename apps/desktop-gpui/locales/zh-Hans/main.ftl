@@ -1,3 +1,4 @@
+menu-view = 视图
 menu-new = 新建连接…
 menu-close = 关闭窗口
 menu-quit = 退出 ITerm

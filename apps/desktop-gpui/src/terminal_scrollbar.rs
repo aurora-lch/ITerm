@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
     App, Bounds, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    Window, canvas, component::ActiveTheme, div, fill, point, prelude::*, px, size,
 };
 
 pub(super) const GUTTER_WIDTH: f32 = 12.;
@@ -55,7 +55,6 @@ pub(super) fn render(
         .w(px(GUTTER_WIDTH))
         .h_full()
         .flex_shrink_0()
-        .bg(rgb(0x15181e))
         .child(
             canvas(
                 |bounds, window, cx| {
@@ -64,6 +63,7 @@ pub(super) fn render(
                     (hitbox, grab)
                 },
                 move |bounds, (hitbox, grab), window, cx| {
+                    window.paint_quad(fill(bounds, cx.theme().scrollbar));
                     let track = Track::new(f32::from(bounds.size.height), history, rows);
                     if history == 0 || track.travel <= 0. {
                         grab.read(cx).set(None);
@@ -74,7 +74,12 @@ pub(super) fn render(
                         bounds.origin + point(px(3.), px(top)),
                         size(px(GUTTER_WIDTH - 6.), px(track.thumb_height)),
                     );
-                    window.paint_quad(fill(thumb, rgb(0x626b7a)).corner_radii(px(3.)));
+                    let color = if hitbox.is_hovered(window) || grab.read(cx).get().is_some() {
+                        cx.theme().scrollbar_thumb_hover
+                    } else {
+                        cx.theme().scrollbar_thumb
+                    };
+                    window.paint_quad(fill(thumb, color).corner_radii(px(3.)));
                     window.on_mouse_event({
                         let grab = grab.clone();
                         let on_scroll = on_scroll.clone();
@@ -176,6 +181,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn thumb_retains_grab_point_outside_gutter_until_release(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
         let (pane, cx) = cx.add_window_view(|_, _| Pane {
             history: 100,
             offset: 0,
@@ -197,6 +203,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn long_history_preserves_a_grabbable_thumb(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
         let (pane, cx) = cx.add_window_view(|_, _| Pane {
             history: 10_000,
             offset: 0,
@@ -210,6 +217,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn incoming_history_survives_stationary_release(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
         let (pane, cx) = cx.add_window_view(|_, _| Pane {
             history: 100,
             offset: 0,
