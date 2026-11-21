@@ -247,6 +247,9 @@ impl FilesWindow {
         cx: &mut Context<Self>,
     ) {
         self.operation = None;
+        if self.closing {
+            return;
+        }
         let connected = self.connected();
         let Some(row) = self.transfers.rows.iter_mut().find(|row| row.active()) else {
             return;
@@ -318,7 +321,7 @@ impl FilesWindow {
     }
 
     fn pause_upload(&mut self, cx: &mut Context<Self>) {
-        if !self.connected() || self.confirming_close {
+        if !self.connected() {
             return;
         }
         if let Some(Operation::Transfer(task)) = &self.operation
@@ -345,7 +348,6 @@ impl FilesWindow {
         if !self.ready() {
             return;
         }
-        self.operation = Some(Operation::Picker);
         let (label, title, detail) = match action {
             RemoveUpload::Discard => (
                 "files-discard",
@@ -368,7 +370,7 @@ impl FilesWindow {
             ],
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
+        let response = cx.spawn_in(window, async move |this, cx| {
             let confirmed = matches!(answer.await, Ok(1));
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
@@ -383,7 +385,7 @@ impl FilesWindow {
                         });
                         this.run(
                             task,
-                            Operation::Mutation,
+                            Operation::Changing,
                             move |this, result, _, cx| match result {
                                 Ok(()) => {
                                     this.transfers.removal_error = None;
@@ -399,8 +401,10 @@ impl FilesWindow {
                     cx.notify();
                 })
             });
-        })
-        .detach();
+        });
+        self.operation = Some(Operation::Picker {
+            _response: response,
+        });
         cx.notify();
     }
 }

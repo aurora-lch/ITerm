@@ -51,7 +51,10 @@ pub enum Behavior {
     BurstTerminal,
 }
 
+type PtySizes = Arc<Mutex<BTreeMap<ChannelId, (u32, u32)>>>;
+
 pub struct TestServer {
+    pub resizes: PtySizes,
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub closed: mpsc::UnboundedReceiver<ChannelId>,
     pub open_started: Arc<Notify>,
@@ -64,6 +67,7 @@ pub struct TestServer {
     task: JoinHandle<()>,
     transport: Arc<Mutex<Vec<std::net::TcpStream>>>,
     pub connections: Arc<AtomicUsize>,
+    pub password_attempts: Arc<AtomicUsize>,
     disconnects: watch::Receiver<usize>,
 }
 
@@ -111,7 +115,11 @@ impl TestServer {
         let read_started = Arc::new(Notify::new());
         let file_open_started = Arc::new(Notify::new());
         let allow_file_open = Arc::new(Notify::new());
+        let password_attempts = Arc::new(AtomicUsize::new(0));
+        let resizes = PtySizes::default();
         let handler = SshHandler {
+            resizes: resizes.clone(),
+            password_attempts: password_attempts.clone(),
             root,
             files: files.clone(),
             behavior,
@@ -156,6 +164,7 @@ impl TestServer {
             }
         });
         Self {
+            resizes,
             files,
             closed,
             port,
@@ -163,6 +172,7 @@ impl TestServer {
             task,
             transport,
             connections,
+            password_attempts,
             disconnects,
             open_started,
             allow_open,
@@ -228,6 +238,8 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    resizes: PtySizes,
+    password_attempts: Arc<AtomicUsize>,
     root: Option<PathBuf>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
@@ -246,6 +258,8 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            resizes: self.resizes.clone(),
+            password_attempts: self.password_attempts.clone(),
             root: self.root.clone(),
             files: self.files.clone(),
             behavior: self.behavior,
@@ -275,6 +289,7 @@ impl server::Handler for SshHandler {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.password_attempts.fetch_add(1, Ordering::SeqCst);
         Ok(if user == "tester" && password == "secret" {
             Auth::Accept
         } else {
@@ -379,7 +394,11 @@ impl server::Handler for SshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.terminals.contains(&channel) {
-            if matches!(self.behavior, Behavior::BurstTerminal) && bytes == b"burst" {
+            if bytes == b"exit\r" {
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            } else if matches!(self.behavior, Behavior::BurstTerminal) && bytes == b"burst" {
                 for _ in 0..200 {
                     session.data(channel, vec![b'x'; 8 * 1024])?;
                 }
@@ -393,12 +412,16 @@ impl server::Handler for SshHandler {
     async fn window_change_request(
         &mut self,
         channel: ChannelId,
-        _: u32,
-        _: u32,
+        columns: u32,
+        rows: u32,
         _: u32,
         _: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.resizes
+            .lock()
+            .unwrap()
+            .insert(channel, (columns, rows));
         session.data(channel, b"resized".to_vec())?;
         Ok(())
     }

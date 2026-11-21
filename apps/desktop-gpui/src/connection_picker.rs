@@ -1,0 +1,402 @@
+use gpui_kit::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role, SharedString,
+    Subscription, Task, TestSupportExt, Window,
+    component::{
+        ActiveTheme, IndexPath,
+        button::ButtonVariants,
+        input::{Input, InputEvent, InputState},
+        list::{List, ListDelegate, ListEvent, ListItem, ListState},
+        scroll::ScrollableElement,
+    },
+    div,
+    prelude::*,
+};
+
+use crate::{
+    connection::{ConnectRequest, known_hosts},
+    connection_dialog::{DialogEvent, host_key_actions, host_key_details},
+    i18n::tr,
+    saved_connections::{ConnectionStore, SavedConnection},
+    session::HostKeyConfirmation,
+};
+
+#[derive(Default)]
+struct Profiles(Vec<SavedConnection>);
+
+impl ListDelegate for Profiles {
+    type Item = ListItem;
+
+    fn items_count(&self, _: usize, _: &App) -> usize {
+        self.0.len()
+    }
+
+    fn set_selected_index(
+        &mut self,
+        _: Option<IndexPath>,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) {
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let profile = self.0.get(ix.row)?;
+        let title = profile.list_title();
+        Some(
+            ListItem::new(SharedString::from(format!("profile-{}", profile.id)))
+                .accessibility_label(title.clone())
+                .cursor_pointer()
+                .child(div().min_w_0().truncate().child(title)),
+        )
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+    }
+}
+
+pub(crate) struct ConnectionPicker {
+    list: Entity<ListState<Profiles>>,
+    password: Entity<InputState>,
+    store: Result<ConnectionStore, String>,
+    selected: Option<SavedConnection>,
+    loading: Option<Task<()>>,
+    preparing: Option<Task<()>>,
+    storage_error: Option<String>,
+    cancellable: bool,
+    focus: FocusHandle,
+    pub request: Option<ConnectRequest>,
+    pub host_key: Option<HostKeyConfirmation>,
+    pub busy: bool,
+    pub error: Option<String>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl EventEmitter<DialogEvent> for ConnectionPicker {}
+
+impl ConnectionPicker {
+    pub fn new(
+        store: Result<ConnectionStore, String>,
+        cancellable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let list = cx.new(|cx| ListState::new(Profiles::default(), window, cx));
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let list_events = cx.subscribe_in(&list, window, |this, list, event, window, cx| {
+            if let ListEvent::Confirm(ix) = event {
+                let profile = list.read(cx).delegate().0.get(ix.row).cloned();
+                if let Some(profile) = profile {
+                    this.choose(profile, window, cx);
+                }
+            }
+        });
+        let input_events = cx.subscribe_in(&password, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_password(window, cx);
+            }
+        });
+        let mut picker = Self {
+            list,
+            password,
+            store,
+            selected: None,
+            loading: None,
+            preparing: None,
+            storage_error: None,
+            cancellable,
+            focus: cx.focus_handle(),
+            request: None,
+            host_key: None,
+            busy: false,
+            error: None,
+            _subscriptions: [list_events, input_events],
+        };
+        picker.refresh(window, cx);
+        picker
+    }
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_some() || self.loading.is_some() {
+            return;
+        }
+        let store = match &self.store {
+            Ok(store) => store.clone(),
+            Err(error) => {
+                self.storage_error = Some(error.clone());
+                return;
+            }
+        };
+        self.storage_error = None;
+        self.loading = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.list() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.loading = None;
+                let profiles = result.unwrap_or_else(|error| {
+                    this.storage_error = Some(error);
+                    Vec::new()
+                });
+                this.list.update(cx, |list, cx| {
+                    list.delegate_mut().0 = profiles;
+                    list.set_selected_index(None, window, cx);
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(crate) fn set_cancellable(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.cancellable != value {
+            self.cancellable = value;
+            cx.notify();
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub fn display_name(&self, _: &App) -> String {
+        self.selected
+            .as_ref()
+            .map(|profile| profile.name.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preparing = None;
+        self.request = None;
+        self.host_key = None;
+        self.busy = false;
+        self.error = None;
+        self.selected = None;
+        self.clear_password(window, cx);
+        self.list.update(cx, |list, cx| {
+            list.set_selected_index(None, window, cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn clear_password(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.password
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn choose(&mut self, profile: SavedConnection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.preparing.is_some() || self.loading.is_some() {
+            return;
+        }
+        self.clear_password(window, cx);
+        self.selected = Some(profile.clone());
+        self.error = None;
+        if profile.remember_password {
+            let Ok(store) = self.store.clone() else {
+                return;
+            };
+            self.preparing = Some(cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let config = profile.form(String::new()).ssh_config(known_hosts())?;
+                        ConnectRequest::with_password(config, store.connection_password(&profile)?)
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.preparing = None;
+                    this.finish(result, window, cx);
+                });
+            }));
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.preparing.is_some() {
+            return;
+        }
+        let Some(profile) = &self.selected else {
+            return;
+        };
+        let form = profile.form(self.password.read(cx).value().to_string());
+        self.finish(form.connect_request(known_hosts()), window, cx);
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<ConnectRequest, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(request) => {
+                self.busy = true;
+                self.error = None;
+                self.request = Some(request);
+                self.clear_password(window, cx);
+                cx.emit(DialogEvent::Submit);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        // A lookup may finish after the user switched to a different tab.
+        if self.focus.contains_focused(window, cx) {
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for ConnectionPicker {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.busy || self.preparing.is_some() {
+            self.focus.clone()
+        } else if self.selected.is_some() {
+            self.password.focus_handle(cx)
+        } else {
+            self.list.focus_handle(cx)
+        }
+    }
+}
+
+impl Render for ConnectionPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preparing = self.preparing.is_some();
+        let pending = self.busy || preparing;
+        let can_cancel = self.cancellable || self.selected.is_some();
+        let mut view = div()
+            .id("connection-picker")
+            .test_support()
+            .track_focus(&self.focus)
+            .aria_label(tr("picker-title"))
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_3()
+            .when(can_cancel, |view| {
+                view.capture_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        cx.emit(DialogEvent::Cancel);
+                    }
+                }))
+            });
+        if let Some(prompt) = &self.host_key {
+            return view
+                .child(host_key_details(prompt, cx))
+                .child(host_key_actions(&cx.entity(), |picker| {
+                    picker.host_key.take()
+                }));
+        }
+        let empty = self.list.read(cx).delegate().0.is_empty();
+        let status = if self.busy {
+            Some(tr("connection-connecting"))
+        } else if preparing {
+            Some(tr("connection-preparing"))
+        } else if self.loading.is_some() {
+            Some(tr("picker-loading"))
+        } else if empty && self.storage_error.is_none() {
+            Some(tr("picker-empty"))
+        } else {
+            None
+        };
+        view = view.when_some(status, |view, status| {
+            view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(status),
+            )
+        });
+        if let Some(error) = self.error.as_ref().or(self.storage_error.as_ref()) {
+            view = view.child(
+                div().max_h_24().overflow_y_scrollbar().child(
+                    div()
+                        .id("picker-error")
+                        .role(Role::Alert)
+                        .test_support()
+                        .aria_label(error.clone())
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                ),
+            );
+        }
+        if self.storage_error.is_some() && self.store.is_ok() {
+            view = view.child(
+                crate::ui::button("reload-profiles", true)
+                    .self_start()
+                    .label(tr("picker-reload"))
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            );
+        }
+        if !pending {
+            view = view.child(div().flex_1().min_h_0().child(List::new(&self.list)));
+        }
+        if let Some(profile) = self.selected.as_ref().filter(|_| !pending) {
+            let label = tr("connection-password");
+            view = view.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(profile.list_title())
+                    .child(div().text_sm().child(label.clone()))
+                    .child(
+                        Input::new(&self.password)
+                            .id("picker-password")
+                            .aria_label(label),
+                    ),
+            );
+        }
+        if can_cancel {
+            view = view.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        crate::ui::button("cancel-picker", true)
+                            .ghost()
+                            .label(tr("connection-cancel"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Cancel))),
+                    )
+                    .when(self.selected.is_some() && !pending, |actions| {
+                        actions.child(
+                            crate::ui::button("connect-profile", true)
+                                .primary()
+                                .label(tr("connection-connect"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_password(window, cx)
+                                })),
+                        )
+                    }),
+            );
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+mod tests;

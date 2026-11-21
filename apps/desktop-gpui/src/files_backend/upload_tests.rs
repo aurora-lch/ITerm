@@ -41,6 +41,7 @@ async fn reconnect_lists_and_resumes_an_interrupted_upload() {
         assert!(files.forget_upload(checkpoint.id).await.is_err());
         assert!(files.upload(source.clone(), "/".into()).await.is_err());
         drop(upload);
+        drop(files);
         drop(session);
         let (_session, mut files) = start(&server).await;
         files.uploads.directory = Some(store);
@@ -195,7 +196,13 @@ async fn discard_validates_partial_and_preserves_unrelated_files() {
 async fn pause_during_channel_open_keeps_the_upload_available() {
     timeout(DEADLINE, async {
         let server = TestServer::start(super::server::Behavior::DelayedOpen).await;
-        let (_session, mut files) = start(&server).await;
+        let (manager, mut files) = start(&server).await;
+        // The fixture parks channel opens after the shell has started. Open
+        // the independent file tab first so its negotiation completes.
+        let _terminal = manager
+            .open_terminal(files.connection.id(), Default::default())
+            .await
+            .unwrap();
         let local = tempfile::tempdir().unwrap();
         files.uploads.directory = Some(local.path().join("journal"));
         let source = local.path().join("before-open.bin");

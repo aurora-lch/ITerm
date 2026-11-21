@@ -213,13 +213,10 @@ impl FilesWindow {
         let mut controls = div().flex().gap_2().items_center();
         if row.transfer.is_upload() && row.state == TransferState::Running && started {
             controls = controls.child(
-                crate::ui::button(
-                    ("files-task-pause", index),
-                    self.connected() && !self.confirming_close,
-                )
-                .small()
-                .label(tr("files-pause"))
-                .on_click(cx.listener(|this, _, _, cx| this.pause_upload(cx))),
+                crate::ui::button(("files-task-pause", index), self.connected())
+                    .small()
+                    .label(tr("files-pause"))
+                    .on_click(cx.listener(|this, _, _, cx| this.pause_upload(cx))),
             );
         } else if row.can_resume() {
             let transfer = row.transfer.clone();

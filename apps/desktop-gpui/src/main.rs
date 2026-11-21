@@ -1,6 +1,7 @@
 mod app;
 mod connection;
 mod connection_dialog;
+mod connection_picker;
 mod dialog_backdrop;
 mod files_backend;
 mod files_window;
@@ -15,6 +16,7 @@ mod terminal_preview;
 mod terminal_scrollbar;
 mod terminal_view;
 mod ui;
+mod windows_menu;
 
 use std::process::ExitCode;
 

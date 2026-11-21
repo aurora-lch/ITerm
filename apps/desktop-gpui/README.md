@@ -1,9 +1,9 @@
 # ITerm · SSH terminal
 
-A native desktop SSH client built with GPUI Kit 0.10.0. The startup dialog opens
-one password-authenticated remote shell; the terminal fills the application
-content area. Output is parsed by the independent Alacritty adapter, with no
-local echo or sample terminal output.
+A native desktop SSH and SFTP client built with GPUI Kit 0.10.0. At startup,
+**Saved connections** lists local profiles. Select a profile to open a terminal,
+or switch to **SFTP Files** and select a profile to browse files. Each area
+supports multiple tabs. The Alacritty adapter parses remote terminal output.
 
 ## Run on macOS
 
@@ -42,11 +42,11 @@ are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH m
 
 ## Remote files
 
-Use the sidebar to switch between **SSH Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. All three views share the SSH connection. Switching views preserves the terminal output, current directory and running transfers.
+Use the sidebar to switch between **SSH Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. The **New tab** button in either area opens its saved connection list. Select a profile and, if prompted, enter its password. The new tab opens when the shell or SFTP subsystem is ready. Tabs with matching SSH settings and credentials share a transport. Each file tab keeps its own directory, selection and operations while you switch tabs or use the terminal.
 
 Single-click an entry to select it, or move the selection with the Up and Down arrow keys. With a folder selected, press ⌘↓ on macOS or Enter on Windows to open it. Double-click a folder to open it or double-click `..` to go up one level. The **Up** button also opens the parent. To jump to a directory, enter an absolute or relative path and press Enter. The path field follows the displayed directory. A spinner marks a pending directory request. Refresh keeps the current rows visible and restores the selection if the same remote entry still exists. Long listings use a virtualized list with a draggable scrollbar. Each row shows the name, file size when applicable, local modification time and symbolic permissions (for example, `drwxr-xr-x`). Hover over a truncated name to see it in full.
 
-Right-click an entry to copy, cut, rename or delete it. Deleting a directory asks for confirmation and removes its contents. To copy or move an entry within the same connection, choose **Copy** or **Cut**, open the destination directory, then right-click and choose **Paste**. A name conflict preserves the existing item. Moving uses the server’s rename operation, so moves across filesystems depend on the server. An interrupted copy can leave a private temporary folder named `.iterm-copy-…` in the destination. **Refresh** and **New folder** are also available from the list’s background menu.
+Right-click an entry to copy, cut, rename or delete it. Deleting a directory asks for confirmation and removes its contents. To copy or move an entry within the same file tab, choose **Copy** or **Cut**, open the destination directory, then right-click and choose **Paste**. A name conflict preserves the existing item. Moving uses the server’s rename operation, so moves across filesystems depend on the server. An interrupted copy can leave a private temporary folder named `.iterm-copy-…` in the destination. **Refresh** and **New folder** are also available from the list’s background menu.
 
 The context menu shows shortcuts for your platform. With the list focused, use the following keys.
 
@@ -61,14 +61,15 @@ The context menu shows shortcuts for your platform. With the list focused, use t
 
 On macOS, you can also copy an entry with ⌘C, open the destination folder and press ⌥⌘V to move it. Clipboard shortcuts in the path field edit its text.
 
-The toolbar has icons for **Refresh**, **Upload** and **Download**. **Upload** opens a file picker and preserves any existing remote file. To download a file, select it and click **Download**, or right-click it and choose **Download**. Files go directly to your system’s Downloads folder. To choose a different folder, open **Settings** and change **SFTP download folder**. If a file already exists, the new copy gets a numbered name such as `report (1).pdf`. The status message shows the saved path.
+The toolbar has icons for **Refresh**, **Upload** and **Download**. **Upload** opens a file picker and preserves any existing remote file. To download a file, select it and click **Download**, or right-click it and choose **Download**. Files go directly to your system’s Downloads folder. To choose a different folder, open **Settings** and change **SFTP download folder**. If a file already exists, the new copy gets a numbered name such as `report (1).pdf`. The status message shows the saved path. Closing a file tab during a transfer or remote change prompts you to keep the tab or stop its operation. Closing the whole window lists active operations across its file tabs. Stopping an upload can leave a partial file on the server, and remote changes already sent may have taken effect.
 
-Open **Transfer tasks**, directly below **SFTP Files** in the sidebar, to see upload and download progress and speed. You can switch views while a transfer runs. To pause a large upload, use its task row. After reconnecting to the same account and server, open the task list and resume the upload. ITerm saves the task locally and writes to a dedicated partial file in the destination directory. It checks the source and the remote partial file before continuing. The final name appears after the upload completes. **Discard** checks the temporary file before removing it. If it cannot be verified, **Forget local record** lets you leave the remote file in place and start over. Downloads keep their existing numbered-name behavior.
+Open **Transfer tasks**, directly below **SFTP Files** in the sidebar, to see upload and download progress and speed. Select an SFTP tab to see its tasks. You can switch tabs or views while a transfer runs. To pause a large upload, use its task row. After reconnecting to the same account and server, open the task list and resume the upload. ITerm saves the task locally and writes to a dedicated partial file in the destination directory. It checks the source and the remote partial file before continuing. The final name appears after the upload completes. **Discard** checks the temporary file before removing it. If it cannot be verified, **Forget local record** lets you leave the remote file in place and start over. Downloads keep their existing numbered-name behavior.
 
 ## Connect to SSH
 
-Enter a hostname/IP address, port (default 22), username and password in the
-connection dialog. For a one-time connection, leave **Save connection** unchecked.
+Choose **New Connection…** from the ITerm menu to open a new terminal from
+any area. Enter a hostname/IP address, port (default 22), username and password.
+For a one-time connection, leave **Save connection** unchecked.
 To reuse a connection, check **Save connection** and optionally give it a name.
 Clicking **Connect** saves the profile in `~/.ITerm/connections.json` before
 opening the SSH session. The directory and file are private to your user account.
@@ -81,12 +82,18 @@ port, username, or host fingerprint requires entering a password for the new
 target. Connection and authentication errors appear in the dialog for retry.
 Cancel also cancels an in-flight SSH connection.
 
-Host keys are verified against `~/.ssh/known_hosts`. For a new host, the connection dialog
-shows the server's fingerprint. Verify it independently, then choose **Accept
+Host keys are verified against `~/.ssh/known_hosts`. For a new host, the
+connection picker or dialog shows the server's fingerprint. Verify it independently, then choose **Accept
 once** for this connection or **Accept and save** to add it to the trust file.
 **Reject** stops the connection. A changed key is rejected. An explicitly
 configured fingerprint must match the server key. There is no SSH agent, private-key, or
 keyboard-interactive authentication UI in this first version.
+
+## Help menu
+
+Open **Help** in the macOS menu bar or at the top of the Windows app window.
+**Check for Updates…** opens the project's GitHub Releases page in your default
+browser. **Report a Bug…** opens a new GitHub issue for you to fill in.
 
 ## Interaction
 
@@ -104,25 +111,36 @@ keyboard-interactive authentication UI in this first version.
   If input cannot be queued, the session closes and reports the error.
   Option-key text uses the native macOS keyboard layout.
 - Browse scrollback with the mouse wheel or trackpad, drag the scrollbar, or
-  click its track to jump. The thumb at the bottom marks live output.
+  click its track to jump. The thumb overlays the right edge of the terminal
+  when scrollback is available. The bottom position marks live output.
   Alternate-screen applications receive arrow sequences for wheel scrolling
   when alternate scrolling (DEC mode 1007) is enabled. Pointer selection is local.
-- Resize the window to update both the emulator and remote PTY using measured
-  monospace cell widths. There is no fixed 80-column preview.
-- Cmd-N or **New Connection…** opens the dialog. Submitting replaces the current
-  session; cancelling the dialog while an existing shell is active preserves it.
-- Remote exit or transport failure retains the screen with a connection message
-  and a Connect button. There is no automatic reconnection or command replay.
-- Cmd-W/native close closes the window and cancels its connection. Closing the
-  last window quits; Cmd-Q quits directly. Sessions do not survive app exit.
+- Each terminal pane has its own tab bar. Drag a tab to an edge of a terminal
+  to split it, or onto another pane's tab bar to move it there. Moving or closing
+  the last tab in a pane expands its neighbor. The **New tab** button opens
+  saved connections in that pane. Moving a tab keeps its shell connected.
+- Drag the divider to move a guide while the terminal panes stay in place.
+  Release to apply the new sizes and display pending output, or press Escape
+  to cancel. Each shell receives its final PTY dimensions on release.
+- Cmd-N opens **New Connection…**. A successful connection opens a new terminal
+  tab. Cancelling or retrying a failed connection keeps your existing tabs open.
+- The tab close button asks for confirmation on live sessions. An orderly remote
+  shell exit closes that terminal tab automatically. When a transport fails,
+  all its tabs show **Disconnected** and can be closed immediately. Closing the
+  final tab in an area returns to **Saved connections**.
+- Cmd-W and the native window close button close the window. Closing the last
+  window quits the app. Cmd-Q quits directly and releases all sessions.
 
 ## Architecture
 
-`connection_dialog` owns temporary input state. `terminal_view` owns the terminal
-model, focus, rendering and native text input. `session` bridges the UI to the
-application-owned Tokio runtime with bounded output and ordered input/resize
-queues, using core's `SessionManager`. Terminal host replies use that same writer;
-synchronized-update deadlines are serviced even while output is idle.
+The desktop owns the tab groups and shares one core `SessionManager`.
+`connection_dialog` and `connection_picker` own their input and host-key prompts.
+Each `terminal_view` owns its terminal model, focus, rendering and native text
+input. `session` bridges each view to Tokio with bounded output and ordered
+input/resize queues. Terminal host replies use the same writer. Synchronized
+updates expire even when output is idle. Each file tab retains a transport lease
+and opens a separate SFTP channel for each operation. Closing its last session
+releases the transport.
 
 ### Output under load
 
@@ -147,14 +165,12 @@ frame. The 64 KiB budget bounds **new input**, not elapsed lock time: the pinned
 VTE parser can replay a synchronized frame of up to approximately 2 MiB on commit.
 
 Core's existing 1 MiB unread-output overflow protection remains in force. A peer
-flooding the 64-slot non-coalescible lifecycle queue causes an explicit failure;
-transport cleanup completes before waiting for the UI to receive that error.
-Each replacement connection gets its own model, so an old worker cannot write
-into the replacement terminal.
+flooding the 64-slot lifecycle queue causes an explicit failure. The affected
+terminal releases its channel before waiting for the UI to receive the error.
+Other tabs continue using their own channels and terminal models.
 
 The app imports GPUI types through `gpui-kit` only. Do not add legacy GPUI 0.2.2.
-`core` stays independent of the emulator and frontend. Local PTYs,
-multiple tabs and a Swift ABI remain separate work.
+`core` stays independent of the emulator and frontend.
 
 ## Verification
 
@@ -168,8 +184,10 @@ cargo test --locked -p desktop-gpui fragmented_output_throughput -- --ignored --
 
 Tests include connection validation, control/paste encoding, grid sizing and real
 loopback SSH checks for ordered input/output, resize, trailing output after exit
-status and cancellation. GPUI headless tests exercise the dialog, scrollbar,
-drag selection, clipboard actions and right-click menu. The macOS
+status and cancellation. Multi-tab tests cover SFTP-first transport reuse,
+independent shells, transport closure after the last tab, host-key prompts
+and disconnects. GPUI headless tests exercise the dialog, scrollbar, drag
+selection, clipboard actions and right-click menu. The macOS
 workflow builds the native application and runs the workspace tests and lint.
 
 Output regressions additionally cover 4096 SSH data packets with unread repaint
@@ -183,7 +201,7 @@ do not establish native Metal appearance, keyboard layout/IME behavior or system
 clipboard integration. On a Mac, check startup/Cancel/retry, password masking,
 typing and Ctrl-C, `vim` navigation, Unicode/IME, dragging through scrollback,
 copying into another app, pasting from its clipboard, resizing, remote exit,
-Cmd-N replacement, and native/Cmd-W/Cmd-Q closure with an actual SSH server.
+Cmd-N with existing tabs, and native/Cmd-W/Cmd-Q closure with an actual SSH server.
 
 Application-keypad mode is not implemented: the pinned macOS GPUI keystroke API
 does not distinguish most keypad digits from the main keyboard.

@@ -259,7 +259,6 @@ impl FilesWindow {
     }
 
     fn confirm_delete(&mut self, entry: RemoteEntry, window: &mut Window, cx: &mut Context<Self>) {
-        self.operation = Some(Operation::Picker);
         let answer = window.prompt(
             PromptLevel::Warning,
             &tr_args("files-action-confirm-delete", &[("name", &entry.name)]),
@@ -270,7 +269,7 @@ impl FilesWindow {
             ],
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| {
+        let response = cx.spawn_in(window, async move |this, cx| {
             let confirmed = matches!(answer.await, Ok(1));
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
@@ -281,8 +280,10 @@ impl FilesWindow {
                     cx.notify();
                 })
             });
-        })
-        .detach();
+        });
+        self.operation = Some(Operation::Picker {
+            _response: response,
+        });
         cx.notify();
     }
 
@@ -315,6 +316,14 @@ impl FilesWindow {
                 )
             }
         };
+        let (progress, name) = match &op {
+            Mutation::Create(name) => ("files-creating", name),
+            Mutation::Rename(entry, _) => ("files-renaming", &entry.name),
+            Mutation::Delete(entry) => ("files-deleting", &entry.name),
+            Mutation::Paste(source) if source.cut => ("files-moving", &source.entry.name),
+            Mutation::Paste(source) => ("files-copying", &source.entry.name),
+        };
+        self.status = tr_args(progress, &[("name", name)]);
         let backend = self.backend.clone();
         let destination = directory.clone();
         let task = self.backend.runtime.spawn(async move {
@@ -329,10 +338,9 @@ impl FilesWindow {
                 }
             }
         });
-        self.status = tr("files-action-busy");
         self.run(
             task,
-            Operation::Mutation,
+            Operation::Changing,
             move |this, result, window, cx| {
                 if result.is_ok() && clear_clipboard {
                     this.clipboard = None;

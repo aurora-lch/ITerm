@@ -67,3 +67,10 @@ session-window-closed = Window closed.
 session-lifecycle-overflow = Terminal lifecycle queue exceeded; session closed.
 session-input-full = Input could not be queued. The session was closed; reconnect to continue.
 session-input-too-large = Input exceeds the 1 MiB limit. The session was closed.
+
+## Saved connection picker
+
+picker-title = Saved connections
+picker-loading = Loading saved connections…
+picker-empty = No saved connections yet. Choose New Connection… from the ITerm menu to save one.
+picker-reload = Reload connections
