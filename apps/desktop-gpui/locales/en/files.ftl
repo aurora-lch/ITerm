@@ -1,5 +1,6 @@
 files-panel-title = SFTP — { $host }
 files-up = Up
+files-parent-directory = Parent directory
 files-path = Remote directory path
 files-name = Name
 files-size = Size
