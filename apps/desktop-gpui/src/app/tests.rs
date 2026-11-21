@@ -1,0 +1,578 @@
+use super::*;
+use crate::{
+    connection::ConnectRequest,
+    files_backend::server::{Behavior, DEADLINE, TestServer},
+};
+use gpui_kit::{AnyWindowHandle, TestAppContext, test::TestWindowExt};
+use iterm_core::ssh::{Authentication, HostKeyPolicy};
+use std::{sync::atomic::Ordering, time::Instant};
+use tokio::runtime::Runtime;
+
+struct Fixture {
+    runtime: Runtime,
+    window: AnyWindowHandle,
+    desktop: Entity<Desktop>,
+    store: ConnectionStore,
+    _directory: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(cx: &mut TestAppContext) -> Self {
+        // Drive Tokio on the same thread as GPUI's deterministic executor.
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::for_test(directory.path().join("profiles"));
+        cx.update(init_app);
+        let (window, desktop) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Desktop::new(runtime.handle().clone(), Ok(store.clone()), window, cx))
+            })
+            .unwrap()
+        });
+        Self {
+            runtime,
+            window,
+            desktop,
+            store,
+            _directory: directory,
+        }
+    }
+
+    fn wait_for(
+        &self,
+        cx: &mut TestAppContext,
+        description: &str,
+        condition: impl Fn(&Desktop, &App) -> bool,
+    ) {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            cx.run_until_parked();
+            if cx.update(|cx| condition(self.desktop.read(cx), cx)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {description}"
+            );
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    fn press(&self, key: &str, cx: &mut TestAppContext) {
+        self.window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn click_when_visible(&self, id: &str, cx: &mut TestAppContext) {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            cx.run_until_parked();
+            let clicked = self
+                .window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    if window.try_find(id.to_owned()).is_some() {
+                        window.click(id.to_owned(), cx);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap();
+            if clicked {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing control {id}");
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        }
+    }
+
+    fn start(&self, origin: Origin, name: &str, request: ConnectRequest, cx: &mut TestAppContext) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.desktop.update(cx, |this, cx| {
+                    this.start(origin, name.into(), request, window, cx)
+                });
+            })
+            .unwrap();
+    }
+
+    fn add(&self, area: Area, name: &str, server: &TestServer, cx: &mut TestAppContext) -> u64 {
+        let previous = cx.update(|cx| self.desktop.read(cx).groups[area as usize].tabs.len());
+        self.window
+            .update(cx, |_, window, cx| {
+                self.desktop
+                    .update(cx, |this, cx| this.show(Some(area), window, cx));
+            })
+            .unwrap();
+        self.start(Origin::Picker(area), name, request(server), cx);
+        self.wait_for(cx, "new session tab", |desktop, _| {
+            desktop.groups[area as usize].tabs.len() == previous + 1
+        });
+        cx.update(|cx| {
+            self.desktop.read(cx).groups[area as usize]
+                .tabs
+                .last()
+                .unwrap()
+                .id
+        })
+    }
+
+    fn close(&self, area: Area, id: u64, cx: &mut TestAppContext) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.desktop
+                    .update(cx, |this, cx| this.request_tab_close(area, id, window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+fn request(server: &TestServer) -> ConnectRequest {
+    ConnectRequest {
+        config: server.config(),
+        auth: Authentication::Password("secret".into()),
+    }
+}
+
+#[gpui_kit::test]
+fn file_and_terminal_tabs_share_only_matching_transports(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let first = app.runtime.block_on(TestServer::start(Behavior::Nested));
+    let other = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let first_file = app.add(Area::Files, "work", &first, cx);
+    cx.update(|cx| {
+        assert!(
+            app.desktop.read(cx).groups[Area::Terminal as usize]
+                .tabs
+                .is_empty()
+        )
+    });
+    let second_file = app.add(Area::Files, "work", &first, cx);
+    let terminal = app.add(Area::Terminal, "work", &first, cx);
+    app.add(Area::Terminal, "other", &other, cx);
+    assert_eq!(first.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(other.connections.load(Ordering::SeqCst), 1);
+    cx.update(|cx| {
+        let files = &app.desktop.read(cx).groups[Area::Files as usize].tabs;
+        let (TabView::Files(a), TabView::Files(b)) = (&files[0].view, &files[1].view) else {
+            panic!("both requests must create file views");
+        };
+        assert_ne!(a.entity_id(), b.entity_id());
+        assert_eq!(files[0].name, "work");
+        assert_ne!(files[0].name, files[1].name);
+    });
+
+    // Closing a background tab addresses the original stable id, even with duplicate names.
+    app.close(Area::Files, first_file, cx);
+    assert!(cx.pending_prompt().is_some());
+    cx.simulate_prompt_answer(&tr("tab-keep"));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            app.desktop.read(cx).groups[Area::Files as usize].tabs.len(),
+            2
+        )
+    });
+    for (area, id) in [(Area::Files, first_file), (Area::Terminal, terminal)] {
+        app.close(area, id, cx);
+        assert!(cx.pending_prompt().is_some());
+        cx.simulate_prompt_answer(&tr("tab-close"));
+        app.wait_for(cx, "confirmed tab removal", |desktop, _| {
+            desktop.groups[area as usize]
+                .tabs
+                .iter()
+                .all(|tab| tab.id != id)
+        });
+    }
+
+    // An idle file tab still owns the transport after the shell has closed.
+    app.add(Area::Terminal, "again", &first, cx);
+    assert_eq!(first.connections.load(Ordering::SeqCst), 1);
+    cx.update(|cx| {
+        let tabs = &app.desktop.read(cx).groups[Area::Files as usize].tabs;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, second_file);
+    });
+}
+
+#[gpui_kit::test]
+fn menu_connection_from_files_owns_its_host_key_prompt(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let file = app.add(Area::Files, "files", &server, cx);
+    app.press("cmd-n", cx);
+    let mut connection = request(&server);
+    let directory = tempfile::tempdir().unwrap();
+    connection.config.host_key =
+        HostKeyPolicy::ConfirmUnknown(directory.path().join("known_hosts"));
+    app.start(Origin::Dialog, "new shell", connection, cx);
+    app.wait_for(
+        cx,
+        "menu form to receive its host-key prompt",
+        |desktop, cx| {
+            desktop
+                .form
+                .as_ref()
+                .is_some_and(|form| form.read(cx).host_key.is_some())
+        },
+    );
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("accept-once", cx);
+        })
+        .unwrap();
+    app.wait_for(
+        cx,
+        "terminal created by the application menu",
+        |desktop, _| {
+            desktop.form.is_none() && desktop.groups[Area::Terminal as usize].tabs.len() == 1
+        },
+    );
+    cx.update(|cx| {
+        let desktop = app.desktop.read(cx);
+        assert_eq!(desktop.groups[Area::Files as usize].tabs[0].id, file);
+        assert_eq!(
+            desktop.groups[Area::Terminal as usize].tabs[0].name,
+            "new shell"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn menu_form_validates_cancels_and_preserves_window_shortcut(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    assert!(cx.update(|cx| app.desktop.read(cx).form.is_none()));
+    app.press("cmd-n", cx);
+    app.press("enter", cx);
+    cx.update(|cx| {
+        let form = app.desktop.read(cx).form.as_ref().unwrap().read(cx);
+        assert!(form.error.is_some());
+        assert!(!form.busy);
+    });
+    app.press("escape", cx);
+    assert!(cx.update(|cx| app.desktop.read(cx).form.is_none()));
+    app.press("cmd-n", cx);
+    app.press("cmd-w", cx);
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+#[gpui_kit::test]
+fn rejected_sftp_stays_in_files_picker_and_menu_shell_can_still_connect(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Reject));
+    app.window
+        .update(cx, |_, window, cx| {
+            app.desktop.update(cx, |desktop, cx| {
+                desktop.show(Some(Area::Files), window, cx)
+            });
+        })
+        .unwrap();
+    app.start(Origin::Picker(Area::Files), "files", request(&server), cx);
+    app.wait_for(
+        cx,
+        "file picker to report subsystem rejection",
+        |desktop, cx| {
+            desktop.groups[Area::Files as usize]
+                .picker
+                .as_ref()
+                .is_some_and(|(picker, _)| picker.read(cx).error.is_some())
+        },
+    );
+    cx.update(|cx| {
+        let desktop = app.desktop.read(cx);
+        let files = &desktop.groups[Area::Files as usize];
+        assert!(files.show_picker && files.tabs.is_empty());
+        assert!(desktop.form.is_none());
+        assert!(desktop.groups[Area::Terminal as usize].tabs.is_empty());
+    });
+    app.press("cmd-n", cx);
+    app.start(Origin::Dialog, "", request(&server), cx);
+    app.wait_for(cx, "shell to connect", |desktop, _| {
+        desktop.groups[Area::Terminal as usize].tabs.len() == 1
+    });
+    let config = server.config();
+    let address = connection_address(&config.username, &config.host, config.port);
+    cx.update(|cx| {
+        assert_eq!(
+            app.desktop.read(cx).groups[Area::Terminal as usize].tabs[0].name,
+            address
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn shell_exit_and_transport_loss_have_independent_tab_lifetimes(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let file = app.add(Area::Files, "work", &server, cx);
+    let shell = app.add(Area::Terminal, "work", &server, cx);
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("exit\r".into())));
+    app.press("cmd-v", cx);
+    app.wait_for(cx, "shell exit to remove its tab", |desktop, _| {
+        let terminals = &desktop.groups[Area::Terminal as usize];
+        terminals.tabs.iter().all(|tab| tab.id != shell) && terminals.show_picker
+    });
+    assert!(cx.pending_prompt().is_none());
+    let shell = app.add(Area::Terminal, "another shell", &server, cx);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+
+    server.break_transport();
+    app.wait_for(cx, "both tabs to retain their disconnected session", |desktop, cx| {
+        let files = &desktop.groups[Area::Files as usize].tabs;
+        let terminals = &desktop.groups[Area::Terminal as usize].tabs;
+        matches!(files.first().map(|tab| &tab.view), Some(TabView::Files(view)) if !view.read(cx).connected())
+            && matches!(terminals.first().map(|tab| &tab.view), Some(TabView::Terminal(view)) if !view.read(cx).is_connected())
+    });
+    for (area, id) in [(Area::Terminal, shell), (Area::Files, file)] {
+        app.close(area, id, cx);
+        assert!(cx.pending_prompt().is_none());
+        cx.update(|cx| {
+            let group = &app.desktop.read(cx).groups[area as usize];
+            assert!(group.tabs.is_empty() && group.show_picker && group.picker.is_some());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn default_picker_and_new_tab_open_saved_profiles_in_the_current_area(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let config = server.config();
+    let HostKeyPolicy::Sha256Fingerprint(fingerprint) = config.host_key else {
+        panic!("expected server fixture to have a pinned key");
+    };
+    let profile = crate::saved_connections::SavedConnection {
+        id: uuid::Uuid::new_v4(),
+        name: "example".into(),
+        host: config.host,
+        username: config.username,
+        port: config.port,
+        fingerprint,
+        remember_password: true,
+    };
+    app.store.save(&profile, Some("secret")).unwrap();
+    let row = format!("profile-{}", profile.id);
+    for (area, control) in [(Area::Files, "remote-files"), (Area::Terminal, "ssh-view")] {
+        app.click_when_visible(control, cx);
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("connection-picker").is_some());
+                assert!(window.try_find("files-connect").is_none());
+                assert!(app.desktop.read(cx).groups[area as usize].tabs.is_empty());
+            })
+            .unwrap();
+        app.click_when_visible(&row, cx);
+        app.wait_for(
+            cx,
+            "saved connection to open from the default tab",
+            |desktop, _| {
+                let group = &desktop.groups[area as usize];
+                group.tabs.len() == 1 && !group.show_picker && group.picker.is_none()
+            },
+        );
+    }
+    app.click_when_visible("new-tab", cx);
+    app.click_when_visible(&row, cx);
+    app.wait_for(cx, "second shell from tab bar", |desktop, _| {
+        desktop.groups[Area::Terminal as usize].tabs.len() == 2
+    });
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn window_close_checks_background_transfers(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app
+        .runtime
+        .block_on(TestServer::start(Behavior::SilentRead));
+    let directory = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(directory.path(), cx));
+    for name in ["left", "right"] {
+        app.add(Area::Files, name, &server, cx);
+        app.click_when_visible("/hello.bin", cx);
+        app.click_when_visible("files-download", cx);
+        cx.run_until_parked();
+        app.runtime.block_on(async {
+            tokio::time::timeout(DEADLINE, server.read_started.notified())
+                .await
+                .unwrap();
+        });
+    }
+    app.click_when_visible("ssh-view", cx);
+    app.press("cmd-w", cx);
+    let (title, detail) = cx
+        .pending_prompt()
+        .expect("window close should list both downloads");
+    assert_eq!(title, tr("window-stop-operations"));
+    assert!(
+        detail.contains("left") && detail.contains("right"),
+        "{detail}"
+    );
+    cx.simulate_prompt_answer(&tr("connection-cancel"));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let tabs = &app.desktop.read(cx).groups[Area::Files as usize].tabs;
+        assert_eq!(tabs.len(), 2);
+        for tab in tabs {
+            assert!(matches!(&tab.view, TabView::Files(view) if view.read(cx).busy_operation().is_some()));
+        }
+    });
+    app.press("cmd-w", cx);
+    cx.simulate_prompt_answer(&tr("tab-stop-close"));
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+#[gpui_kit::test]
+fn menu_connection_preserves_a_picker_waiting_for_credentials(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let config = server.config();
+    let profile = crate::saved_connections::SavedConnection {
+        id: uuid::Uuid::new_v4(),
+        name: "awaiting password".into(),
+        host: config.host,
+        username: config.username,
+        port: config.port,
+        fingerprint: String::new(),
+        remember_password: false,
+    };
+    app.store.save(&profile, None).unwrap();
+    app.click_when_visible("new-tab", cx);
+    app.click_when_visible(&format!("profile-{}", profile.id), cx);
+    app.press("cmd-n", cx);
+    app.start(Origin::Dialog, "new shell", request(&server), cx);
+    app.wait_for(cx, "menu session", |desktop, _| {
+        desktop.groups[Area::Terminal as usize].tabs.len() == 1
+    });
+    app.click_when_visible("new-tab", cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("picker-password").visible());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn help_menu_opens_project_pages(cx: &mut TestAppContext) {
+    cx.update(init_app);
+    let menu = cx.update(|cx| {
+        cx.get_menus()
+            .unwrap()
+            .into_iter()
+            .find(|menu| menu.name.as_ref() == "Help")
+            .expect("Help menu")
+    });
+    assert_eq!(menu.items.len(), 2);
+    for (item, (label, url)) in menu.items.iter().zip([
+        (
+            "Check for Updates…",
+            "https://github.com/aurora-lch/ITerm/releases",
+        ),
+        (
+            "Report a Bug…",
+            "https://github.com/aurora-lch/ITerm/issues/new",
+        ),
+    ]) {
+        let gpui_kit::OwnedMenuItem::Action { name, action, .. } = item else {
+            panic!("expected a Help action");
+        };
+        assert_eq!(name, label);
+        cx.update(|cx| cx.dispatch_action(action.as_ref()));
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+    }
+}
+
+#[gpui_kit::test]
+fn windows_help_menu_opens_from_the_workspace(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        MouseButton, PlatformInfo, PlatformTarget,
+        test::{TestEventExt, TestQueryExt},
+    };
+
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Windows,
+        target: PlatformTarget::Native,
+    });
+    cx.update(init_app);
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (window, _) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                Desktop::new(
+                    runtime.handle().clone(),
+                    Err("No test store.".into()),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+    let workspace_focus = window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let workspace_focus = window.focused(cx).unwrap();
+            let help = window.find_by_label("Help").bounds().center();
+            window.pointer_move(help, None, cx);
+            window.pointer_down(help, MouseButton::Left, cx);
+            window.pointer_up(help, MouseButton::Left, cx);
+            let commands = window.find_all_by_role(gpui_kit::Role::MenuItem);
+            assert_eq!(commands.len(), 2);
+            for (command, label) in commands.iter().zip(["Check for Updates…", "Report a Bug…"])
+            {
+                // The cursor-bearing content must cover the complete clickable row.
+                assert_eq!(window.find_by_label(label).bounds(), command.bounds());
+            }
+            let view = window.find_by_label("View").bounds().center();
+            window.pointer_move(view, None, cx);
+            assert!(
+                window
+                    .within("popup-menu")
+                    .find_by_label("SSH Terminal")
+                    .visible()
+            );
+            window.press("right", cx);
+            assert!(window.find_by_label("Check for Updates…").visible());
+            window.press("escape", cx);
+            workspace_focus
+        })
+        .unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let help = window.find_by_label("Help").bounds().center();
+            assert!(window.try_find("popup-menu").is_none());
+            assert_eq!(window.focused(cx), Some(workspace_focus));
+            window.pointer_move(help, None, cx);
+            window.pointer_down(help, MouseButton::Left, cx);
+            window.pointer_up(help, MouseButton::Left, cx);
+            let report = window.find_by_label("Report a Bug…").bounds().center();
+            window.pointer_down(report, MouseButton::Left, cx);
+            window.pointer_up(report, MouseButton::Left, cx);
+        })
+        .unwrap();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/aurora-lch/ITerm/issues/new")
+    );
+}

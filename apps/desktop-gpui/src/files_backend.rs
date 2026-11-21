@@ -1,4 +1,4 @@
-//! File operations on the authenticated transport belonging to one terminal.
+//! Independent SFTP operations on the authenticated transport retained by a file tab.
 
 mod download;
 mod operations;
@@ -7,7 +7,7 @@ use std::{fmt::Display, future::Future, path::PathBuf};
 
 use iterm_core::{
     sftp::{self, Overwrite, protocol::FileType},
-    ssh::SshConnection,
+    ssh::{ConnectionState, SshConnection},
 };
 use tokio::{runtime::Handle, sync::watch};
 
@@ -27,18 +27,33 @@ pub struct RemoteEntry {
 pub struct FilesBackend {
     pub host: String,
     pub runtime: Handle,
-    pub closed: watch::Receiver<bool>,
+    pub closed: watch::Receiver<ConnectionState>,
     connection: SshConnection,
 }
 
 impl FilesBackend {
-    pub fn new(host: String, connection: SshConnection, closed: watch::Receiver<bool>) -> Self {
-        Self {
+    pub async fn open(host: String, connection: SshConnection) -> Result<Self, String> {
+        let backend = Self {
             host,
             runtime: Handle::current(),
-            closed,
+            closed: connection.subscribe(),
             connection,
-        }
+        };
+        // Complete subsystem negotiation, including its version handshake, before
+        // the UI commits the tab. Directory reads and transfers own new channels.
+        drop(backend.open_channel().await?);
+        Ok(backend)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.connection.is_open()
+    }
+
+    pub async fn wait_closed(&self) {
+        let mut state = self.closed.clone();
+        let _ = state
+            .wait_for(|state| *state != ConnectionState::Connected)
+            .await;
     }
 
     async fn open_channel(&self) -> Result<sftp::SftpSession, String> {
@@ -52,10 +67,9 @@ impl FilesBackend {
         &self,
         operation: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
-        let mut closed = self.closed.clone();
         tokio::select! {
             biased;
-            _ = closed.wait_for(|closed| *closed) => Err(tr("files-session-ended")),
+            _ = self.wait_closed() => Err(tr("files-session-ended")),
             result = operation => result,
         }
     }
@@ -197,39 +211,34 @@ pub(crate) mod transfer_tests {
     use super::server::{Behavior, DEADLINE, TestServer};
     use crate::{
         connection::ConnectRequest,
-        session::{Command, Session, SessionEvent},
+        session::{Command, FilesSession, FilesSessionEvent, Session, SessionEvent},
     };
-    use iterm_core::ssh::{Authentication, TerminalSize};
+    use iterm_core::{
+        session::SessionManager,
+        ssh::{Authentication, TerminalSize},
+    };
     use tokio::{runtime::Handle, time::timeout};
 
-    pub(crate) async fn start(server: &TestServer) -> (Session, super::FilesBackend) {
-        start_with_model(
-            server,
-            crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
-                columns: 80,
-                rows: 24,
-            }),
-        )
-        .await
+    pub(super) fn request(server: &TestServer) -> ConnectRequest {
+        ConnectRequest {
+            config: server.config(),
+            auth: Authentication::Password("secret".into()),
+        }
     }
 
-    async fn start_with_model(
-        server: &TestServer,
-        model: crate::terminal_output::SharedTerminal,
-    ) -> (Session, super::FilesBackend) {
-        let session = Session::start(
-            &Handle::current(),
-            ConnectRequest {
-                config: server.config(),
-                auth: Authentication::Password("secret".into()),
-            },
-            TerminalSize::default(),
-            model,
-        );
-        let SessionEvent::Ready(files) = session.events.recv().await.unwrap() else {
-            panic!("expected authenticated session")
-        };
-        (session, files)
+    pub(crate) async fn start(server: &TestServer) -> (SessionManager, super::FilesBackend) {
+        let manager = SessionManager::new();
+        let backend = open(server, &manager).await;
+        (manager, backend)
+    }
+
+    pub(super) async fn open(server: &TestServer, manager: &SessionManager) -> super::FilesBackend {
+        let pending = FilesSession::start(&Handle::current(), manager.clone(), request(server));
+        match pending.events.recv().await.unwrap() {
+            FilesSessionEvent::Ready(backend) => backend,
+            FilesSessionEvent::Failed(error) => panic!("{error}"),
+            _ => panic!("unexpected key prompt"),
+        }
     }
 
     #[tokio::test]
@@ -330,6 +339,7 @@ pub(crate) mod transfer_tests {
             let (_session, files) = start(&server).await;
             let temp = tempfile::tempdir().unwrap();
             let directory = temp.path();
+            server.channel_closed().await; // initial subsystem probe
             let mut download = Box::pin(files.download("/hello.bin".into(), directory.to_owned()));
             tokio::select! {
                 _ = server.read_started.notified() => {}
@@ -403,8 +413,23 @@ pub(crate) mod transfer_tests {
                 columns: 80,
                 rows: 24,
             });
-            let (session, files) = start_with_model(&server, model.clone()).await;
-            assert!(files.list(".".into()).await.is_err());
+            let manager = SessionManager::new();
+            let session = Session::start_shared(
+                &Handle::current(),
+                manager.clone(),
+                request(&server),
+                TerminalSize::default(),
+                model.clone(),
+            );
+            assert!(matches!(
+                session.events.recv().await.unwrap(),
+                SessionEvent::Ready
+            ));
+            let pending = FilesSession::start(&Handle::current(), manager, request(&server));
+            let FilesSessionEvent::Failed(message) = pending.events.recv().await.unwrap() else {
+                panic!("expected SFTP subsystem rejection")
+            };
+            assert!(message.contains("sftp"));
             session.send(Command::Write(b"hello".to_vec())).unwrap();
             loop {
                 session.redraws.recv().await.unwrap();
@@ -423,6 +448,9 @@ pub(crate) mod transfer_tests {
         .unwrap();
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod operations_tests;

@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::i18n::{tr, tr_args};
+use crate::{
+    connection::{ConnectionForm, connection_address},
+    i18n::{tr, tr_args},
+};
 use keychain::{Passwords, SystemKeychain};
 
 /// The on-disk schema is intentionally separate from the form and its password.
@@ -30,6 +33,29 @@ pub struct SavedConnection {
 }
 
 impl SavedConnection {
+    pub fn list_title(&self) -> String {
+        let address = connection_address(&self.username, &self.host, self.port);
+        let name = self.name.trim();
+        if name.is_empty() || name == address {
+            address
+        } else {
+            tr_args(
+                "connection-profile-title",
+                &[("name", name), ("address", &address)],
+            )
+        }
+    }
+
+    pub fn form(&self, password: String) -> ConnectionForm {
+        ConnectionForm {
+            host: self.host.clone(),
+            port: self.port.to_string(),
+            username: self.username.clone(),
+            fingerprint: self.fingerprint.clone(),
+            password,
+        }
+    }
+
     fn account(&self) -> String {
         // An edited or copied JSON entry must not redirect another login's password.
         serde_json::to_string(&(
@@ -99,6 +125,13 @@ impl ConnectionStore {
         } else {
             Ok(None)
         }
+    }
+
+    pub fn connection_password(&self, profile: &SavedConnection) -> Result<String, String> {
+        self.password(profile)
+            .map_err(|error| tr_args("connection-password-retry", &[("error", &error)]))?
+            .filter(|secret| !secret.is_empty())
+            .ok_or_else(|| tr("connection-password-missing"))
     }
 
     /// `typed_password` replaces a remembered credential. A metadata-only edit

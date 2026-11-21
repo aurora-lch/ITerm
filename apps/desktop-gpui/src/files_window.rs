@@ -23,6 +23,7 @@ use gpui_kit::{
     prelude::*,
     uniform_list,
 };
+use iterm_core::ssh::ConnectionState;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::{
@@ -33,15 +34,14 @@ use crate::{
 };
 
 enum Operation {
-    Picker,
+    Picker { _response: Task<()> },
     Listing(AbortHandle),
-    Transfer(AbortHandle),
-    Mutation(AbortHandle),
+    Changing(AbortHandle),
 }
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        if let Self::Listing(task) | Self::Transfer(task) | Self::Mutation(task) = self {
+        if let Self::Listing(task) | Self::Changing(task) = self {
             task.abort();
         }
     }
@@ -72,19 +72,13 @@ pub struct FilesWindow {
     file_menu: Option<ContextPopup>,
     scroll: UniformListScrollHandle,
     operation: Option<Operation>,
-    confirming_close: bool,
+    closing: bool,
     status: String,
     _disconnect: Task<()>,
 }
 
 impl FilesWindow {
     pub fn new(backend: FilesBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let view = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            view.update(cx, |view, cx| view.can_close(window, cx))
-                .unwrap_or(true)
-        });
-
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("files-path")));
         let path_subscription =
             cx.subscribe_in(&path_input, window, |this, input, event, window, cx| {
@@ -107,7 +101,9 @@ impl FilesWindow {
 
         let mut closed = backend.closed.clone();
         let disconnect = cx.spawn_in(window, async move |this, cx| {
-            let _ = closed.wait_for(|closed| *closed).await;
+            let _ = closed
+                .wait_for(|state| *state != ConnectionState::Connected)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.operation = None;
                 this.status = tr("files-disconnected");
@@ -129,18 +125,18 @@ impl FilesWindow {
             file_menu: None,
             scroll: UniformListScrollHandle::default(),
             operation: None,
-            confirming_close: false,
+            closing: false,
             status: String::new(),
             _disconnect: disconnect,
         }
     }
 
-    fn connected(&self) -> bool {
-        !*self.backend.closed.borrow() && self.backend.closed.has_changed().is_ok()
+    pub(crate) fn connected(&self) -> bool {
+        !self.closing && self.backend.is_open()
     }
 
     fn ready(&self) -> bool {
-        self.connected() && self.operation.is_none() && !self.confirming_close
+        self.connected() && self.operation.is_none()
     }
 
     fn parent_directory(&self) -> Option<&str> {
@@ -217,57 +213,15 @@ impl FilesWindow {
         }
     }
 
-    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_close(window, cx) {
-            window.remove_window();
-        }
+    pub(crate) fn busy_operation(&self) -> Option<String> {
+        matches!(self.operation, Some(Operation::Changing(_))).then(|| self.status.clone())
     }
 
-    fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.confirming_close {
-            return false;
-        }
-        let (title, detail, keep, cancel) = match self.operation {
-            Some(Operation::Transfer(_)) => (
-                "files-confirm-close",
-                "files-confirm-close-detail",
-                "files-keep-transferring",
-                "files-cancel-transfer-close",
-            ),
-            Some(Operation::Mutation(_)) => (
-                "files-action-close",
-                "files-action-close-detail",
-                "files-action-keep",
-                "files-action-stop",
-            ),
-            _ => return true,
-        };
-        self.confirming_close = true;
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &tr(title),
-            Some(&tr(detail)),
-            &[
-                PromptButton::cancel(tr(keep)),
-                PromptButton::new(tr(cancel)),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let close = matches!(answer.await, Ok(1));
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    this.confirming_close = false;
-                    if close {
-                        this.operation = None;
-                        window.remove_window();
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
-        false
+    pub(crate) fn cancel_pending(&mut self) {
+        // A completed request can already have queued its UI callback. Prevent it
+        // from starting a directory refresh after this tab has been closed.
+        self.closing = true;
+        self.operation = None;
     }
 
     fn run<T: Send + 'static>(
@@ -352,8 +306,7 @@ impl FilesWindow {
             multiple: false,
             prompt: Some(tr("files-picker-upload").into()),
         });
-        self.operation = Some(Operation::Picker);
-        cx.spawn_in(window, async move |this, cx| {
+        let response = cx.spawn_in(window, async move |this, cx| {
             let paths = picker.await.unwrap_or_else(|error| Err(error.into()));
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
@@ -380,8 +333,10 @@ impl FilesWindow {
                     cx.notify();
                 })
             });
-        })
-        .detach();
+        });
+        self.operation = Some(Operation::Picker {
+            _response: response,
+        });
         cx.notify();
     }
 
@@ -468,7 +423,7 @@ impl FilesWindow {
         self.status = tr_args(progress, &[("name", &name)]);
         self.run(
             task,
-            Operation::Transfer,
+            Operation::Changing,
             move |this, result, window, cx| match result {
                 Ok((bytes, destination)) => {
                     let message = tr_count(completed, bytes, &[("name", &destination)]);
@@ -968,17 +923,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::{
-        files_backend::{
-            server::{Behavior, DEADLINE, TestServer},
-            transfer_tests::start,
-        },
-        session::Session,
+    use crate::files_backend::{
+        server::{Behavior, DEADLINE, TestServer},
+        transfer_tests::start,
     };
     use gpui_kit::{
-        AnyWindowHandle, ElementId, Entity, TestAppContext, VisualTestContext, WindowOptions, px,
-        test::TestWindowExt,
+        AnyWindowHandle, ElementId, Entity, TestAppContext, WindowOptions, px, test::TestWindowExt,
     };
+    use iterm_core::session::SessionManager;
     use tokio::runtime::{Builder, Runtime};
 
     #[test]
@@ -1006,7 +958,12 @@ mod tests {
         behavior: Behavior,
         runtime: &Runtime,
         cx: &mut TestAppContext,
-    ) -> (TestServer, Session, AnyWindowHandle, Entity<FilesWindow>) {
+    ) -> (
+        TestServer,
+        SessionManager,
+        AnyWindowHandle,
+        Entity<FilesWindow>,
+    ) {
         open_server(runtime.block_on(TestServer::start(behavior)), runtime, cx)
     }
 
@@ -1014,7 +971,12 @@ mod tests {
         server: TestServer,
         runtime: &Runtime,
         cx: &mut TestAppContext,
-    ) -> (TestServer, Session, AnyWindowHandle, Entity<FilesWindow>) {
+    ) -> (
+        TestServer,
+        SessionManager,
+        AnyWindowHandle,
+        Entity<FilesWindow>,
+    ) {
         let (session, backend) = runtime.block_on(start(&server));
         let (handle, view) = mount_panel(backend, cx);
         wait_for_directory("/", &view, runtime, cx);
@@ -1341,7 +1303,7 @@ mod tests {
         click(handle, "files-up", cx);
         wait_for_directory("/", &view, &runtime, cx);
 
-        // A dialog that was open when the terminal closed cannot start a transfer.
+        // A path picker that outlives its underlying transport cannot start a transfer.
         let files = server.files.lock().unwrap().clone();
         click(handle, "files-upload", cx);
         drop(session);
@@ -1354,10 +1316,18 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn keep_or_cancel_transfer_from_native_close_and_command_w(cx: &mut TestAppContext) {
+    fn closing_a_file_tab_cancels_its_download_without_interrupting_a_sibling(
+        cx: &mut TestAppContext,
+    ) {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        let (mut server, _session, handle, view) = open(Behavior::SilentRead, &runtime, cx);
-        runtime.block_on(server.channel_closed()); // initial directory listing
+        let (server, _session, handle, view) = open(Behavior::SilentRead, &runtime, cx);
+        let sibling = handle
+            .update(cx, |_, window, cx| {
+                let backend = view.read(cx).backend.clone();
+                cx.new(|cx| FilesWindow::new(backend, window, cx))
+            })
+            .unwrap();
+        wait_for_directory("/", &sibling, &runtime, cx);
         let temp = tempfile::tempdir().unwrap();
         cx.update(|cx| crate::settings::set_test_download_directory(temp.path(), cx));
         click(handle, "/hello.bin", cx);
@@ -1368,23 +1338,67 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert!(!VisualTestContext::from_window(handle, cx).simulate_close());
-        assert!(cx.pending_prompt().is_some());
-        cx.simulate_prompt_answer("Keep Transferring");
-        cx.run_until_parked();
-        assert!(cx.update(|cx| matches!(view.read(cx).operation, Some(Operation::Transfer(_)))));
+        assert_eq!(
+            cx.update(|cx| view.read(cx).busy_operation()),
+            Some("Downloading hello.bin…".into())
+        );
+        cx.update(|cx| view.update(cx, |view, _| view.cancel_pending()));
 
+        // The sibling can issue a fresh request on the same authenticated connection.
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("/after.bin".into(), vec![]);
         handle
             .update(cx, |_, window, cx| {
-                window.activate_window();
-                window.render_frame(cx);
-                window.press("cmd-w", cx);
+                sibling.update(cx, |panel, cx| panel.list("/".into(), None, window, cx));
             })
             .unwrap();
-        cx.simulate_prompt_answer("Cancel Transfer and Close");
-        cx.run_until_parked();
-        assert!(cx.update(|cx| cx.windows().is_empty()));
-        runtime.block_on(server.channel_closed());
+        wait_for_directory("/", &sibling, &runtime, cx);
+        assert!(cx.update(|cx| {
+            sibling
+                .read(cx)
+                .entries
+                .iter()
+                .any(|entry| entry.name == "after.bin")
+        }));
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_tab_stops_an_upload_waiting_for_remote_open(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _manager, handle, panel) = open(Behavior::DelayedFileOpen, &runtime, cx);
+        let disk = tempfile::tempdir().unwrap();
+        let source = disk.path().join("partial.bin");
+        std::fs::write(&source, b"contents").unwrap();
+        click(handle, "files-upload", cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![source]));
+        cx.run_until_parked();
+        runtime.block_on(async {
+            tokio::time::timeout(DEADLINE, server.file_open_started.notified())
+                .await
+                .unwrap();
+        });
+        let backend = cx.update(|cx| {
+            panel.update(cx, |view, _| {
+                assert_eq!(
+                    view.busy_operation().as_deref(),
+                    Some("Uploading partial.bin…")
+                );
+                let backend = view.backend.clone();
+                view.cancel_pending();
+                backend
+            })
+        });
+        server.allow_file_open.notify_one();
+        let (_, files) = runtime.block_on(backend.list(".".into())).unwrap();
+        // The server had already created the file before returning the open response.
+        assert!(
+            files
+                .iter()
+                .any(|file| file.name == "partial.bin" && file.size == Some(0))
+        );
     }
 }

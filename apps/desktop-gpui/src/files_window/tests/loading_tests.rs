@@ -66,3 +66,36 @@ fn spinner_follows_directory_requests_without_hiding_loaded_rows(cx: &mut TestAp
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn initial_directory_failure_can_be_retried_in_the_same_file_tab(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let home = disk.path().join("remote-home");
+    std::fs::create_dir(&home).unwrap();
+    let server = runtime.block_on(TestServer::start_filesystem(&home));
+    std::fs::remove_dir(&home).unwrap();
+
+    // The SFTP subsystem still succeeds while the user's home directory is missing.
+    let (_manager, backend) = runtime.block_on(start(&server));
+    let (handle, view) = mount_panel(backend, cx);
+    let until = Instant::now() + DEADLINE;
+    loop {
+        cx.run_until_parked();
+        if cx.update(|cx| view.read(cx).status.contains("Could not load")) {
+            break;
+        }
+        assert!(Instant::now() < until, "initial directory error missing");
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("restored.txt"), []).unwrap();
+    click(handle, "files-refresh", cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert!(cx.update(|cx| {
+        view.read(cx)
+            .entries
+            .iter()
+            .any(|entry| entry.name == "restored.txt")
+    }));
+}

@@ -632,3 +632,29 @@ fn right_clicked_file_downloads_to_the_directory_chosen_in_settings(cx: &mut Tes
         server.files.lock().unwrap()["/hello.bin"]
     );
 }
+
+#[gpui_kit::test]
+fn closing_the_tab_stops_a_queued_remote_deletion(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    fs::write(disk.path().join("keep.txt"), b"keep").unwrap();
+    let server = runtime.block_on(TestServer::start_filesystem(disk.path()));
+    let (_server, _manager, handle, panel) = open_server(server, &runtime, cx);
+    right_click(handle, row(handle, "File keep.txt", cx), cx);
+    click_item(handle, "Delete…", cx);
+    assert_delete_prompt("keep.txt", cx);
+    cx.simulate_prompt_answer("Delete");
+    cx.run_until_parked();
+
+    let backend = cx.update(|cx| {
+        panel.update(cx, |view, _| {
+            assert_eq!(view.busy_operation().as_deref(), Some("Deleting keep.txt…"));
+            let backend = view.backend.clone();
+            view.cancel_pending();
+            backend
+        })
+    });
+    let (_, files) = runtime.block_on(backend.list(".".into())).unwrap();
+    assert!(files.iter().any(|entry| entry.name == "keep.txt"));
+    assert_eq!(fs::read(disk.path().join("keep.txt")).unwrap(), b"keep");
+}
