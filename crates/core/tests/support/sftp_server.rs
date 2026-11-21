@@ -49,7 +49,10 @@ pub enum Behavior {
     BurstTerminal,
 }
 
+type PtySizes = Arc<Mutex<BTreeMap<ChannelId, (u32, u32)>>>;
+
 pub struct TestServer {
+    pub resizes: PtySizes,
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub closed: mpsc::UnboundedReceiver<ChannelId>,
     pub open_started: Arc<Notify>,
@@ -111,7 +114,9 @@ impl TestServer {
         let file_open_started = Arc::new(Notify::new());
         let allow_file_open = Arc::new(Notify::new());
         let password_attempts = Arc::new(AtomicUsize::new(0));
+        let resizes = PtySizes::default();
         let handler = SshHandler {
+            resizes: resizes.clone(),
             password_attempts: password_attempts.clone(),
             root,
             files: files.clone(),
@@ -157,6 +162,7 @@ impl TestServer {
             }
         });
         Self {
+            resizes,
             files,
             closed,
             port,
@@ -230,6 +236,7 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    resizes: PtySizes,
     password_attempts: Arc<AtomicUsize>,
     root: Option<PathBuf>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
@@ -249,6 +256,7 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            resizes: self.resizes.clone(),
             password_attempts: self.password_attempts.clone(),
             root: self.root.clone(),
             files: self.files.clone(),
@@ -402,12 +410,16 @@ impl server::Handler for SshHandler {
     async fn window_change_request(
         &mut self,
         channel: ChannelId,
-        _: u32,
-        _: u32,
+        columns: u32,
+        rows: u32,
         _: u32,
         _: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.resizes
+            .lock()
+            .unwrap()
+            .insert(channel, (columns, rows));
         session.data(channel, b"resized".to_vec())?;
         Ok(())
     }

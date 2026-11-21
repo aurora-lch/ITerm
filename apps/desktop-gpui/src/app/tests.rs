@@ -56,6 +56,8 @@ impl Fixture {
             );
             self.runtime
                 .block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+            // Terminal redraw notifications use GPUI's own throttling timer.
+            cx.executor().advance_clock(Duration::from_millis(2));
         }
     }
 
@@ -618,4 +620,412 @@ fn new_tab_scrolls_into_reach_after_overflowing_file_tabs(cx: &mut TestAppContex
         })
         .unwrap();
     cx.update(|cx| assert!(app.desktop.read(cx).groups[Area::Files as usize].show_picker));
+}
+
+fn pane_id(tab: u64) -> (&'static str, usize) {
+    ("terminal-pane", tab as usize)
+}
+
+impl Fixture {
+    fn drag_tab_to_edge(
+        &self,
+        name: &str,
+        target: u64,
+        x_fraction: f32,
+        y_fraction: f32,
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{MouseButton, point, test::TestEventExt};
+        self.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let from = window
+                    .within("terminal-tabs")
+                    .find_by_label(name)
+                    .bounds()
+                    .center();
+                let pane = window.find(pane_id(target)).bounds();
+                let to = point(
+                    pane.left() + pane.size.width * x_fraction,
+                    pane.top() + pane.size.height * y_fraction,
+                );
+                window.pointer_move(from, None, cx);
+                window.pointer_down(from, MouseButton::Left, cx);
+                // Cross the drag threshold over the tab before entering the terminal.
+                window.pointer_move(point(from.x + px(8.), from.y), Some(MouseButton::Left), cx);
+                window.pointer_move(to, Some(MouseButton::Left), cx);
+                window.pointer_up(to, MouseButton::Left, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn terminal_pane_bounds(
+        &self,
+        tab: u64,
+        cx: &mut TestAppContext,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        self.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(pane_id(tab)).bounds()
+            })
+            .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+fn dragging_an_inactive_terminal_tab_splits_and_resizes_two_existing_shells(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{MouseButton, point, test::TestEventExt};
+    let app = Fixture::new(cx);
+    cx.simulate_window_resize(app.window, size(px(1024.), px(700.)));
+    let server = app.runtime.block_on(TestServer::start(Behavior::Nested));
+    let file = app.add(Area::Files, "Files", &server, cx);
+    app.click_when_visible("/nested", cx);
+    let left = app.add(Area::Terminal, "First", &server, cx);
+    let original = app.terminal_pane_bounds(left, cx);
+    app.wait_for(cx, "first shell to report its full-width PTY", |_, _| {
+        !server.resizes.lock().unwrap().is_empty()
+    });
+    let (full_columns, _) = *server.resizes.lock().unwrap().values().next().unwrap();
+    let right = app.add(Area::Terminal, "Second", &server, cx);
+    let entities = |desktop: &Desktop| {
+        desktop.groups[Area::Terminal as usize]
+            .tabs
+            .iter()
+            .map(|tab| {
+                let TabView::Terminal(view) = &tab.view else {
+                    panic!("expected terminal");
+                };
+                (tab.id, view.entity_id())
+            })
+            .collect::<Vec<_>>()
+    };
+    let previous = cx.update(|cx| entities(app.desktop.read(cx)));
+    app.drag_tab_to_edge("First", right, 0.08, 0.5, cx);
+    let left_bounds = app.terminal_pane_bounds(left, cx);
+    let right_bounds = app.terminal_pane_bounds(right, cx);
+    assert!(left_bounds.right() <= right_bounds.left());
+    assert_eq!(left_bounds.left(), original.left());
+    assert_eq!(right_bounds.right(), original.right());
+    assert_eq!(cx.update(|cx| entities(app.desktop.read(cx))), previous);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+
+    // Both shells must receive a narrower PTY before the divider moves.
+    app.wait_for(cx, "both remote PTYs to fit the split", |_, _| {
+        let sizes = server.resizes.lock().unwrap();
+        sizes.len() == 2
+            && sizes
+                .values()
+                .all(|(cols, _)| *cols > 2 && *cols < full_columns)
+    });
+    let before = server.resizes.lock().unwrap().clone();
+    let manager = cx.update(|cx| app.desktop.read(cx).manager.clone());
+    let probe = app
+        .runtime
+        .block_on(manager.open_sftp(manager.connections()[0].id))
+        .unwrap();
+    let divider = point(
+        (left_bounds.right() + right_bounds.left()) / 2.,
+        left_bounds.center().y,
+    );
+    app.window
+        .update(cx, |_, window, cx| {
+            window.pointer_move(divider, None, cx);
+            window.pointer_down(divider, MouseButton::Left, cx);
+        })
+        .unwrap();
+    for dx in [32., 64., 96.] {
+        app.window
+            .update(cx, |_, window, cx| {
+                window.pointer_move(
+                    point(divider.x + px(dx), divider.y),
+                    Some(MouseButton::Left),
+                    cx,
+                );
+                window.render_frame(cx);
+                for id in [left, right] {
+                    assert!(
+                        window
+                            .find(("terminal-resize-preview", id as usize))
+                            .visible()
+                    );
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Round-trip a request on the same transport so any queued PTY updates
+        // have time to reach the server while the divider is still held.
+        app.runtime.block_on(probe.canonicalize(".")).unwrap();
+        assert_eq!(*server.resizes.lock().unwrap(), before);
+    }
+    app.window
+        .update(cx, |_, window, cx| {
+            window.pointer_up(point(divider.x + px(96.), divider.y), MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    assert!(app.terminal_pane_bounds(left, cx).size.width > left_bounds.size.width + px(48.));
+    assert!(app.terminal_pane_bounds(right, cx).size.width < right_bounds.size.width - px(48.));
+    app.wait_for(cx, "both shells to acknowledge divider resize", |_, _| {
+        let resized = server.resizes.lock().unwrap();
+        let growing = before
+            .iter()
+            .any(|(id, (cols, rows))| resized[id].0 > *cols && resized[id].1 == *rows);
+        let shrinking = before
+            .iter()
+            .any(|(id, (cols, rows))| resized[id].0 < *cols && resized[id].1 == *rows);
+        growing && shrinking
+    });
+
+    // Live canvases resume at release while the preview fades over them.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [left, right] {
+                assert!(
+                    window
+                        .try_find(("terminal-resize-preview", id as usize))
+                        .is_none()
+                );
+            }
+        })
+        .unwrap();
+
+    for (id, title) in [(left, "left shell"), (right, "right shell")] {
+        app.window
+            .update(cx, |_, window, cx| {
+                window.click(pane_id(id), cx);
+                let group = &app.desktop.read(cx).groups[Area::Terminal as usize];
+                assert_eq!(group.selected, Some(id));
+                let TabView::Terminal(view) =
+                    &group.tabs.iter().find(|tab| tab.id == id).unwrap().view
+                else {
+                    unreachable!()
+                };
+                assert!(view.focus_handle(cx).is_focused(window));
+                // The fixture echoes input, including this terminal-title control sequence.
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(format!(
+                    "\x1b]2;{title}\x07"
+                )));
+            })
+            .unwrap();
+        app.press("cmd-v", cx);
+        app.wait_for(cx, "input to reach the selected shell", |desktop, cx| {
+            let tab = desktop.groups[Area::Terminal as usize].tabs.iter().find(|tab| tab.id == id).unwrap();
+            matches!(&tab.view, TabView::Terminal(view) if view.read(cx).shell_title() == Some(title))
+        });
+    }
+
+    app.click_when_visible("remote-files", cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(pane_id(left)).is_none());
+            assert_eq!(window.find("/nested").selected(), Some(true));
+            assert_eq!(
+                app.desktop.read(cx).groups[Area::Files as usize].selected,
+                Some(file)
+            );
+        })
+        .unwrap();
+    app.click_when_visible("ssh-view", cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.click(("close-session", right as usize), cx)
+        })
+        .unwrap();
+    cx.simulate_prompt_answer(&tr("tab-close"));
+    app.wait_for(
+        cx,
+        "neighbor to remain after closing one pane",
+        |desktop, _| {
+            let group = &desktop.groups[Area::Terminal as usize];
+            group.tabs.len() == 1 && group.selected == Some(left)
+        },
+    );
+    assert_eq!(app.terminal_pane_bounds(left, cx), original);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn dropping_a_terminal_tab_positions_it_at_the_requested_pane_edge(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    for (name, x, y) in [
+        ("Top", 0.5, 0.08),
+        ("Bottom", 0.5, 0.92),
+        ("Right", 0.92, 0.5),
+    ] {
+        let dragged = app.add(Area::Terminal, name, &server, cx);
+        let target = app.add(Area::Terminal, "Target", &server, cx);
+        app.drag_tab_to_edge(name, target, x, y, cx);
+        let a = app.terminal_pane_bounds(dragged, cx);
+        let b = app.terminal_pane_bounds(target, cx);
+        if x > 0.5 {
+            assert!(a.left() >= b.right() && a.top() == b.top());
+        } else if y < 0.5 {
+            assert!(a.bottom() <= b.top() && a.left() == b.left());
+        } else {
+            assert!(a.top() >= b.bottom() && a.left() == b.left());
+        }
+        for id in [dragged, target] {
+            app.close(Area::Terminal, id, cx);
+            cx.simulate_prompt_answer(&tr("tab-close"));
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn divider_preview_reverses_smoothly_and_respects_reduced_motion(cx: &mut TestAppContext) {
+    use gpui_kit::{Hsla, MouseButton, point, rgb, test::TestEventExt};
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let first = app.add(Area::Terminal, "First", &server, cx);
+    let second = app.add(Area::Terminal, "Second", &server, cx);
+    app.drag_tab_to_edge("First", second, 0.08, 0.5, cx);
+    let divider = |cx: &mut TestAppContext| {
+        let a = app.terminal_pane_bounds(first, cx);
+        let b = app.terminal_pane_bounds(second, cx);
+        point((a.right() + b.left()) / 2., a.center().y)
+    };
+    let press = |cx: &mut TestAppContext| {
+        let at = divider(cx);
+        app.window
+            .update(cx, |_, window, cx| {
+                window.pointer_move(at, None, cx);
+                window.pointer_down(at, MouseButton::Left, cx);
+            })
+            .unwrap();
+        at
+    };
+    let release = |at, cx: &mut TestAppContext| {
+        app.window
+            .update(cx, |_, window, cx| {
+                window.pointer_up(at, MouseButton::Left, cx)
+            })
+            .unwrap();
+    };
+    // A GPUI TestWindow without a GPU renders the opaque fallback tint for the
+    // blurred image. Measure the actual painted alpha of that layer.
+    let opacity = |cx: &mut TestAppContext| {
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let preview = window.try_find(("terminal-resize-preview", first as usize))?;
+                let bounds = preview.bounds().scale(window.scale_factor());
+                let tint: Hsla = rgb(crate::terminal_preview::COMPOSITION_BACKGROUND).into();
+                Some(
+                    window
+                        .painted_quads()
+                        .iter()
+                        .filter(|quad| quad.bounds == bounds)
+                        .filter_map(|quad| quad.background.as_solid())
+                        .filter(|color| {
+                            (color.l - tint.l).abs() < 0.00001 && (color.h - tint.h).abs() < 0.00001
+                        })
+                        .map(|color| color.a)
+                        .fold(0., f32::max),
+                )
+            })
+            .unwrap()
+    };
+    let duration = cx.update(|cx| cx.theme().motion.duration_fast);
+    let start = press(cx);
+    let initial = opacity(cx).unwrap();
+    cx.executor().advance_clock(duration / 2);
+    let entering = opacity(cx).unwrap();
+    assert!(
+        initial < entering && entering < 1.,
+        "opening: {initial} -> {entering}"
+    );
+    cx.executor().advance_clock(duration);
+    assert_eq!(opacity(cx), Some(1.));
+    release(start, cx);
+    let released = opacity(cx).unwrap();
+    cx.executor().advance_clock(duration / 2);
+    let leaving = opacity(cx).unwrap();
+    assert!(leaving > 0. && leaving < released);
+
+    let start = press(cx);
+    let reversed = opacity(cx).unwrap();
+    assert!(
+        (reversed - leaving).abs() < 0.001,
+        "redrag jumped from {leaving} to {reversed}"
+    );
+    cx.executor().advance_clock(duration / 2);
+    assert!(opacity(cx).unwrap() > reversed);
+    release(start, cx);
+    cx.executor().advance_clock(duration);
+    assert!(opacity(cx).is_none());
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let start = press(cx);
+    assert_eq!(opacity(cx), Some(1.));
+    release(start, cx);
+    assert!(opacity(cx).is_none());
+}
+
+#[gpui_kit::test]
+fn escape_ends_a_divider_gesture_while_the_mouse_is_still_down(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point, test::TestEventExt};
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let left = app.add(Area::Terminal, "Left", &server, cx);
+    let right = app.add(Area::Terminal, "Right", &server, cx);
+    app.drag_tab_to_edge("Left", right, 0.08, 0.5, cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    for moved in [false, true] {
+        let a = app.terminal_pane_bounds(left, cx);
+        let b = app.terminal_pane_bounds(right, cx);
+        let start = point((a.right() + b.left()) / 2., a.center().y);
+        app.window
+            .update(cx, |_, window, cx| {
+                window.pointer_move(start, None, cx);
+                window.pointer_down(start, MouseButton::Left, cx);
+                if moved {
+                    for dx in [10., 40.] {
+                        window.pointer_move(
+                            start + point(px(dx), px(0.)),
+                            Some(MouseButton::Left),
+                            cx,
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window
+                        .try_find(("terminal-resize-preview", left as usize))
+                        .is_some(),
+                    "the preview should be present before Escape (moved={moved})"
+                );
+                window.press("escape", cx);
+            })
+            .unwrap();
+        let stopped = app.terminal_pane_bounds(left, cx);
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window
+                        .try_find(("terminal-resize-preview", left as usize))
+                        .is_none()
+                );
+                let end = start + point(px(90.), px(0.));
+                window.pointer_move(end, Some(MouseButton::Left), cx);
+                window.pointer_up(end, MouseButton::Left, cx);
+            })
+            .unwrap();
+        assert_eq!(app.terminal_pane_bounds(left, cx), stopped);
+    }
 }

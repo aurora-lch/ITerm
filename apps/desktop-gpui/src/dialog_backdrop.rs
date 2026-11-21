@@ -60,16 +60,19 @@ impl Render for DialogBackdrop {
     }
 }
 
-fn blurred_backdrop(frame: &RgbaImage, scale: f32) -> RenderImage {
+pub(crate) fn blurred_backdrop(frame: &RgbaImage, scale: f32) -> RenderImage {
     // One texture pixel per four logical pixels keeps the six-pixel blur
     // consistent across displays and the cached texture small on Retina.
     let reduced = |pixels: u32| ((pixels as f32 / (4. * scale)).round() as u32).max(1);
     let small = imageops::thumbnail(frame, reduced(frame.width()), reduced(frame.height()));
-    let mut blurred = imageops::fast_blur(&small, 1.5);
-    for pixel in blurred.pixels_mut() {
+    render_image(imageops::fast_blur(&small, 1.5))
+}
+
+pub(crate) fn render_image(mut rgba: RgbaImage) -> RenderImage {
+    for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2); // RenderImage expects BGRA.
     }
-    RenderImage::new([Frame::new(blurred)])
+    RenderImage::new([Frame::new(rgba)])
 }
 
 #[cfg(test)]

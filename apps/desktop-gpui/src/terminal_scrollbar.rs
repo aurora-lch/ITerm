@@ -2,10 +2,10 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
     App, Bounds, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Window, canvas, component::ActiveTheme, div, fill, point, prelude::*, px, size,
+    TestSupportExt, Window, canvas, component::ActiveTheme, div, fill, point, prelude::*, px, size,
 };
 
-pub(super) const GUTTER_WIDTH: f32 = 12.;
+const OVERLAY_WIDTH: f32 = 12.;
 const MIN_THUMB_HEIGHT: f32 = 24.;
 
 #[derive(Clone, Copy)]
@@ -48,13 +48,19 @@ pub(super) fn render(
     display_offset: usize,
     rows: usize,
     on_scroll: impl Fn(usize, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Option<impl IntoElement + InteractiveElement> {
+    if history == 0 {
+        return None;
+    }
     let on_scroll = Rc::new(on_scroll);
-    div()
+    let overlay = div()
         .id("terminal-scrollbar")
-        .w(px(GUTTER_WIDTH))
+        .test_support()
+        .absolute()
+        .right_0()
+        .top_0()
+        .w(px(OVERLAY_WIDTH))
         .h_full()
-        .flex_shrink_0()
         .child(
             canvas(
                 |bounds, window, cx| {
@@ -63,16 +69,15 @@ pub(super) fn render(
                     (hitbox, grab)
                 },
                 move |bounds, (hitbox, grab), window, cx| {
-                    window.paint_quad(fill(bounds, cx.theme().scrollbar));
                     let track = Track::new(f32::from(bounds.size.height), history, rows);
-                    if history == 0 || track.travel <= 0. {
+                    if track.travel <= 0. {
                         grab.read(cx).set(None);
                         return;
                     }
                     let top = track.top(display_offset);
                     let thumb = Bounds::new(
                         bounds.origin + point(px(3.), px(top)),
-                        size(px(GUTTER_WIDTH - 6.), px(track.thumb_height)),
+                        size(px(OVERLAY_WIDTH - 6.), px(track.thumb_height)),
                     );
                     let color = if hitbox.is_hovered(window) || grab.read(cx).get().is_some() {
                         cx.theme().scrollbar_thumb_hover
@@ -149,7 +154,8 @@ pub(super) fn render(
                 },
             )
             .size_full(),
-        )
+        );
+    Some(overlay)
 }
 
 #[cfg(test)]
@@ -165,7 +171,7 @@ mod tests {
     impl Render for Pane {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let view = cx.entity();
-            div().size(px(200.)).child(render(
+            div().relative().size(px(200.)).children(render(
                 self.history,
                 self.offset,
                 100,
@@ -180,7 +186,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn thumb_retains_grab_point_outside_gutter_until_release(cx: &mut TestAppContext) {
+    fn thumb_retains_grab_point_outside_overlay_until_release(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (pane, cx) = cx.add_window_view(|_, _| Pane {
             history: 100,
@@ -189,15 +195,15 @@ mod tests {
         let at = |x, y| point(px(x), px(y));
         let mods = Modifiers::default();
         // The newest content occupies the bottom half of this track.
-        cx.simulate_mouse_down(at(6., 125.), MouseButton::Left, mods);
+        cx.simulate_mouse_down(at(194., 125.), MouseButton::Left, mods);
         cx.simulate_mouse_move(at(60., 75.), MouseButton::Left, mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 50);
         cx.simulate_mouse_up(at(60., 5.), MouseButton::Left, mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 100);
 
-        cx.simulate_mouse_move(at(6., 190.), MouseButton::Left, mods);
+        cx.simulate_mouse_move(at(194., 190.), MouseButton::Left, mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 100);
-        cx.simulate_click(at(6., 199.), mods);
+        cx.simulate_click(at(194., 199.), mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 0);
     }
 
@@ -209,9 +215,9 @@ mod tests {
             offset: 0,
         });
         let mods = Modifiers::default();
-        cx.simulate_mouse_down(point(px(6.), px(180.)), MouseButton::Left, mods);
+        cx.simulate_mouse_down(point(px(194.), px(180.)), MouseButton::Left, mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 0);
-        cx.simulate_mouse_up(point(px(6.), px(0.)), MouseButton::Left, mods);
+        cx.simulate_mouse_up(point(px(194.), px(0.)), MouseButton::Left, mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 10_000);
     }
 
@@ -222,11 +228,11 @@ mod tests {
             history: 100,
             offset: 0,
         });
-        let middle = point(px(6.), px(100.));
+        let middle = point(px(194.), px(50.));
         let mods = Modifiers::default();
-        cx.simulate_mouse_down(point(px(6.), px(5.)), MouseButton::Left, mods);
+        cx.simulate_mouse_down(point(px(194.), px(5.)), MouseButton::Left, mods);
         assert_eq!(cx.update(|_, cx| pane.read(cx).offset), 100);
-        cx.simulate_mouse_up(point(px(6.), px(5.)), MouseButton::Left, mods);
+        cx.simulate_mouse_up(point(px(194.), px(5.)), MouseButton::Left, mods);
         cx.simulate_mouse_down(middle, MouseButton::Left, mods);
         cx.update(|_, cx| {
             pane.update(cx, |pane, cx| {
