@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 pub(super) trait Passwords: Send + Sync {
     fn read(&self, account: &str) -> Result<Option<String>, String>;
     fn write(&self, account: &str, password: Option<&str>) -> Result<(), String>;
@@ -8,6 +10,7 @@ pub(super) struct SystemKeychain;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
+    use crate::i18n::tr_args;
     use security_framework::passwords::{
         PasswordOptions, delete_generic_password, generic_password, set_generic_password,
     };
@@ -20,9 +23,12 @@ mod macos {
             match generic_password(PasswordOptions::new_generic_password(SERVICE, account)) {
                 Ok(bytes) => String::from_utf8(bytes)
                     .map(Some)
-                    .map_err(|_| "The Keychain password is not valid UTF-8.".to_owned()),
+                    .map_err(|_| tr("connection-invalid-keychain-password")),
                 Err(err) if err.code() == errSecItemNotFound => Ok(None),
-                Err(err) => Err(format!("Could not read the Keychain password: {err}")),
+                Err(err) => Err(tr_args(
+                    "connection-read-keychain",
+                    &[("error", &err.to_string())],
+                )),
             }
         }
 
@@ -33,9 +39,9 @@ mod macos {
             };
             match result {
                 Err(err) if password.is_none() && err.code() == errSecItemNotFound => Ok(()),
-                other => {
-                    other.map_err(|err| format!("Could not update the Keychain password: {err}"))
-                }
+                other => other.map_err(|err| {
+                    tr_args("connection-write-keychain", &[("error", &err.to_string())])
+                }),
             }
         }
     }
@@ -44,11 +50,11 @@ mod macos {
 #[cfg(not(target_os = "macos"))]
 impl Passwords for SystemKeychain {
     fn read(&self, _: &str) -> Result<Option<String>, String> {
-        Err("Password storage requires macOS Keychain.".into())
+        Err(tr("connection-no-keychain"))
     }
 
     fn write(&self, _: &str, _: Option<&str>) -> Result<(), String> {
-        Err("Password storage requires macOS Keychain.".into())
+        Err(tr("connection-no-keychain"))
     }
 }
 

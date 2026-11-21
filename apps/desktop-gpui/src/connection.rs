@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig};
 
+use crate::i18n::tr;
+
 pub struct ConnectionForm {
     pub host: String,
     pub port: String,
@@ -16,6 +18,14 @@ pub struct ConnectRequest {
     pub auth: Authentication,
 }
 
+pub(crate) fn connection_address(username: &str, host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("{username}@[{host}]:{port}")
+    } else {
+        format!("{username}@{host}:{port}")
+    }
+}
+
 impl ConnectionForm {
     pub fn connect_request(&self, known_hosts: Option<PathBuf>) -> Result<ConnectRequest, String> {
         let config = self.ssh_config(known_hosts)?;
@@ -26,10 +36,10 @@ impl ConnectionForm {
         let host = self.host.trim();
         let username = self.username.trim();
         if host.is_empty() || host.contains('\0') {
-            return Err("Enter a valid hostname or IP address.".into());
+            return Err(tr("connection-invalid-host"));
         }
         if username.is_empty() || username.contains('\0') {
-            return Err("Enter a username.".into());
+            return Err(tr("connection-enter-username"));
         }
         let port = self
             .port
@@ -37,12 +47,11 @@ impl ConnectionForm {
             .parse::<u16>()
             .ok()
             .filter(|port| *port > 0)
-            .ok_or("Port must be a number between 1 and 65535.")?;
+            .ok_or_else(|| tr("connection-invalid-port"))?;
         let fingerprint = self.fingerprint.trim();
         let host_key = if fingerprint.is_empty() {
             HostKeyPolicy::ConfirmUnknown(
-                known_hosts
-                    .ok_or("No home directory found. Enter the server's SHA-256 fingerprint.")?,
+                known_hosts.ok_or_else(|| tr("connection-no-trust-store"))?,
             )
         } else {
             HostKeyPolicy::Sha256Fingerprint(fingerprint.into())
@@ -56,7 +65,7 @@ impl ConnectionForm {
 impl ConnectRequest {
     pub fn with_password(config: SshConfig, password: String) -> Result<Self, String> {
         if password.is_empty() {
-            return Err("Enter a password.".into());
+            return Err(tr("connection-enter-password"));
         }
         Ok(Self {
             config,

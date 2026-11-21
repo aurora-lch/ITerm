@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+use crate::i18n::{tr, tr_args};
 use keychain::{Passwords, SystemKeychain};
 
 /// The on-disk schema is intentionally separate from the form and its password.
@@ -50,7 +51,7 @@ pub struct ConnectionStore {
 
 impl ConnectionStore {
     pub fn from_home() -> Result<Self, String> {
-        let home = env::home_dir().ok_or("Cannot locate your home directory.")?;
+        let home = env::home_dir().ok_or_else(|| tr("connection-no-home"))?;
         Ok(Self::new(home.join(".ITerm")))
     }
 
@@ -65,13 +66,20 @@ impl ConnectionStore {
         let bytes = match fs::read(self.directory.join("connections.json")) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(format!("Could not read saved connections: {err}")),
+            Err(err) => {
+                return Err(tr_args(
+                    "connection-read-error",
+                    &[("error", &err.to_string())],
+                ));
+            }
         };
         serde_json::from_slice(&bytes).map_err(|err| {
-            format!(
-                "Invalid connections.json at line {}, column {}.",
-                err.line(),
-                err.column()
+            tr_args(
+                "connection-invalid-json",
+                &[
+                    ("line", &err.line().to_string()),
+                    ("column", &err.column().to_string()),
+                ],
             )
         })
     }
@@ -107,13 +115,13 @@ impl ConnectionStore {
         let current = index.map(|i| &profiles[i]);
         let account = profile.account();
         if current != expected || current.is_some_and(|p| p.account() != account) {
-            return Err("The saved connection changed. Reopen the connection dialog.".into());
+            return Err(tr("connection-profile-changed"));
         }
         let was_remembered = current.is_some_and(|p| p.remember_password);
         if typed_password.is_some() && !profile.remember_password
             || profile.remember_password && !was_remembered && typed_password.is_none()
         {
-            return Err("Enter a password to remember for this connection.".into());
+            return Err(tr("connection-enter-saved-password"));
         }
         let change_secret =
             typed_password.is_some() || (was_remembered && !profile.remember_password);
@@ -147,7 +155,10 @@ impl ConnectionStore {
                 self.passwords
                     .write(&account, original_password.as_deref())
                     .map_err(|rollback| {
-                        format!("{message}. Also failed to restore the Keychain entry: {rollback}")
+                        tr_args(
+                            "connection-keychain-rollback",
+                            &[("error", &message), ("rollback", &rollback)],
+                        )
                     })?;
             }
             return Err(message);
@@ -166,7 +177,7 @@ impl ConnectionStore {
     // complete read/modify/write transaction, including paired Keychain changes.
     fn lock(&self) -> Result<File, String> {
         self.lock_file()
-            .map_err(|err| format!("Could not lock saved connections: {err}"))
+            .map_err(|err| tr_args("connection-lock-error", &[("error", &err.to_string())]))
     }
 
     fn lock_file(&self) -> io::Result<File> {
@@ -182,7 +193,7 @@ impl ConnectionStore {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 if !fs::symlink_metadata(&self.directory)?.is_dir() {
-                    return Err(io::Error::other("expected a directory at ~/.ITerm"));
+                    return Err(io::Error::other(tr("connection-expected-directory")));
                 }
                 #[cfg(unix)]
                 {
@@ -212,5 +223,5 @@ impl ConnectionStore {
 }
 
 fn save_error(err: io::Error) -> String {
-    format!("Could not save connections.json: {err}")
+    tr_args("connection-save-error", &[("error", &err.to_string())])
 }

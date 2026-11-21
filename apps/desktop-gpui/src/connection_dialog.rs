@@ -16,7 +16,8 @@ use iterm_core::ssh::{HostKeyDecision, SshConfig};
 use uuid::Uuid;
 
 use crate::{
-    connection::{ConnectRequest, ConnectionForm},
+    connection::{ConnectRequest, ConnectionForm, connection_address},
+    i18n::{tr, tr_args},
     saved_connections::{ConnectionStore, SavedConnection},
     session::HostKeyConfirmation,
 };
@@ -48,7 +49,7 @@ impl ProfileChoice {
     fn new_connection() -> Self {
         Self {
             id: None,
-            title: "New connection".into(),
+            title: tr("connection-new").into(),
         }
     }
 }
@@ -84,18 +85,21 @@ impl ConnectionDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let host = cx.new(|cx| InputState::new(window, cx).placeholder("Hostname or IP address"));
+        let host =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("connection-host-placeholder")));
         let port = cx.new(|cx| InputState::new(window, cx).default_value("22"));
-        let username = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let username =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("connection-username")));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Password")
+                .placeholder(tr("connection-password"))
         });
-        let fingerprint =
-            cx.new(|cx| InputState::new(window, cx).placeholder("SHA256:… (optional)"));
+        let fingerprint = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("connection-fingerprint-placeholder"))
+        });
         let name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Defaults to user@host:port"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("connection-name-placeholder")));
         let picker = cx.new(|cx| {
             SelectState::new(
                 vec![ProfileChoice::new_connection()],
@@ -237,9 +241,9 @@ impl ConnectionDialog {
             .selected_profile()
             .is_some_and(|profile| profile.remember_password)
         {
-            "Saved if details match"
+            tr("connection-saved-password-hint")
         } else {
-            "Password"
+            tr("connection-password")
         };
         self.password.update(cx, |field, cx| {
             field.set_placeholder(placeholder, window, cx)
@@ -254,7 +258,10 @@ impl ConnectionDialog {
             let title = if name.is_empty() || name == address {
                 address
             } else {
-                format!("{name} · {address}")
+                tr_args(
+                    "connection-profile-title",
+                    &[("name", name), ("address", &address)],
+                )
             };
             ProfileChoice {
                 id: Some(profile.id),
@@ -298,7 +305,7 @@ impl ConnectionDialog {
         let same_target = selected.filter(|profile| match_target(profile, &config, fingerprint));
         let password_source = same_target.filter(|_| lookup_password).cloned();
         if form.password.is_empty() && password_source.is_none() {
-            self.finish_submission(Err("Enter a password.".into()), window, cx);
+            self.finish_submission(Err(tr("connection-enter-password")), window, cx);
             return;
         }
 
@@ -327,7 +334,7 @@ impl ConnectionDialog {
             None
         };
         let Some(store) = self.store.clone() else {
-            self.finish_submission(Err("Saved connections are unavailable.".into()), window, cx);
+            self.finish_submission(Err(tr("connection-storage-unavailable")), window, cx);
             return;
         };
         let previous = same_target.cloned();
@@ -344,14 +351,12 @@ impl ConnectionDialog {
                         .spawn(async move { store.password(&source) })
                         .await
                         .map_err(|error| {
-                            format!(
-                                "Could not use saved password. {error} Enter a password to retry."
-                            )
+                            tr_args("connection-password-retry", &[("error", &error)])
                         })?
-                        .ok_or("Saved password unavailable. Enter a password.")?;
+                        .ok_or_else(|| tr("connection-password-missing"))?;
                 }
                 if password.is_empty() {
-                    return Err("Enter a password.".to_owned());
+                    return Err(tr("connection-enter-password"));
                 }
                 let (password, profile) = if let Some(profile) = profile_to_save {
                     cx.background_executor()
@@ -420,7 +425,7 @@ impl ConnectionDialog {
     pub fn footer(form: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
         let dialog = form.read(cx);
         if dialog.host_key.is_some() {
-            let choice = |id: &'static str, label: &'static str, decision| {
+            let choice = |id: &'static str, label: String, decision| {
                 let form = form.clone();
                 Button::new(id).label(label).on_click(move |_, _, cx| {
                     form.update(cx, |form, cx| {
@@ -433,26 +438,30 @@ impl ConnectionDialog {
             };
             return div().child(
                 DialogFooter::new()
-                    .child(choice("reject-key", "Reject", HostKeyDecision::Reject))
+                    .child(choice(
+                        "reject-key",
+                        tr("connection-reject"),
+                        HostKeyDecision::Reject,
+                    ))
                     .child(choice(
                         "accept-once",
-                        "Accept once",
+                        tr("connection-accept-once"),
                         HostKeyDecision::AcceptOnce,
                     ))
                     .child(choice(
                         "save-key",
-                        "Accept and save",
+                        tr("connection-accept-save"),
                         HostKeyDecision::AcceptAndStore,
                     )),
             );
         }
         let busy = dialog.busy || dialog.preparing_connection.is_some();
         let connect_label = if dialog.busy {
-            "Connecting…"
+            tr("connection-connecting")
         } else if busy {
-            "Preparing…"
+            tr("connection-preparing")
         } else {
-            "Connect"
+            tr("connection-connect")
         };
         let cancel = form.clone();
         let connect = form.clone();
@@ -467,7 +476,7 @@ impl ConnectionDialog {
                 DialogFooter::new()
                     .child(
                         Button::new("cancel-connection")
-                            .label("Cancel")
+                            .label(tr("connection-cancel"))
                             .ghost()
                             .on_click(move |_, _, cx| {
                                 cancel.update(cx, |_, cx| cx.emit(DialogEvent::Cancel));
@@ -493,14 +502,6 @@ fn match_target(profile: &SavedConnection, config: &SshConfig, fingerprint: &str
         && profile.fingerprint == fingerprint
 }
 
-fn connection_address(username: &str, host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("{username}@[{host}]:{port}")
-    } else {
-        format!("{username}@{host}:{port}")
-    }
-}
-
 impl Render for ConnectionDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy || self.preparing_connection.is_some();
@@ -510,18 +511,24 @@ impl Render for ConnectionDialog {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child("Verify this server’s host key")
-                .child(format!("Host: {}   Port: {}", key.host, key.port))
-                .child(format!("Algorithm: {}", key.algorithm))
+                .child(tr("connection-verify-host"))
+                .child(tr_args(
+                    "connection-server-address",
+                    &[("host", &key.host), ("port", &key.port.to_string())],
+                ))
+                .child(tr_args(
+                    "connection-key-algorithm",
+                    &[("algorithm", &key.algorithm)],
+                ))
                 .child(key.fingerprint.clone())
-                .child("Check this fingerprint with the server administrator. Accept and save adds the key to ~/.ssh/known_hosts.");
+                .child(tr("connection-verify-hint"));
         }
-        let field = |label: &'static str, input: &Entity<InputState>, index| {
+        let field = |label: String, input: &Entity<InputState>, index| {
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_sm().child(label))
+                .child(div().text_sm().child(label.clone()))
                 .child(
                     Input::new(input)
                         .small()
@@ -530,7 +537,7 @@ impl Render for ConnectionDialog {
                         .disabled(busy),
                 )
         };
-        let hint = |text: &'static str| div().text_xs().text_color(rgb(0x9098aa)).child(text);
+        let hint = |text: String| div().text_xs().text_color(rgb(0x9098aa)).child(text);
         div()
             .flex()
             .flex_col()
@@ -546,18 +553,22 @@ impl Render for ConnectionDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_sm().child("Saved connection"))
+                            .child(div().text_sm().child(tr("connection-saved-profile")))
                             .child(
                                 Select::new(&self.picker)
                                     .id("connection-profile")
-                                    .accessibility_label("Saved connection")
+                                    .accessibility_label(tr("connection-saved-profile"))
                                     .small()
                                     .menu_max_h(px(160.))
                                     .disabled(self.busy || self.profiles.is_empty()),
                             ),
                     )
                     .when(self.save_connection, |row| {
-                        row.child(div().flex_1().min_w_0().child(field("Display name", &self.name, 1)))
+                        row.child(div().flex_1().min_w_0().child(field(
+                            tr("connection-display-name"),
+                            &self.name,
+                            1,
+                        )))
                     }),
             )
             .when_some(self.storage_error.clone(), |view, error| {
@@ -567,23 +578,39 @@ impl Render for ConnectionDialog {
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().flex_1().min_w_0().child(field("Host", &self.host, 2)))
-                    .child(div().w(px(90.)).child(field("Port", &self.port, 3))),
+                    .child(div().flex_1().min_w_0().child(field(
+                        tr("connection-host"),
+                        &self.host,
+                        2,
+                    )))
+                    .child(
+                        div()
+                            .w(px(90.))
+                            .child(field(tr("connection-port"), &self.port, 3)),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().flex_1().min_w_0().child(field("Username", &self.username, 4)))
-                    .child(div().flex_1().min_w_0().child(field("Password", &self.password, 5))),
+                    .child(div().flex_1().min_w_0().child(field(
+                        tr("connection-username"),
+                        &self.username,
+                        4,
+                    )))
+                    .child(div().flex_1().min_w_0().child(field(
+                        tr("connection-password"),
+                        &self.password,
+                        5,
+                    ))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field("Host fingerprint", &self.fingerprint, 6))
-                    .child(hint("Leave blank to verify with ~/.ssh/known_hosts. You will be asked to verify new host keys.")),
+                    .child(field(tr("connection-fingerprint"), &self.fingerprint, 6))
+                    .child(hint(tr("connection-known-hosts-hint"))),
             )
             .child(
                 div()
@@ -591,11 +618,13 @@ impl Render for ConnectionDialog {
                     .gap_4()
                     .child(
                         Checkbox::new("save-connection")
-                            .label("Save connection")
+                            .label(tr("connection-save"))
                             .tab_index(7)
                             .small()
                             .checked(self.save_connection)
-                            .disabled(busy || self.store.is_none() || self.loading_profiles.is_some())
+                            .disabled(
+                                busy || self.store.is_none() || self.loading_profiles.is_some(),
+                            )
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.save_connection = *checked;
                                 cx.notify();
@@ -603,7 +632,7 @@ impl Render for ConnectionDialog {
                     )
                     .child(
                         Checkbox::new("remember-password")
-                            .label("Remember password")
+                            .label(tr("connection-remember-password"))
                             .tab_index(8)
                             .small()
                             .checked(self.save_connection && self.remember_password)
@@ -615,7 +644,7 @@ impl Render for ConnectionDialog {
                     ),
             )
             .when(self.save_connection, |view| {
-                view.child(hint("Connect saves the profile before dialing. Remembered passwords go in macOS Keychain."))
+                view.child(hint(tr("connection-save-hint")))
             })
     }
 }

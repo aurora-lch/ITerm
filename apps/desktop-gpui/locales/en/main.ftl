@@ -1,0 +1,17 @@
+menu-new = New Connection…
+menu-close = Close Window
+menu-quit = Quit ITerm
+dialog-connect-title = Connect to SSH
+terminal-welcome = Connect to an SSH host
+session-disconnected = Disconnected
+session-ended = Connection closed
+terminal-exit-status = Remote shell exited with status { $code }
+terminal-exit-signal = Remote shell ended: { $signal }
+terminal-copy = Copy
+terminal-paste = Paste
+terminal-connect-shortcut = Connect · { $shortcut }
+desktop-platform-required = desktop-gpui requires macOS or Windows.
+terminal-window-title = ITerm — { $title }
+sidebar-terminal = SSH Terminal
+sidebar-files = SFTP Files
+sidebar-files-connect-hint = Connect to SSH to browse remote files.

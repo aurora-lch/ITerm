@@ -11,8 +11,10 @@ use gpui_kit::{
 use tokio::runtime::{Builder, Handle};
 
 use crate::{
+    connection::connection_address,
     connection_dialog::{ConnectionDialog, DialogEvent},
     files_window::FilesWindow,
+    i18n::{component_locale, tr, tr_args},
     saved_connections::ConnectionStore,
     terminal_view::{CopySelection, Notice, Paste, SendBacktab, SendTab, TerminalView},
 };
@@ -20,6 +22,9 @@ use crate::{
 actions!(desktop, [Quit, CloseWindow, NewConnection]);
 
 pub(crate) fn init_app(cx: &mut App) {
+    let locale = component_locale();
+    gpui_kit::component::set_locale(locale);
+    gpui_kit::base::LayoutDirection::from_locale(locale).set_global(cx);
     gpui_kit::init(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     cx.bind_keys([
@@ -36,14 +41,17 @@ pub(crate) fn init_app(cx: &mut App) {
         if let Some(window) = cx.active_window() {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |root, window, cx| {
-                    let panel = root.downcast::<gpui_kit::base::Root>().ok().and_then(|root| {
-                        let view = root.read(cx).view().clone();
-                        if let Ok(desktop) = view.clone().downcast::<Desktop>() {
-                            desktop.read(cx).terminal.read(cx).files_panel.clone()
-                        } else {
-                            view.downcast::<FilesWindow>().ok()
-                        }
-                    });
+                    let panel = root
+                        .downcast::<gpui_kit::base::Root>()
+                        .ok()
+                        .and_then(|root| {
+                            let view = root.read(cx).view().clone();
+                            if let Ok(desktop) = view.clone().downcast::<Desktop>() {
+                                desktop.read(cx).terminal.read(cx).files_panel.clone()
+                            } else {
+                                view.downcast::<FilesWindow>().ok()
+                            }
+                        });
                     if let Some(panel) = panel {
                         panel.update(cx, |files, cx| files.request_close(window, cx));
                     } else {
@@ -57,10 +65,10 @@ pub(crate) fn init_app(cx: &mut App) {
         name: "ITerm".into(),
         disabled: false,
         items: vec![
-            MenuItem::action("New Connection…", NewConnection),
-            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action(tr("menu-new"), NewConnection),
+            MenuItem::action(tr("menu-close"), CloseWindow),
             MenuItem::separator(),
-            MenuItem::action("Quit ITerm", Quit),
+            MenuItem::action(tr("menu-quit"), Quit),
         ],
     }]);
 }
@@ -87,7 +95,7 @@ pub fn run() {
                     window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
                     window_min_size: Some(size(px(640.), px(480.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("ITerm — SSH".into()),
+                        title: Some(tr_args("terminal-window-title", &[("title", "SSH")]).into()),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -187,9 +195,11 @@ impl Desktop {
                 }
                 let request = form.update(cx, |form, _| form.request.take());
                 if let Some(request) = request {
-                    window.set_window_title(&format!(
-                        "ITerm — {}@{}:{}",
-                        request.config.username, request.config.host, request.config.port
+                    let config = &request.config;
+                    let address = connection_address(&config.username, &config.host, config.port);
+                    window.set_window_title(&tr_args(
+                        "terminal-window-title",
+                        &[("title", &address)],
                     ));
                     this.terminal
                         .update(cx, |terminal, cx| terminal.connect(request, window, cx));
@@ -205,7 +215,7 @@ impl Desktop {
             let confirm_form = form.clone();
             let cancel_form = form.clone();
             dialog
-                .title("Connect to SSH")
+                .title(tr("dialog-connect-title"))
                 .centered()
                 .width(px(480.))
                 .overlay_closable(false)

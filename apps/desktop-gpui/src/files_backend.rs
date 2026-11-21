@@ -8,6 +8,8 @@ use iterm_core::{
 };
 use tokio::{runtime::Handle, sync::watch};
 
+use crate::i18n::{tr, tr_args};
+
 #[derive(Clone, Debug)]
 pub struct RemoteEntry {
     pub name: String,
@@ -38,7 +40,7 @@ impl FilesBackend {
         self.connection
             .open_sftp()
             .await
-            .map_err(|e| operation_error("Could not open SFTP", e))
+            .map_err(|e| operation_error("files-sftp-open-error", e))
     }
 
     async fn while_connected<T>(
@@ -48,7 +50,7 @@ impl FilesBackend {
         let mut closed = self.closed.clone();
         tokio::select! {
             biased;
-            _ = closed.wait_for(|closed| *closed) => Err("The SSH session has ended.".into()),
+            _ = closed.wait_for(|closed| *closed) => Err(tr("files-session-ended")),
             result = operation => result,
         }
     }
@@ -61,14 +63,14 @@ impl FilesBackend {
             let directory = channel
                 .canonicalize(path)
                 .await
-                .map_err(|e| operation_error("Could not resolve the directory", e))?;
+                .map_err(|e| operation_error("files-resolve-directory-error", e))?;
             if !valid_directory(&directory) {
-                return Err("The server returned an invalid directory path.".into());
+                return Err(tr("files-invalid-directory"));
             }
             let listing = channel
                 .read_dir(directory.clone())
                 .await
-                .map_err(|e| operation_error("Could not list the directory", e))?;
+                .map_err(|e| operation_error("files-list-directory-error", e))?;
             let mut entries: Vec<_> = listing
                 .filter_map(|entry| {
                     let name = entry.file_name();
@@ -93,22 +95,22 @@ impl FilesBackend {
             let name = local
                 .file_name()
                 .and_then(|s| s.to_str())
-                .ok_or("The selected file needs a UTF-8 filename.")?;
+                .ok_or_else(|| tr("files-utf8-name-required"))?;
             // A Windows SFTP server can interpret a backslash in a Unix basename
             // as a path separator, allowing a write outside the selected folder.
             if name.contains('\\') {
-                return Err("Upload filenames cannot contain a backslash.".into());
+                return Err(tr("files-backslash-in-name"));
             }
             let remote = child_path(&directory, name)?;
             let channel = self.open_channel().await?;
             // SFTP v3 may report only a generic failure for an exclusive open.
             // Report a known collision clearly and still use exclusive creation.
             if channel.metadata(remote.clone()).await.is_ok() {
-                return Err(format!("{name} already exists in this directory."));
+                return Err(tr_args("files-already-exists", &[("name", name)]));
             }
             sftp::upload_file(&channel, local, remote, Overwrite::Deny)
                 .await
-                .map_err(|e| operation_error("Upload failed", e))
+                .map_err(|e| operation_error("files-upload-failed", e))
         })
         .await
     }
@@ -118,18 +120,22 @@ impl FilesBackend {
             let channel = self.open_channel().await?;
             sftp::download_file(&channel, remote, local, Overwrite::Deny)
                 .await
-                .map_err(|e| operation_error("Download failed", e))
+                .map_err(|e| operation_error("files-download-failed", e))
         })
         .await
     }
 }
 
-fn operation_error(action: &str, error: impl Display) -> String {
+fn operation_error(action_id: &str, error: impl Display) -> String {
+    let action = tr(action_id);
     let details = error.to_string();
     if details.trim().is_empty() {
-        format!("{action}.")
+        tr_args("files-error-without-details", &[("action", &action)])
     } else {
-        format!("{action}: {details}")
+        tr_args(
+            "files-error-with-details",
+            &[("action", &action), ("details", &details)],
+        )
     }
 }
 
@@ -142,7 +148,7 @@ fn valid_directory(directory: &str) -> bool {
 fn child_path(directory: &str, name: &str) -> Result<String, String> {
     if !valid_directory(directory) || matches!(name, "" | "." | "..") || name.contains(['/', '\0'])
     {
-        return Err("Invalid file path.".into());
+        return Err(tr("files-invalid-path"));
     }
     Ok(format!("{}/{name}", directory.trim_end_matches('/')))
 }
@@ -164,9 +170,9 @@ mod tests {
 
     #[test]
     fn keeps_server_errors_visible_when_the_failure_has_no_detail() {
-        assert_eq!(operation_error("Upload failed", ""), "Upload failed.");
+        assert_eq!(operation_error("files-upload-failed", ""), "Upload failed.");
         assert_eq!(
-            operation_error("Upload failed", "Access denied"),
+            operation_error("files-upload-failed", "Access denied"),
             "Upload failed: Access denied"
         );
     }

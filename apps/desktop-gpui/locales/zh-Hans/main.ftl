@@ -1,0 +1,17 @@
+menu-new = 新建连接…
+menu-close = 关闭窗口
+menu-quit = 退出 ITerm
+dialog-connect-title = 连接到 SSH 服务器
+terminal-welcome = 连接到 SSH 主机
+session-disconnected = 已断开连接
+session-ended = 连接已关闭
+terminal-exit-status = 远程 Shell 已退出，状态码为 { $code }
+terminal-exit-signal = 远程 Shell 已终止，信号为 { $signal }
+terminal-copy = 复制
+terminal-paste = 粘贴
+terminal-connect-shortcut = 连接 · { $shortcut }
+desktop-platform-required = desktop-gpui 需要 macOS 或 Windows。
+terminal-window-title = ITerm — { $title }
+sidebar-terminal = SSH 终端
+sidebar-files = SFTP 文件
+sidebar-files-connect-hint = 连接到 SSH 服务器后即可浏览远程文件。

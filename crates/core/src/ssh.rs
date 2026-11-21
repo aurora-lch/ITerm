@@ -250,6 +250,27 @@ pub enum SshError {
     Sftp(#[from] crate::sftp::SftpError),
 }
 
+/// User-facing categories shared by clients. Numeric values are part of the Apple C ABI.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshErrorKind {
+    Generic = 1,
+    Timeout = 2,
+    HostKeyRejected = 3,
+    AuthenticationRejected = 4,
+}
+
+impl SshError {
+    pub fn kind(&self) -> SshErrorKind {
+        match self {
+            Self::Timeout => SshErrorKind::Timeout,
+            Self::HostKeyRejected { .. } => SshErrorKind::HostKeyRejected,
+            Self::AuthenticationRejected => SshErrorKind::AuthenticationRejected,
+            _ => SshErrorKind::Generic,
+        }
+    }
+}
+
 struct ClientHandler {
     host: String,
     port: u16,
