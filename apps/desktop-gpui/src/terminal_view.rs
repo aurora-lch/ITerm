@@ -639,15 +639,12 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon_color = cx.theme().sidebar_foreground;
         let button =
             |id: &'static str, label: String, icon: Icon, pane: Pane, action: &dyn Action| {
                 let selected = self.pane == pane;
                 Button::new(id)
                     .ghost()
-                    .size(window.rem_size() * 2.5)
-                    .px_0()
-                    .child(icon.size_5().text_color(icon_color))
+                    .icon(icon)
                     .selected(selected)
                     .toggled(selected)
                     .accessibility_label(label.clone())

@@ -666,7 +666,6 @@ impl Render for FilesWindow {
             .gap_2()
             .child(
                 Button::new("files-up")
-                    .small()
                     .icon(IconName::ArrowUp)
                     .label(tr("files-up"))
                     .disabled(!ready || !has_parent)
@@ -676,7 +675,6 @@ impl Render for FilesWindow {
                 div().flex_1().min_w_0().child(
                     Input::new(&self.path_input)
                         .id("files-path")
-                        .small()
                         .aria_label(tr("files-path"))
                         .disabled(!ready),
                 ),
@@ -685,7 +683,6 @@ impl Render for FilesWindow {
             let label = tr(id);
             Button::new(id)
                 .ghost()
-                .small()
                 .icon(icon)
                 .accessibility_label(label.clone())
                 .tooltip(label)
