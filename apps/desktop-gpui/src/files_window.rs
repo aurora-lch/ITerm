@@ -1,13 +1,16 @@
 use std::{future::Future, path::PathBuf};
 
 use gpui_kit::{
-    Context, Div, Entity, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy,
-    Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
+    Context, Div, Entity, InteractiveText, PathPromptOptions, PromptButton, PromptLevel,
+    ScrollStrategy, SharedString, StyledText, Subscription, Task, TestSupportExt,
+    UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::Button,
         input::{Input, InputEvent, InputState},
+        label::Label,
+        tooltip::Tooltip,
     },
     div,
     prelude::*,
@@ -450,6 +453,30 @@ fn format_permissions(mode: u32) -> String {
     result
 }
 
+fn entry_name(full_name: SharedString) -> impl IntoElement {
+    let text = StyledText::new(full_name.clone());
+    let layout = text.layout().clone();
+    div()
+        .id("entry-name")
+        .min_w_0()
+        .truncate()
+        .child(
+            InteractiveText::new(full_name.clone(), text).tooltip(move |_, window, cx| {
+                if layout.text() == full_name.as_ref() {
+                    return None;
+                }
+                let name = full_name.clone();
+                Some(
+                    Tooltip::element(move |_, _| Label::new(name.clone()).id("full-entry-name"))
+                        .max_w(window.viewport_size().width - px(32.))
+                        .whitespace_normal()
+                        .build(window, cx),
+                )
+            }),
+        )
+        .test_support()
+}
+
 fn entry_columns(name: Div, size: String, modified: String, permissions: impl IntoElement) -> Div {
     div()
         .w_full()
@@ -577,7 +604,7 @@ impl Render for FilesWindow {
                             .items_center()
                             .gap_2()
                             .child(Icon::new(icon).small().text_color(tint))
-                            .child(div().min_w_0().truncate().child(entry.name.clone()));
+                            .child(entry_name(entry.name.clone().into()));
                         let size = if entry.is_file {
                             entry.size.map(file_size)
                         } else {
@@ -836,6 +863,55 @@ mod tests {
                         }
                         let row = window.find(row_id).bounds();
                         assert_eq!((row.left(), row.right()), (header.left(), header.right()));
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn hovering_a_truncated_name_reveals_the_complete_filename(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
+        let name = format!("{}报告.txt", "LongName".repeat(24));
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert(format!("/{name}"), vec![]);
+        click(handle, "files-refresh", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        cx.simulate_window_resize(handle, gpui_kit::size(px(640.), px(480.)));
+        cx.run_until_parked();
+        let index = cx.update(|cx| {
+            view.read(cx)
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap()
+        });
+
+        for (row, expected) in [(index, Some(name.as_str())), (0, None)] {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.within(("entry", row)).hover("entry-name", cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            handle
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    let tooltip = window.try_find("full-entry-name");
+                    assert_eq!(tooltip.as_ref().and_then(|label| label.value()), expected);
+                    if let Some(label) = tooltip {
+                        assert!(label.visible());
+                        assert!(label.bounds().right() <= window.viewport_size().width);
+                        assert!(
+                            label.bounds().size.height > px(32.),
+                            "long names should wrap"
+                        );
                     }
                 })
                 .unwrap();
