@@ -465,3 +465,114 @@ fn menu_connection_preserves_a_picker_waiting_for_credentials(cx: &mut TestAppCo
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn help_menu_opens_project_pages(cx: &mut TestAppContext) {
+    cx.update(init_app);
+    let menu = cx.update(|cx| {
+        cx.get_menus()
+            .unwrap()
+            .into_iter()
+            .find(|menu| menu.name.as_ref() == "Help")
+            .expect("Help menu")
+    });
+    assert_eq!(menu.items.len(), 2);
+    for (item, (label, url)) in menu.items.iter().zip([
+        (
+            "Check for Updates…",
+            "https://github.com/aurora-lch/ITerm/releases",
+        ),
+        (
+            "Report a Bug…",
+            "https://github.com/aurora-lch/ITerm/issues/new",
+        ),
+    ]) {
+        let gpui_kit::OwnedMenuItem::Action { name, action, .. } = item else {
+            panic!("expected a Help action");
+        };
+        assert_eq!(name, label);
+        cx.update(|cx| cx.dispatch_action(action.as_ref()));
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+    }
+}
+
+#[gpui_kit::test]
+fn windows_help_menu_opens_from_the_workspace(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        MouseButton, PlatformInfo, PlatformTarget,
+        test::{TestEventExt, TestQueryExt},
+    };
+
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Windows,
+        target: PlatformTarget::Native,
+    });
+    cx.update(init_app);
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (window, _) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                Desktop::new(
+                    runtime.handle().clone(),
+                    Err("No test store.".into()),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+    });
+    window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+    let workspace_focus = window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let workspace_focus = window.focused(cx).unwrap();
+            let help = window.find_by_label("Help").bounds().center();
+            window.pointer_move(help, None, cx);
+            window.pointer_down(help, MouseButton::Left, cx);
+            window.pointer_up(help, MouseButton::Left, cx);
+            let commands = window.find_all_by_role(gpui_kit::Role::MenuItem);
+            assert_eq!(commands.len(), 2);
+            for (command, label) in commands.iter().zip(["Check for Updates…", "Report a Bug…"])
+            {
+                // The cursor-bearing content must cover the complete clickable row.
+                assert_eq!(window.find_by_label(label).bounds(), command.bounds());
+            }
+            let view = window.find_by_label("View").bounds().center();
+            window.pointer_move(view, None, cx);
+            assert!(
+                window
+                    .within("popup-menu")
+                    .find_by_label("SSH Terminal")
+                    .visible()
+            );
+            window.press("right", cx);
+            assert!(window.find_by_label("Check for Updates…").visible());
+            window.press("escape", cx);
+            workspace_focus
+        })
+        .unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let help = window.find_by_label("Help").bounds().center();
+            assert!(window.try_find("popup-menu").is_none());
+            assert_eq!(window.focused(cx), Some(workspace_focus));
+            window.pointer_move(help, None, cx);
+            window.pointer_down(help, MouseButton::Left, cx);
+            window.pointer_up(help, MouseButton::Left, cx);
+            let report = window.find_by_label("Report a Bug…").bounds().center();
+            window.pointer_down(report, MouseButton::Left, cx);
+            window.pointer_up(report, MouseButton::Left, cx);
+        })
+        .unwrap();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/aurora-lch/ITerm/issues/new")
+    );
+}

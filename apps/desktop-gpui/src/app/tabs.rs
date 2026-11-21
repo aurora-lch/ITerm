@@ -423,6 +423,7 @@ impl Render for Desktop {
         div()
             .size_full()
             .flex()
+            .flex_col()
             .font_family(cx.theme().font_family.clone())
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -439,7 +440,22 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &ShowSettings, window, cx| this.show(None, window, cx)),
             )
-            .child(sidebar)
-            .child(div().flex_1().min_w_0().h_full().child(content))
+            .children(self.menu_bar.iter().map(|bar| {
+                div()
+                    .h_8()
+                    .flex_shrink_0()
+                    .bg(cx.theme().background)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(bar.clone())
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar)
+                    .child(div().flex_1().min_w_0().h_full().child(content)),
+            )
     }
 }

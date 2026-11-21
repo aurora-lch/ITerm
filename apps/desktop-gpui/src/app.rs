@@ -30,9 +30,13 @@ use crate::{
         CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowSettings, ShowTerminal,
         TerminalView,
     },
+    windows_menu::WindowsMenuBar,
 };
 
-actions!(desktop, [Quit, CloseWindow, NewConnection]);
+actions!(
+    desktop,
+    [Quit, CloseWindow, NewConnection, CheckForUpdates, ReportBug]
+);
 
 pub(crate) fn init_app(cx: &mut App) {
     let locale = component_locale();
@@ -79,6 +83,10 @@ pub(crate) fn init_app(cx: &mut App) {
             });
         }
     });
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        cx.open_url("https://github.com/aurora-lch/ITerm/releases")
+    });
+    cx.on_action(|_: &ReportBug, cx| cx.open_url("https://github.com/aurora-lch/ITerm/issues/new"));
     cx.set_menus(vec![
         Menu {
             name: "ITerm".into(),
@@ -99,6 +107,10 @@ pub(crate) fn init_app(cx: &mut App) {
                 MenuItem::action(tr("settings-title"), ShowSettings),
             ],
         },
+        Menu::new(tr("menu-help")).items([
+            MenuItem::action(tr("menu-check-updates"), CheckForUpdates),
+            MenuItem::action(tr("menu-report-bug"), ReportBug),
+        ]),
     ]);
 }
 
@@ -189,6 +201,7 @@ enum Setup {
 }
 
 struct Desktop {
+    menu_bar: Option<Entity<WindowsMenuBar>>,
     runtime: Handle,
     manager: SessionManager,
     connections: Result<ConnectionStore, String>,
@@ -232,6 +245,8 @@ impl Desktop {
                 .unwrap_or(true)
         });
         let mut this = Self {
+            menu_bar: (cx.platform_info().os == OperatingSystem::Windows)
+                .then(|| WindowsMenuBar::new(cx)),
             runtime,
             manager,
             connections,
