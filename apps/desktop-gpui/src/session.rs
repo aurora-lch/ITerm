@@ -6,12 +6,13 @@ use async_channel::{Receiver, Sender};
 use iterm_core::{
     session::{ConnectOptions, SessionManager},
     ssh::{
-        ConnectionHandler, HostKeyDecision, HostKeyPrompt, InteractionFuture, TerminalEvent,
-        TerminalOptions, TerminalSize,
+        ConnectionHandler, HostKeyDecision, HostKeyPrompt, InteractionFuture, SshErrorKind,
+        TerminalEvent, TerminalOptions, TerminalSize,
     },
 };
 use tokio::{runtime::Handle, sync::watch};
 
+use crate::i18n::tr;
 use crate::terminal_output::{OUTPUT_CHUNK_SIZE, SharedTerminal, TerminalOutput};
 use crate::{connection::ConnectRequest, files_backend::FilesBackend};
 
@@ -62,13 +63,11 @@ pub enum InputError {
 }
 
 impl InputError {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> String {
         match self {
-            Self::Closed => "The session has ended.",
-            Self::Full => {
-                "Input could not be queued. The session was closed; reconnect to continue."
-            }
-            Self::TooLarge => "Input exceeds the 1 MiB limit. The session was closed.",
+            Self::Closed => tr("session-ended"),
+            Self::Full => tr("session-input-full"),
+            Self::TooLarge => tr("session-input-too-large"),
         }
     }
 }
@@ -140,6 +139,18 @@ impl Drop for Session {
     }
 }
 
+fn ssh_failure(kind: SshErrorKind, detail: &str) -> String {
+    let message = match kind {
+        SshErrorKind::Generic => tr("error-connection"),
+        SshErrorKind::Timeout => tr("error-timeout"),
+        SshErrorKind::HostKeyRejected => {
+            format!("{}\n{}", tr("error-host-key"), tr("error-host-key-help"))
+        }
+        SshErrorKind::AuthenticationRejected => tr("error-authentication"),
+    };
+    format!("{message}\n{detail}")
+}
+
 async fn run(
     manager: &SessionManager,
     request: ConnectRequest,
@@ -160,7 +171,7 @@ async fn run(
             },
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ssh_failure(error.kind(), &error.to_string()))?;
     let terminal = manager
         .open_terminal(
             connection.id(),
@@ -170,7 +181,7 @@ async fn run(
             },
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ssh_failure(error.kind(), &error.to_string()))?;
     events
         .send(SessionEvent::Ready(FilesBackend::new(
             host,
@@ -178,7 +189,7 @@ async fn run(
             files_closed,
         )))
         .await
-        .map_err(|_| "Window closed.")?;
+        .map_err(|_| tr("session-window-closed"))?;
     pump(terminal, commands, replies, events, output).await
 }
 
@@ -199,7 +210,7 @@ async fn pump(
             loop {
                 let deadline = output.deadline();
                 let event = tokio::select! {
-                    event = terminal.next_event() => event.map_err(|error| error.to_string())?,
+                    event = terminal.next_event() => event.map_err(|error| ssh_failure(error.kind(), &error.to_string()))?,
                     _ = async {
                         match deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -227,9 +238,9 @@ async fn pump(
                         let closed = matches!(event, TerminalEvent::Closed);
                         events.try_send(SessionEvent::Terminal(event)).map_err(
                             |error| match error {
-                                async_channel::TrySendError::Closed(_) => "Window closed.",
+                                async_channel::TrySendError::Closed(_) => tr("session-window-closed"),
                                 async_channel::TrySendError::Full(_) => {
-                                    "Terminal lifecycle queue exceeded; session closed."
+                                    tr("session-lifecycle-overflow")
                                 }
                             },
                         )?;
@@ -273,7 +284,7 @@ async fn pump(
             read.await?;
             match result {
                 Ok(()) | Err(iterm_core::ssh::SshError::Closed) => Ok(()),
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(ssh_failure(error.kind(), &error.to_string())),
             }
         }
     }
@@ -527,7 +538,12 @@ pub(crate) mod tests {
                 prompt.reply.send(decision).await.unwrap();
                 let event = session.events.recv().await.unwrap();
                 if decision == HostKeyDecision::Reject {
-                    assert!(matches!(event, SessionEvent::Failed(_)));
+                    let SessionEvent::Failed(message) = event else {
+                        panic!("expected a host key rejection");
+                    };
+                    assert!(message.starts_with(&tr("error-host-key")));
+                    assert!(message.contains(&tr("error-host-key-help")));
+                    assert!(message.contains(&expected));
                 } else {
                     assert!(matches!(event, SessionEvent::Ready(_)));
                 }
@@ -538,6 +554,28 @@ pub(crate) mod tests {
             drop(session);
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_credentials_keep_the_diagnostic_with_the_localized_message() {
+        let (mut request, _observed, server) = fixture().await;
+        request.auth = Authentication::Password("incorrect".into());
+        let model = crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
+            columns: 80,
+            rows: 24,
+        });
+        let session = Session::start(&Handle::current(), request, TerminalSize::default(), model);
+        let event = timeout(DEADLINE, session.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let SessionEvent::Failed(message) = event else {
+            panic!("expected authentication rejection");
+        };
+        assert!(message.starts_with(&tr("error-authentication")));
+        assert!(message.contains(&iterm_core::ssh::SshError::AuthenticationRejected.to_string()));
+        drop(session);
+        server.abort();
     }
 
     #[tokio::test]

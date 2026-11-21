@@ -5,9 +5,9 @@ mod pointer;
 use std::time::Duration;
 
 use gpui_kit::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task,
-    UTF16Selection, Window,
+    Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, Task, UTF16Selection,
+    Window,
     component::{
         ActiveTheme, Placement, Selectable,
         button::{Button, ButtonVariants},
@@ -26,6 +26,7 @@ use crate::{
     connection::ConnectRequest,
     files_backend::FilesBackend,
     files_window::FilesWindow,
+    i18n::{tr, tr_args},
     input,
     session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent},
     terminal_output::{SharedTerminal, new_terminal},
@@ -84,7 +85,7 @@ impl TerminalView {
             _redraw_reader: None,
             connecting: false,
             connected: false,
-            status: "Connect to an SSH host".into(),
+            status: tr("terminal-welcome"),
             exit: None,
             metrics: CellMetrics {
                 width: 8.4,
@@ -115,7 +116,7 @@ impl TerminalView {
             terminal.cell_height = self.metrics.height as u16;
         }
         self.connecting = true;
-        self.status = "Connecting…".into();
+        self.status = tr("connection-connecting");
         self.exit = None;
         self.composition.clear();
         self.composition_selection = 0..0;
@@ -172,7 +173,7 @@ impl TerminalView {
         self.connecting = false;
         self.composition.clear();
         self.composition_selection = 0..0;
-        self.status = "Disconnected".into();
+        self.status = tr("session-disconnected");
         cx.notify();
     }
 
@@ -191,7 +192,8 @@ impl TerminalView {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready(files) => {
                 if self.showing_files {
-                    self.files_panel = Some(cx.new(|cx| FilesWindow::new(files.clone(), window, cx)));
+                    self.files_panel =
+                        Some(cx.new(|cx| FilesWindow::new(files.clone(), window, cx)));
                 }
                 self.files = Some(files);
                 self.connecting = false;
@@ -201,10 +203,16 @@ impl TerminalView {
                 cx.emit(Notice::Connected);
             }
             SessionEvent::Terminal(TerminalEvent::ExitStatus(code)) => {
-                self.exit = Some(format!("Remote shell exited with status {code}"))
+                self.exit = Some(tr_args(
+                    "terminal-exit-status",
+                    &[("code", &code.to_string())],
+                ))
             }
             SessionEvent::Terminal(TerminalEvent::ExitSignal { signal, .. }) => {
-                self.exit = Some(format!("Remote shell ended: {signal}"))
+                self.exit = Some(tr_args(
+                    "terminal-exit-signal",
+                    &[("signal", &signal.to_string())],
+                ))
             }
             SessionEvent::Failed(error) => {
                 self.files = None;
@@ -215,13 +223,14 @@ impl TerminalView {
                 cx.emit(Notice::Failed(error));
             }
             SessionEvent::Ended => {
+                let was_active = self.connected || self.connecting;
                 self.files = None;
                 self.connected = false;
                 self.connecting = false;
                 if let Some(exit) = self.exit.take() {
                     self.status = exit;
-                } else if self.status == "Connecting…" {
-                    self.status = "Connection closed".into();
+                } else if was_active {
+                    self.status = tr("session-ended");
                 }
                 self.session = None;
                 self.redraw(window, cx);
@@ -245,9 +254,9 @@ impl TerminalView {
             self.files = None;
             self.connected = false;
             self.connecting = false;
-            self.status = error.message().into();
+            self.status = error.message();
             self.exit = None;
-            cx.emit(Notice::Failed(error.message().into()));
+            cx.emit(Notice::Failed(self.status.clone()));
             cx.notify();
         }
     }
@@ -332,7 +341,7 @@ impl TerminalView {
     fn redraw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.terminal.lock().title.take();
         if let Some(title) = title {
-            window.set_window_title(&format!("ITerm — {title}"));
+            window.set_window_title(&tr_args("terminal-window-title", &[("title", &title)]));
         }
         cx.notify();
     }
@@ -529,11 +538,11 @@ impl TerminalView {
                 let view = menu_view.read(cx);
                 menu.action_context(view.focus.clone())
                     .menu_with_enable(
-                        "Copy",
+                        tr("terminal-copy"),
                         Box::new(CopySelection),
                         view.copyable_text().is_some(),
                     )
-                    .menu_with_enable("Paste", Box::new(Paste), view.connected)
+                    .menu_with_enable(tr("terminal-paste"), Box::new(Paste), view.connected)
             });
         let scrollbar_view = cx.entity();
         let scrollbar = terminal_scrollbar::render(history, offset, rows, move |offset, _, cx| {
@@ -567,7 +576,10 @@ impl TerminalView {
                         .child(self.status.clone())
                         .child(
                             Button::new("new-connection")
-                                .label("Connect · ⌘N")
+                                .label(tr_args(
+                                    "terminal-connect-shortcut",
+                                    &[("shortcut", &window.keystroke_text_for(&NewConnection, cx))],
+                                ))
                                 .ghost()
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(NewConnection), cx)
@@ -581,14 +593,14 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let icon_color = cx.theme().foreground;
-        let button = |id: &'static str, label: &'static str, bytes: &[u8], selected| {
+        let button = |id: &'static str, label: String, bytes: &[u8], selected| {
             Button::new(id)
                 .ghost()
                 .size(px(40.))
                 .px_0()
                 .child(svg().data(bytes).size(px(20.)).text_color(icon_color))
                 .selected(selected)
-                .accessibility_label(label)
+                .accessibility_label(label.clone())
                 .tooltip(label)
                 .tooltip_placement(Placement::Right)
         };
@@ -607,7 +619,7 @@ impl Render for TerminalView {
             .child(
                 button(
                     "ssh-view",
-                    "SSH Terminal",
+                    tr("sidebar-terminal"),
                     include_bytes!("../assets/icons/ssh.svg"),
                     !self.showing_files,
                 )
@@ -620,7 +632,7 @@ impl Render for TerminalView {
             .child(
                 button(
                     "remote-files",
-                    "SFTP Files",
+                    tr("sidebar-files"),
                     include_bytes!("../assets/icons/sftp.svg"),
                     self.showing_files,
                 )
@@ -628,7 +640,9 @@ impl Render for TerminalView {
                     this.finish_drag();
                     window.blur(cx);
                     this.showing_files = true;
-                    if this.files_panel.is_none() && let Some(backend) = this.files.clone() {
+                    if this.files_panel.is_none()
+                        && let Some(backend) = this.files.clone()
+                    {
                         this.files_panel = Some(cx.new(|cx| FilesWindow::new(backend, window, cx)));
                     }
                     cx.notify();
@@ -646,10 +660,10 @@ impl Render for TerminalView {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .child("Connect to SSH to browse remote files.")
+                .child(tr("sidebar-files-connect-hint"))
                 .child(
                     Button::new("files-connect")
-                        .label("Connect to SSH")
+                        .label(tr("dialog-connect-title"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(NewConnection), cx);
                         }),
@@ -1103,7 +1117,9 @@ mod tests {
                 let view = view.read(cx);
                 assert_eq!(view.bounds.size.height, window.viewport_size().height);
                 assert_eq!(
-                    view.bounds.size.width + px(terminal_scrollbar::GUTTER_WIDTH) + px(SIDEBAR_WIDTH),
+                    view.bounds.size.width
+                        + px(terminal_scrollbar::GUTTER_WIDTH)
+                        + px(SIDEBAR_WIDTH),
                     window.viewport_size().width
                 );
                 assert_eq!(

@@ -10,7 +10,10 @@ use gpui_kit::{
 };
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::files_backend::{FilesBackend, RemoteEntry};
+use crate::{
+    files_backend::{FilesBackend, RemoteEntry},
+    i18n::{tr, tr_args, tr_count},
+};
 
 enum Operation {
     Picker,
@@ -56,7 +59,7 @@ impl FilesWindow {
             let _ = closed.wait_for(|closed| *closed).await;
             let _ = this.update(cx, |this, cx| {
                 this.operation = None;
-                this.status = "SSH session disconnected.".into();
+                this.status = tr("files-disconnected");
                 cx.notify();
             });
         });
@@ -100,11 +103,11 @@ impl FilesWindow {
         self.confirming_close = true;
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Cancel the file transfer and close this window?",
-            Some("Cancelling can leave a partial file at the destination."),
+            &tr("files-confirm-close"),
+            Some(&tr("files-confirm-close-detail")),
             &[
-                PromptButton::cancel("Keep Transferring"),
-                PromptButton::new("Cancel Transfer and Close"),
+                PromptButton::cancel(tr("files-keep-transferring")),
+                PromptButton::new(tr("files-cancel-transfer-close")),
             ],
             cx,
         );
@@ -162,7 +165,7 @@ impl FilesWindow {
         }
         self.status = transfer_result
             .clone()
-            .unwrap_or_else(|| "Loading directory…".into());
+            .unwrap_or_else(|| tr("files-loading-directory"));
         let backend = self.backend.clone();
         let task = self
             .backend
@@ -183,10 +186,11 @@ impl FilesWindow {
                 }
                 Err(error) => {
                     this.status = match transfer_result {
-                        Some(message) => {
-                            format!("{message} Could not refresh the directory: {error}")
-                        }
-                        None => format!("Could not load the directory: {error}"),
+                        Some(message) => tr_args(
+                            "files-refresh-error",
+                            &[("message", &message), ("error", &error)],
+                        ),
+                        None => tr_args("files-load-error", &[("error", &error)]),
                     };
                 }
             },
@@ -206,7 +210,7 @@ impl FilesWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Upload".into()),
+            prompt: Some(tr("files-picker-upload").into()),
         });
         self.wait_for_picker(
             async move { Ok(picker.await??.and_then(|paths| paths.into_iter().next())) },
@@ -255,7 +259,10 @@ impl FilesWindow {
                         match path {
                             Ok(Some(path)) => this.transfer(transfer, path, window, cx),
                             Ok(None) => (),
-                            Err(error) => this.status = format!("File picker failed: {error}"),
+                            Err(error) => {
+                                this.status =
+                                    tr_args("files-picker-error", &[("error", &error.to_string())])
+                            }
                         }
                     }
                     cx.notify();
@@ -274,7 +281,7 @@ impl FilesWindow {
         cx: &mut Context<Self>,
     ) {
         let backend = self.backend.clone();
-        let (name, refresh, action, completed, task) = match transfer {
+        let (name, refresh, progress, completed, failed, task) = match transfer {
             Transfer::Upload { directory } => {
                 let name = local
                     .file_name()
@@ -286,30 +293,44 @@ impl FilesWindow {
                     .backend
                     .runtime
                     .spawn(async move { backend.upload(local, directory).await });
-                (name, refresh, "Uploading", "Uploaded", task)
+                (
+                    name,
+                    refresh,
+                    "files-uploading",
+                    "files-uploaded",
+                    "files-upload-error",
+                    task,
+                )
             }
             Transfer::Download { remote, name } => {
                 let task = self
                     .backend
                     .runtime
                     .spawn(async move { backend.download(remote, local).await });
-                (name, None, "Downloading", "Downloaded", task)
+                (
+                    name,
+                    None,
+                    "files-downloading",
+                    "files-downloaded",
+                    "files-download-error",
+                    task,
+                )
             }
         };
-        self.status = format!("{action} {name}…");
+        self.status = tr_args(progress, &[("name", &name)]);
         self.run(
             task,
             Operation::Transfer,
             move |this, result, window, cx| match result {
                 Ok(bytes) => {
-                    let message = format!("{completed} {name} ({bytes} bytes).");
+                    let message = tr_count(completed, bytes, &[("name", &name)]);
                     if let Some(directory) = refresh {
                         this.list(directory, Some(message), window, cx);
                     } else {
                         this.status = message;
                     }
                 }
-                Err(error) => this.status = format!("{action} {name} failed: {error}"),
+                Err(error) => this.status = tr_args(failed, &[("name", &name), ("error", &error)]),
             },
             window,
             cx,
@@ -365,7 +386,7 @@ impl Render for FilesWindow {
             .child(
                 Button::new("files-up")
                     .small()
-                    .label("Up")
+                    .label(tr("files-up"))
                     .disabled(!ready || parent.is_none())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(parent) = &parent {
@@ -376,7 +397,7 @@ impl Render for FilesWindow {
             .child(
                 Button::new("files-refresh")
                     .small()
-                    .label("Refresh")
+                    .label(tr("files-refresh"))
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.list(
@@ -390,14 +411,14 @@ impl Render for FilesWindow {
             .child(
                 Button::new("files-upload")
                     .small()
-                    .label("Upload…")
+                    .label(tr("files-upload"))
                     .disabled(!ready || self.directory.is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             )
             .child(
                 Button::new("files-download")
                     .small()
-                    .label("Download…")
+                    .label(tr("files-download"))
                     .disabled(!ready || self.selected_file().is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             );
@@ -410,11 +431,11 @@ impl Render for FilesWindow {
                     .map(|index| {
                         let entry = &this.entries[index];
                         let kind = if entry.is_dir {
-                            "Folder"
+                            tr("files-kind-folder")
                         } else if entry.is_file {
-                            "File"
+                            tr("files-kind-file")
                         } else {
-                            "Other"
+                            tr("files-kind-other")
                         };
                         let active = this.ready() && (entry.is_dir || entry.is_file);
                         let hover = cx.theme().list_hover;
@@ -472,7 +493,10 @@ impl Render for FilesWindow {
             .gap_2()
             .font_family(cx.theme().font_family.clone())
             .text_sm()
-            .child(format!("SFTP — {}", self.backend.host))
+            .child(tr_args(
+                "files-panel-title",
+                &[("host", &self.backend.host)],
+            ))
             .child(toolbar)
             .when_some(self.directory.clone(), |view, path| {
                 view.child(
@@ -483,7 +507,7 @@ impl Render for FilesWindow {
             })
             .when(
                 self.directory.is_some() && self.entries.is_empty(),
-                |view| view.child("This folder is empty."),
+                |view| view.child(tr("files-empty")),
             )
             .child(entries)
             .when(!self.status.is_empty(), |view| {

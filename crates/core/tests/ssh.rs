@@ -609,7 +609,9 @@ async fn handshake_timeout_and_cancel_release_the_tcp_connection() {
             connection.abort();
             assert!(connection.await.unwrap_err().is_cancelled());
         } else {
-            assert!(matches!(connection.await.unwrap(), Err(SshError::Timeout)));
+            let error = connection.await.unwrap().unwrap_err();
+            assert!(matches!(error, SshError::Timeout));
+            assert_eq!(error.kind(), iterm_core::ssh::SshErrorKind::Timeout);
         }
         timeout(DEADLINE, peer.read_to_end(&mut Vec::new()))
             .await

@@ -31,6 +31,15 @@ Leave **Remember password** unchecked on Windows. **Save connection** stores
 profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
 trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
+## Interface language
+
+At startup the client picks the first supported language in the system's preferred
+language list. English and Simplified Chinese are available. If neither matches,
+the client uses English. Restart the app after changing your language preferences.
+
+Translations for the connection dialog, terminal controls, and SFTP files panel
+are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH message, add its ID to the check in `tests/localization.rs`.
+
 ## Remote files
 
 Use the left sidebar to switch between **SSH Terminal** and **SFTP Files**. Both views share the SSH connection. Switching views preserves the terminal output, current directory, and any running file transfer. Open a directory to browse it, or use **Up** to return to its parent. **Upload** picks a local file for the current directory. Select a remote file and choose **Download** to pick its destination. Both operations preserve existing destination files. Closing the main window during a transfer lets you keep waiting or cancel the transfer. Cancellation may leave a partial destination.

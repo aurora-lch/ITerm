@@ -9,8 +9,8 @@ use crate::{
     sftp::{self, Overwrite, SftpSession},
     ssh::{
         Authentication, ConnectionHandler, ConnectionInner, ConnectionState, HostKeyPolicy,
-        SshConfig, SshConnection, SshError, TerminalControl, TerminalOptions, TerminalSession,
-        TerminalState, TerminalWriter, locked,
+        SshConfig, SshConnection, SshError, SshErrorKind, TerminalControl, TerminalOptions,
+        TerminalSession, TerminalState, TerminalWriter, locked,
     },
 };
 use sha2::{Digest, Sha256};
@@ -55,6 +55,15 @@ pub enum SessionError {
     RuntimeUnavailable,
     #[error(transparent)]
     Ssh(#[from] SshError),
+}
+
+impl SessionError {
+    pub fn kind(&self) -> SshErrorKind {
+        match self {
+            Self::Ssh(error) => error.kind(),
+            _ => SshErrorKind::Generic,
+        }
+    }
 }
 
 /// A snapshot never retains a transport lease.
