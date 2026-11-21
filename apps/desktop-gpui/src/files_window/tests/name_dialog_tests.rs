@@ -12,6 +12,12 @@ fn folder_name_validation_keeps_the_input_editable_and_preserves_spaces(cx: &mut
         .update(cx, |_, window, cx| {
             window.press("secondary-shift-n", cx);
             window.render_frame(cx);
+            let surface = window.find("surface").bounds();
+            let cancel = window.find_by_label(&tr("files-action-cancel")).bounds();
+            let create = window.find("file-action-ok").bounds();
+            assert!(cancel.left() > surface.center().x);
+            assert!(create.left() > cancel.right());
+            assert!(create.right() <= surface.right());
             assert_eq!(window.find("file-action-ok").disabled(), Some(true));
             window.press("enter", cx);
             window.render_frame(cx);

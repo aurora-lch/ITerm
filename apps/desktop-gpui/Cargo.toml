@@ -10,6 +10,9 @@ fluent-bundle = "0.16"
 sys-locale = "0.3"
 unic-langid = { version = "0.9", features = ["likelysubtags"] }
 gpui-kit = "=0.10.0"
+# GPUI 0.3.12 exposes offscreen window rendering through this renderer feature.
+gpui-pre-platform = { version = "=0.3.12", default-features = false, features = ["test-support"] }
+image = { version = "0.25", default-features = false }
 iterm-core = { package = "core", path = "../../crates/core" }
 terminal-alacritty = { path = "../../crates/terminal-alacritty" }
 async-channel = "2"

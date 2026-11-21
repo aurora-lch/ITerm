@@ -1,3 +1,6 @@
+mod context_popup;
+pub(crate) use context_popup::{ContextPopup, menu_long_press};
+
 use gpui_kit::{
     Action, App, CursorStyle, ElementId, FocusHandle, Role, SharedString, TestSupportExt, Window,
     assets::IconName,
@@ -5,7 +8,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
-        dialog::{Dialog, DialogClose, DialogEntrance},
+        dialog::{Dialog, DialogClose, DialogEntrance, DialogFooter},
         h_flex,
         kbd::Kbd,
         menu::PopupMenuItem,
@@ -26,6 +29,16 @@ pub(crate) fn button(id: impl Into<ElementId>, enabled: bool) -> Button {
     Button::new(id)
         .disabled(!enabled)
         .cursor(action_cursor(enabled))
+}
+
+pub(crate) fn dialog_footer<E: IntoElement>(actions: impl IntoIterator<Item = E>) -> DialogFooter {
+    // DialogClose and DialogAction fill their parent. Give each action a
+    // content-sized parent so the footer can align the group at the end.
+    DialogFooter::new().flex_wrap().children(
+        actions
+            .into_iter()
+            .map(|action| div().flex_none().child(action)),
+    )
 }
 
 pub(crate) fn open_dialog(
@@ -64,7 +77,7 @@ pub(crate) fn menu_action(
     label_key: &'static str,
     action: impl Action + Clone,
     target: &FocusHandle,
-    icon: Option<IconName>,
+    icon: IconName,
     enabled: bool,
     destructive: bool,
 ) -> PopupMenuItem {
@@ -85,13 +98,13 @@ pub(crate) fn menu_action(
             .px_2()
             .gap_1()
             .cursor(action_cursor(enabled))
-            .children(icon.map(|icon| {
+            .child(
                 Icon::new(icon)
                     .xsmall()
                     .when(destructive && enabled, |icon| {
                         icon.text_color(cx.theme().danger)
-                    })
-            }))
+                    }),
+            )
             .child(
                 div()
                     .id("command-name")

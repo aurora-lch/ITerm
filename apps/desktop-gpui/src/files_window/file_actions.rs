@@ -5,7 +5,7 @@ use gpui_kit::{
     base::actions::{Confirm, SelectDown, SelectUp},
     component::{
         button::ButtonVariants,
-        dialog::{DialogAction, DialogClose, DialogFooter},
+        dialog::{DialogAction, DialogClose},
         form::Field,
         input::InputGroup,
     },
@@ -222,22 +222,23 @@ impl FilesWindow {
             dialog
                 .centered()
                 .child(field)
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().trigger(|button| {
+                .footer(crate::ui::dialog_footer([
+                    DialogClose::new()
+                        .trigger(|button| {
                             button
                                 .cursor_pointer()
                                 .label(tr("files-action-cancel"))
                                 .accessibility_label(tr("files-action-cancel"))
-                        }))
+                        })
+                        .into_any_element(),
+                    DialogAction::new()
                         .child(
-                            DialogAction::new().child(
-                                crate::ui::button("file-action-ok", !disabled)
-                                    .primary()
-                                    .label(tr(commit_label)),
-                            ),
-                        ),
-                )
+                            crate::ui::button("file-action-ok", !disabled)
+                                .primary()
+                                .label(tr(commit_label)),
+                        )
+                        .into_any_element(),
+                ]))
                 .on_ok(move |_, window, cx| {
                     let name = input_for_ok.read(cx).value().to_string();
                     if FilesBackend::validate_name(&directory, &name).is_err() {

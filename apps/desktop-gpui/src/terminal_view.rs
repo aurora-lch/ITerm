@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use gpui_kit::{
     Action, App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta,
-    Task, UTF16Selection, Window,
+    EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    ScrollDelta, Task, UTF16Selection, Window,
+    assets::IconName,
     component::{
-        ActiveTheme, Icon, IconName, Placement, Selectable, button::ButtonVariants,
-        menu::ContextMenuExt,
+        ActiveTheme, Icon, Placement, Selectable, button::ButtonVariants, menu::PopupMenu,
     },
     div, point,
     prelude::*,
@@ -32,6 +32,7 @@ use crate::{
     terminal_output::{SharedTerminal, new_terminal},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
+    ui::{ContextPopup, menu_long_press},
 };
 
 pub enum Notice {
@@ -73,6 +74,7 @@ pub struct TerminalView {
     scroll_pixels: f32,
     drag_position: Option<Point<Pixels>>,
     edge_scroll: Option<Task<()>>,
+    context_menu: Option<ContextPopup>,
 }
 
 impl EventEmitter<Notice> for TerminalView {}
@@ -122,6 +124,7 @@ impl TerminalView {
             scroll_pixels: 0.,
             drag_position: None,
             edge_scroll: None,
+            context_menu: None,
         }
     }
 
@@ -470,6 +473,36 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let popup = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.action_context(self.focus.clone())
+                .item(crate::ui::menu_action(
+                    "terminal-copy",
+                    CopySelection,
+                    &self.focus,
+                    IconName::Copy,
+                    self.copyable_text().is_some(),
+                    false,
+                ))
+                .item(crate::ui::menu_action(
+                    "terminal-paste",
+                    Paste,
+                    &self.focus,
+                    IconName::ClipboardPaste,
+                    self.connected,
+                    false,
+                ))
+        });
+        self.context_menu = Some(ContextPopup::open(popup, position, window, cx, |this| {
+            this.context_menu = None;
+        }));
+    }
+
     fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let family = cx.theme().mono_font_family.clone();
         let font_id = window
@@ -486,7 +519,6 @@ impl TerminalView {
         };
         let view = cx.entity();
         let paint_view = view.clone();
-        let menu_view = view.clone();
         let focus = self.focus.clone();
         // Build owned paint data and scalar metadata under a single short lock.
         // Text shaping and GPU painting happen after the guard is released.
@@ -577,26 +609,18 @@ impl TerminalView {
                         .child(self.composition.clone()),
                 )
             })
-            .context_menu(move |menu, _, cx| {
-                let view = menu_view.read(cx);
-                menu.action_context(view.focus.clone())
-                    .item(crate::ui::menu_action(
-                        "terminal-copy",
-                        CopySelection,
-                        &view.focus,
-                        None,
-                        view.copyable_text().is_some(),
-                        false,
-                    ))
-                    .item(crate::ui::menu_action(
-                        "terminal-paste",
-                        Paste,
-                        &view.focus,
-                        None,
-                        view.connected,
-                        false,
-                    ))
-            });
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_context_menu(event.position, window, cx);
+                }),
+            )
+            .child(menu_long_press(cx.listener(
+                |this, position, window, cx| {
+                    this.open_context_menu(*position, window, cx);
+                },
+            )));
         let scrollbar_view = cx.entity();
         let scrollbar = terminal_scrollbar::render(history, offset, rows, move |offset, _, cx| {
             scrollbar_view.update(cx, |view, cx| view.set_display_offset(offset, cx))
@@ -615,6 +639,7 @@ impl TerminalView {
                     .child(terminal_area)
                     .child(scrollbar),
             )
+            .children(ContextPopup::overlay(&mut self.context_menu, window, cx))
             .when(!self.connected && !self.connecting, |view| {
                 view.child(
                     div()
