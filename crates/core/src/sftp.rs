@@ -155,6 +155,30 @@ pub async fn download_file(
     local_path: impl AsRef<Path>,
     overwrite: Overwrite,
 ) -> Result<u64, TransferError> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    match overwrite {
+        Overwrite::Deny => options.create_new(true),
+        Overwrite::Allow => options.create(true).truncate(true),
+    };
+    download_with_destination(session, remote_path, options.open(local_path)).await
+}
+
+/// Stream a remote file into an already-open local file, starting at its current position.
+/// Flush the local writes and wait for the remote CLOSE before reporting success.
+pub async fn download_to_file(
+    session: &SftpSession,
+    remote_path: impl Into<String>,
+    destination: tokio::fs::File,
+) -> Result<u64, TransferError> {
+    download_with_destination(session, remote_path, std::future::ready(Ok(destination))).await
+}
+
+async fn download_with_destination(
+    session: &SftpSession,
+    remote_path: impl Into<String>,
+    destination: impl Future<Output = io::Result<tokio::fs::File>>,
+) -> Result<u64, TransferError> {
     transfer(session, async {
         let mut source = session.open(remote_path).await?;
         let mut prefix = [0u8; 8 * 1024];
@@ -165,17 +189,7 @@ pub async fn download_file(
                 return Err(error.into());
             }
         };
-        let mut options = OpenOptions::new();
-        options.write(true);
-        match overwrite {
-            Overwrite::Deny => {
-                options.create_new(true);
-            }
-            Overwrite::Allow => {
-                options.create(true).truncate(true);
-            }
-        }
-        let mut destination = match options.open(local_path).await {
+        let mut destination = match destination.await {
             Ok(file) => file,
             Err(error) => {
                 let _ = source.close().await;

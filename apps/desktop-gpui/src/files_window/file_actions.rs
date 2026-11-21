@@ -1,15 +1,14 @@
 use std::cell::Cell;
 
 use gpui_kit::{
-    Action, App, KeyBinding, MouseButton, MouseDownEvent, OperatingSystem, WeakEntity,
-    base::actions::{Confirm, SelectDown, SelectUp},
+    Action, App, KeyBinding, OperatingSystem, WeakEntity,
+    base::actions::{Cancel, Confirm, SelectDown, SelectUp},
     component::{
-        ThemeStyled, WindowExt,
+        WindowExt,
         button::ButtonVariants,
         dialog::{DialogAction, DialogClose, DialogFooter},
         form::Field,
         input::InputGroup,
-        menu::{ContextMenuExt, PopupMenuItem},
     },
 };
 
@@ -23,7 +22,8 @@ pub(super) struct RemoteClipboard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Action)]
 #[action(namespace = sftp, no_json)]
-enum Command {
+pub(super) enum Command {
+    Download,
     Refresh,
     Create,
     Rename,
@@ -35,8 +35,9 @@ enum Command {
 }
 
 impl Command {
-    fn presentation(self) -> (&'static str, IconName) {
+    pub(super) fn presentation(self) -> (&'static str, IconName) {
         match self {
+            Self::Download => ("files-download", IconName::Download),
             Self::Refresh => ("files-refresh", IconName::RefreshCw),
             Self::Create => ("files-action-create", IconName::FolderPlus),
             Self::Rename => ("files-action-rename", IconName::Pencil),
@@ -69,6 +70,7 @@ impl FilesWindow {
             ),
         ]);
         for (command, mac_key, windows_key) in [
+            (Command::Download, "cmd-s", "ctrl-s"),
             (Command::Refresh, "cmd-r", "f5"),
             (Command::Create, "cmd-shift-n", "ctrl-shift-n"),
             (Command::Copy, "cmd-c", "ctrl-c"),
@@ -88,10 +90,11 @@ impl FilesWindow {
         }
     }
 
-    fn command_enabled(&self, cmd: Command) -> bool {
+    pub(super) fn command_enabled(&self, cmd: Command) -> bool {
         let target = self.selected_entry();
         self.ready()
             && match cmd {
+                Command::Download => self.selected_file().is_some(),
                 Command::Refresh => true,
                 Command::Create => self.directory.is_some(),
                 Command::Rename | Command::Delete | Command::Cut => target.is_some(),
@@ -102,83 +105,13 @@ impl FilesWindow {
             }
     }
 
-    pub(super) fn file_menu_surface(
-        &self,
-        surface: Div,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let panel = cx.weak_entity();
-        let focus_visible = self.list_focus.is_focused(window) && window.last_input_was_keyboard();
-        surface
-            .id("files-list-surface")
-            .test_support()
-            .role(gpui_kit::Role::ListBox)
-            .aria_label(tr("sidebar-files"))
-            .key_context("SftpFileList")
-            .track_focus(&self.list_focus)
-            .when(focus_visible, |surface| {
-                surface.focus_ring_style(window, cx)
-            })
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
-            .on_action(
-                cx.listener(|this, _: &Confirm, window, cx| this.open_selected_folder(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, action: &Command, window, cx| this.command(*action, window, cx)),
-            )
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                if matches!(event.button, MouseButton::Left | MouseButton::Right) {
-                    this.list_focus.focus(window, cx);
-                }
-                if event.button == MouseButton::Right && this.ready() {
-                    this.selected_row = None;
-                    cx.notify();
-                }
-            }))
-            .context_menu(move |mut menu, _, cx| {
-                let Some(view) = panel.upgrade() else {
-                    return menu;
-                };
-                let this = view.read(cx);
-                menu = menu.action_context(this.list_focus.clone());
-                for cmd in [
-                    Command::Refresh,
-                    Command::Create,
-                    Command::Copy,
-                    Command::Cut,
-                    Command::Paste,
-                    Command::Rename,
-                    Command::Delete,
-                ] {
-                    if matches!(cmd, Command::Copy | Command::Rename) {
-                        menu = menu.separator();
-                    }
-                    let (action_label, icon) = cmd.presentation();
-                    let label = match cmd {
-                        Command::Create => "files-menu-create",
-                        Command::Rename => "files-menu-rename",
-                        Command::Delete => "files-menu-delete",
-                        _ => action_label,
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(tr(label))
-                            .icon(icon)
-                            .action(Box::new(cmd))
-                            .disabled(!this.command_enabled(cmd)),
-                    );
-                }
-                menu
-            })
-    }
-
-    fn command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         if !self.command_enabled(cmd) {
             return;
         }
         let entry = self.selected_entry().cloned();
         match cmd {
+            Command::Download => self.choose_download(window, cx),
             Command::Refresh => self.list(
                 self.directory.clone().unwrap_or_else(|| ".".into()),
                 None,
@@ -326,30 +259,65 @@ impl FilesWindow {
     }
 
     fn confirm_delete(&mut self, entry: RemoteEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = cx.weak_entity();
+        let cancel = cx.focus_handle();
+        let first_frame = Cell::new(true);
         self.operation = Some(Operation::Picker);
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &tr_args("files-action-confirm-delete", &[("name", &entry.name)]),
-            Some(&tr("files-action-delete-detail")),
-            &[
-                PromptButton::cancel(tr("files-action-cancel")),
-                PromptButton::new(tr("files-action-delete")),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    this.operation = None;
-                    if confirmed {
-                        this.mutate(Mutation::Delete(entry), window, cx);
-                    }
-                    cx.notify();
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if first_frame.replace(false) {
+                cancel.focus(window, cx);
+            }
+            let panel_for_delete = panel.clone();
+            let panel_for_cancel = panel.clone();
+            let entry = entry.clone();
+            alert
+                .centered()
+                .title(Label::new(tr_args(
+                    "files-action-confirm-delete",
+                    &[("name", &entry.name)],
+                )))
+                .description(
+                    Label::new(tr("files-action-delete-detail"))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().trigger(|button| {
+                            // The dialog maps Enter to Confirm, even when Cancel has focus.
+                            div()
+                                .on_action(|_: &Confirm, window, cx| {
+                                    window.dispatch_action(Box::new(Cancel), cx);
+                                })
+                                .child(
+                                    button
+                                        .track_focus(&cancel)
+                                        .label(tr("files-action-cancel"))
+                                        .accessibility_label(tr("files-action-cancel")),
+                                )
+                        }))
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("file-confirm-delete")
+                                    .danger()
+                                    .label(tr("files-action-delete")),
+                            ),
+                        ),
+                )
+                .on_cancel(move |_, _, cx| {
+                    let _ = panel_for_cancel.update(cx, |this, cx| {
+                        this.operation = None;
+                        cx.notify();
+                    });
+                    true
                 })
-            });
-        })
-        .detach();
+                .on_ok(move |_, window, cx| {
+                    let _ = panel_for_delete.update(cx, |this, cx| {
+                        this.operation = None;
+                        this.mutate(Mutation::Delete(entry.clone()), window, cx);
+                    });
+                    true
+                })
+        });
         cx.notify();
     }
 

@@ -8,6 +8,7 @@ mod input;
 mod saved_connections;
 mod scroll_area;
 mod session;
+mod settings;
 mod terminal_output;
 mod terminal_preview;
 mod terminal_scrollbar;
