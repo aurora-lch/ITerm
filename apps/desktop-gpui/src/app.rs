@@ -3,7 +3,7 @@ use std::{cell::Cell, time::Duration};
 use gpui_kit::{
     App, Context, Entity, Focusable, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription,
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    component::{ActiveTheme, GlobalState, Theme, WindowExt, menu::AppMenuBar},
+    component::{ActiveTheme, Theme, WindowExt},
     div,
     prelude::*,
     px, size,
@@ -20,6 +20,7 @@ use crate::{
         CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowSettings, ShowTerminal,
         TerminalView,
     },
+    windows_menu::WindowsMenuBar,
 };
 
 actions!(
@@ -106,11 +107,6 @@ pub(crate) fn init_app(cx: &mut App) {
             MenuItem::action(tr("menu-report-bug"), ReportBug),
         ]),
     ]);
-    if cx.platform_info().os == OperatingSystem::Windows {
-        // AppMenuBar reads the component catalog; GPUI stores the platform copy.
-        let menus = cx.get_menus().unwrap_or_default();
-        GlobalState::global_mut(cx).set_app_menus(menus);
-    }
 }
 
 pub fn run() {
@@ -152,7 +148,7 @@ pub fn run() {
 }
 
 struct Desktop {
-    menu_bar: Option<Entity<AppMenuBar>>,
+    menu_bar: Option<Entity<WindowsMenuBar>>,
     terminal: Entity<TerminalView>,
     connections: Result<ConnectionStore, String>,
     form: Option<Entity<ConnectionDialog>>,
@@ -220,7 +216,7 @@ impl Desktop {
         cx.defer_in(window, |this, window, cx| this.open_connection(window, cx));
         Self {
             menu_bar: (cx.platform_info().os == OperatingSystem::Windows)
-                .then(|| AppMenuBar::new(cx)),
+                .then(|| WindowsMenuBar::new(cx)),
             terminal,
             connections,
             form: None,
@@ -385,14 +381,47 @@ mod tests {
                 window.press("escape", cx);
             })
             .unwrap();
+        let workspace_focus = window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let workspace_focus = window.focused(cx).unwrap();
+                let help = window.find_by_label("Help").bounds().center();
+                window.pointer_move(help, None, cx);
+                window.pointer_down(help, MouseButton::Left, cx);
+                window.pointer_up(help, MouseButton::Left, cx);
+                let commands = window.find_all_by_role(gpui_kit::Role::MenuItem);
+                assert_eq!(commands.len(), 2);
+                for (command, label) in commands.iter().zip(["Check for Updates…", "Report a Bug…"])
+                {
+                    // The cursor-bearing content must cover the complete clickable row.
+                    assert_eq!(window.find_by_label(label).bounds(), command.bounds());
+                }
+                let view = window.find_by_label("View").bounds().center();
+                window.pointer_move(view, None, cx);
+                assert!(
+                    window
+                        .within("popup-menu")
+                        .find_by_label("SSH Terminal")
+                        .visible()
+                );
+                window.press("right", cx);
+                assert!(window.find_by_label("Check for Updates…").visible());
+                window.press("escape", cx);
+                workspace_focus
+            })
+            .unwrap();
         window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                for label in ["Help", "Report a Bug…"] {
-                    let point = window.find_by_label(label).bounds().center();
-                    window.pointer_down(point, MouseButton::Left, cx);
-                    window.pointer_up(point, MouseButton::Left, cx);
-                }
+                let help = window.find_by_label("Help").bounds().center();
+                assert!(window.try_find("popup-menu").is_none());
+                assert_eq!(window.focused(cx), Some(workspace_focus));
+                window.pointer_move(help, None, cx);
+                window.pointer_down(help, MouseButton::Left, cx);
+                window.pointer_up(help, MouseButton::Left, cx);
+                let report = window.find_by_label("Report a Bug…").bounds().center();
+                window.pointer_down(report, MouseButton::Left, cx);
+                window.pointer_up(report, MouseButton::Left, cx);
             })
             .unwrap();
         assert_eq!(
