@@ -108,3 +108,6 @@ files-forget = Forget local record
 files-forget-confirm = Forget the saved upload for { $name }?
 files-forget-detail = This removes the local resume record. The temporary upload file stays on the server. Uploading the file again starts from the beginning.
 files-upload-paused = Upload paused for { $name }. Resume it in Transfer tasks or upload the same file to the same folder again.
+files-remove-upload = Remove upload task
+files-upload-removed = Upload task removed.
+files-download-paused = Download paused for { $name }.

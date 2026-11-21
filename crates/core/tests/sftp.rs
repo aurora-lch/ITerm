@@ -215,6 +215,69 @@ async fn file_helpers_stream_large_binary_payloads_without_corruption() {
 }
 
 #[tokio::test]
+async fn download_prefetches_sixteen_reads_and_times_out_on_a_missing_reply() {
+    use tokio::io::AsyncReadExt;
+
+    let server = TestServer::start(Behavior::StallLastPrefetchedRead).await;
+    let payload: Vec<u8> = (0..32).collect();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/pipeline".into(), payload.clone());
+    let ssh = server.connect().await;
+    let channel = ssh
+        .open_sftp_with_options(SftpOptions {
+            request_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut file = channel.open("/pipeline").await.unwrap();
+    let mut prefix = [0; 2];
+    file.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(prefix, payload[..2]);
+    // The consumer stops after the probe and one byte. The server must still
+    // receive all sixteen reads, including the one it leaves unanswered.
+    timeout(DEADLINE, server.read_started.notified())
+        .await
+        .expect("READs were serialized");
+    let mut buffered = [0; 14];
+    file.read_exact(&mut buffered).await.unwrap();
+    assert_eq!(buffered, payload[2..16]);
+    let error = timeout(DEADLINE, file.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn slow_large_download_keeps_making_progress_across_request_deadlines() {
+    let server = TestServer::start(Behavior::SlowRead).await;
+    let bytes: Vec<u8> = (0..6 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/slow".into(), bytes.clone());
+    let ssh = server.connect().await;
+    let channel = ssh
+        .open_sftp_with_options(SftpOptions {
+            request_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("download");
+    download_file(&channel, "/slow", &destination, Overwrite::Deny)
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(destination).await.unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn empty_files_are_created_and_report_zero_bytes() {
     let server = TestServer::start(Behavior::Normal).await;
     let ssh = server.connect().await;

@@ -211,7 +211,44 @@ impl FilesWindow {
     ) -> Div {
         let ready = self.ready();
         let mut controls = div().flex().gap_2().items_center();
-        if row.transfer.is_upload() && row.state == TransferState::Running && started {
+        if !row.transfer.is_upload() && row.active() {
+            let paused = row.state == TransferState::Paused;
+            let (id, label) = if paused {
+                ("files-task-resume", "files-resume")
+            } else {
+                ("files-task-pause", "files-pause")
+            };
+            return controls.child(
+                crate::ui::button((id, index), self.connected())
+                    .small()
+                    .label(tr(label))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_download_paused(!paused, cx)),
+                    ),
+            );
+        }
+        if row.transfer.is_upload() && row.state == TransferState::Running {
+            controls = controls.child(
+                crate::ui::button(
+                    ("files-task-remove", index),
+                    self.connected() && self.transfers.control.is_some(),
+                )
+                .small()
+                .ghost()
+                .label(tr("files-remove-upload"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(ActiveControl::Upload(remove)) = this.transfers.control.take() {
+                        let _ = remove.send(());
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        if row.transfer.is_upload()
+            && row.state == TransferState::Running
+            && started
+            && self.transfers.control.is_some()
+        {
             controls = controls.child(
                 crate::ui::button(("files-task-pause", index), self.connected())
                     .small()
@@ -251,29 +288,47 @@ impl FilesWindow {
                             )
                         })),
                 );
-                if self
-                    .transfers
-                    .removal_error
-                    .as_ref()
-                    .is_some_and(|(failed, _)| *failed == id)
-                {
-                    controls = controls.child(
-                        crate::ui::button(("files-task-forget", index), ready)
-                            .small()
-                            .ghost()
-                            .label(tr("files-forget"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_upload(
-                                    RemoveUpload::ForgetLocalRecord,
-                                    id,
-                                    name.clone(),
-                                    window,
-                                    cx,
-                                )
-                            })),
-                    );
-                }
+                controls = controls.child(
+                    crate::ui::button(("files-task-forget", index), ready)
+                        .small()
+                        .ghost()
+                        .label(tr("files-remove-upload"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.remove_upload(
+                                RemoveUpload::ForgetLocalRecord,
+                                id,
+                                name.clone(),
+                                window,
+                                cx,
+                            )
+                        })),
+                );
             }
+        }
+        if row.transfer.is_upload()
+            && !row.active()
+            && row.checkpoint.is_none()
+            && self.transfers.pending_load.is_none()
+            && self.transfers.recovery_error.is_none()
+        {
+            controls = controls.child(
+                crate::ui::button(("files-task-remove", index), ready)
+                    .small()
+                    .ghost()
+                    .label(tr("files-remove-upload"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.ready()
+                            && this.transfers.rows.get(index).is_some_and(|row| {
+                                row.transfer.is_upload()
+                                    && !row.active()
+                                    && row.checkpoint.is_none()
+                            })
+                        {
+                            this.transfers.rows.remove(index);
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         controls
     }

@@ -17,7 +17,8 @@ impl FilesBackend {
         directory: PathBuf,
     ) -> Result<(u64, PathBuf), String> {
         let name = remote.rsplit('/').next().unwrap_or_default().to_owned();
-        self.download_with_progress(remote, name, directory, |_, _| {})
+        let (_control, paused) = tokio::sync::watch::channel(false);
+        self.download_with_progress(remote, name, directory, |_, _| {}, paused)
             .await
     }
 
@@ -27,6 +28,7 @@ impl FilesBackend {
         name: String,
         directory: PathBuf,
         progress: impl FnMut(u64, Option<u64>) + Send,
+        paused: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(u64, PathBuf), String> {
         self.while_connected(async {
             let name = portable_filename(&name);
@@ -46,11 +48,12 @@ impl FilesBackend {
                 .map_err(save_error)?
                 .into_parts();
             let channel = self.open_channel().await?;
-            let bytes = sftp::download_to_file_with_progress(
+            let bytes = sftp::download_to_file_with_pause(
                 &channel,
                 remote,
                 tokio::fs::File::from_std(file),
                 progress,
+                paused,
             )
             .await
             .map_err(|e| operation_error("files-download-failed", e))?;

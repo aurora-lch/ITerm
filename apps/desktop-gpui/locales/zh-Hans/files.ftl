@@ -100,3 +100,6 @@ files-forget = 仅移除本地记录
 files-forget-confirm = 移除 { $name } 的续传记录？
 files-forget-detail = 移除本地续传记录后，服务器上的临时文件将保留。再次上传此文件时将从头开始。
 files-upload-paused = 已暂停上传 { $name }。可在传输任务中继续，或重新选择同一文件上传到原目录。
+files-remove-upload = 删除上传任务
+files-upload-removed = 已删除上传任务。
+files-download-paused = 已暂停下载 { $name }。

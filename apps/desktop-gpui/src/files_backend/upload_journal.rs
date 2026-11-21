@@ -307,7 +307,7 @@ impl UploadLease {
         Ok(())
     }
 
-    pub fn remove(self) -> Result<(), String> {
+    pub fn remove(&self) -> Result<(), String> {
         let _catalog = self.journal.catalog()?;
         self.journal.remove(&self.record)
     }
