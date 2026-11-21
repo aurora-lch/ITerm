@@ -42,7 +42,25 @@ are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH m
 
 ## Remote files
 
-Use the left sidebar to switch between **SSH Terminal** and **SFTP Files**. Both views share the SSH connection. Switching views preserves the terminal output, current directory, and any running file transfer. Click a folder to open it, use **Up** or the first **Parent directory** row to return to its parent, or enter an absolute or relative directory path in the path field and press Enter. The field follows the current remote directory. Long listings use a virtualized list with a draggable vertical scrollbar. The list shows file sizes, modification times in your local time zone, and symbolic permissions as in `ls -l` (for example, `drwxr-xr-x`). A dash indicates a missing or inapplicable value. **Upload** picks a local file for the current directory. Select a remote file and choose **Download** to pick its destination. Both operations preserve existing destination files. Closing the main window during a transfer lets you keep waiting or cancel the transfer. Cancellation may leave a partial destination.
+Use the sidebar to switch between **SSH Terminal** and **SFTP Files**. Both views share the SSH connection. Switching views preserves the terminal output, current directory and running transfers.
+
+Single-click an entry to select it. Double-click a folder to open it or double-click `..` to go up one level. The **Up** button also opens the parent. To jump to a directory, enter an absolute or relative path and press Enter. The path field follows the displayed directory. Long listings use a virtualized list with a draggable scrollbar. Each row shows the name, file size when applicable, local modification time and symbolic permissions (for example, `drwxr-xr-x`). Hover over a truncated name to see it in full.
+
+Right-click an entry to copy, cut, rename or delete it. Deleting a directory asks for confirmation and removes its contents. To copy or move an entry within the same connection, choose **Copy** or **Cut**, open the destination directory, then right-click and choose **Paste**. A name conflict preserves the existing item. Moving uses the server’s rename operation, so moves across filesystems depend on the server. An interrupted copy can leave a private temporary folder named `.iterm-copy-…` in the destination. **Refresh** and **New folder** are also available from the list’s background menu.
+
+The context menu shows shortcuts for your platform. With the list focused, use the following keys.
+
+| Action | macOS | Windows |
+| --- | --- | --- |
+| Refresh | ⌘R | F5 |
+| New folder | ⇧⌘N | Ctrl+Shift+N |
+| Copy / Cut / Paste | ⌘C / ⌘X / ⌘V | Ctrl+C / Ctrl+X / Ctrl+V |
+| Rename | Return | F2 |
+| Delete (with confirmation) | ⌘⌫ | Delete |
+
+On macOS, you can also copy an entry with ⌘C, open the destination folder and press ⌥⌘V to move it. Clipboard shortcuts in the path field edit its text.
+
+The toolbar has icons for **Refresh**, **Upload** and **Download**. Upload picks a local file for the current directory. To download, select a remote file and choose its local destination. Both operations preserve existing destination files. Closing the window during a transfer lets you keep waiting or cancel. Cancellation may leave a partial destination.
 
 ## Connect to SSH
 

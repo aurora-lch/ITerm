@@ -1,9 +1,11 @@
 //! File operations on the authenticated transport belonging to one terminal.
 
+mod operations;
+
 use std::{fmt::Display, future::Future, path::PathBuf};
 
 use iterm_core::{
-    sftp::{self, Overwrite},
+    sftp::{self, Overwrite, protocol::FileType},
     ssh::SshConnection,
 };
 use tokio::{runtime::Handle, sync::watch};
@@ -14,8 +16,7 @@ use crate::i18n::{tr, tr_args};
 pub struct RemoteEntry {
     pub name: String,
     pub path: String,
-    pub is_dir: bool,
-    pub is_file: bool,
+    pub kind: FileType,
     pub size: Option<u64>,
     pub modified: Option<u32>,
     pub permissions: Option<u32>,
@@ -83,15 +84,19 @@ impl FilesBackend {
                     Some(RemoteEntry {
                         name,
                         path,
-                        is_dir: kind.is_dir(),
-                        is_file: kind.is_file(),
+                        kind,
                         size: metadata.size,
                         modified: metadata.mtime,
                         permissions: metadata.permissions,
                     })
                 })
                 .collect();
-            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+            entries.sort_by(|a, b| {
+                b.kind
+                    .is_dir()
+                    .cmp(&a.kind.is_dir())
+                    .then_with(|| a.name.cmp(&b.name))
+            });
             Ok((directory, entries))
         })
         .await
@@ -244,15 +249,15 @@ pub(crate) mod transfer_tests {
             let (root, entries) = files.list(".".into()).await.unwrap();
             let nested = &entries[0];
             assert_eq!(nested.path, "/nested");
-            assert!(nested.is_dir);
+            assert!(nested.kind.is_dir());
             assert_eq!(nested.permissions, Some(0o040755));
             assert_eq!(nested.modified, None);
-            assert!(!nested.is_file);
+            assert!(!nested.kind.is_file());
             let (path, children) = files.list(nested.path.clone()).await.unwrap();
             assert_eq!(path, "/nested");
             assert_eq!(children.len(), 1);
             assert_eq!(children[0].path, "/nested/inside.bin");
-            assert!(children[0].is_file);
+            assert!(children[0].kind.is_file());
             assert_eq!(children[0].permissions, Some(0o100644));
             assert_eq!(children[0].modified, Some(1_700_000_000));
             assert_eq!(
@@ -280,8 +285,8 @@ pub(crate) mod transfer_tests {
             assert_eq!(entries.len(), 2);
             assert_eq!(entries[1].name, "hello.bin");
             assert_eq!(entries[1].path, "/hello.bin");
-            assert!(entries[1].is_file);
-            assert!(!entries[1].is_dir);
+            assert!(entries[1].kind.is_file());
+            assert!(!entries[1].kind.is_dir());
 
             let temp = tempfile::tempdir().unwrap();
             let source = temp.path().join("archive.bin");
@@ -389,3 +394,6 @@ pub(crate) mod transfer_tests {
         .unwrap();
     }
 }
+
+#[cfg(test)]
+mod operations_tests;

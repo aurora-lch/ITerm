@@ -3,6 +3,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -33,6 +36,7 @@ pub enum Behavior {
     #[default]
     Normal,
     Nested,
+    OpenSshSymlinkOrder,
     Reject,
     Silent,
     NoVersion,
@@ -63,6 +67,18 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start(behavior: Behavior) -> Self {
+        Self::start_with_root(behavior, None).await
+    }
+
+    pub async fn start_filesystem(root: &Path) -> Self {
+        Self::start_filesystem_with_behavior(root, Behavior::Normal).await
+    }
+
+    pub async fn start_filesystem_with_behavior(root: &Path, behavior: Behavior) -> Self {
+        Self::start_with_root(behavior, Some(root.canonicalize().unwrap())).await
+    }
+
+    async fn start_with_root(behavior: Behavior, root: Option<PathBuf>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -94,6 +110,7 @@ impl TestServer {
         let file_open_started = Arc::new(Notify::new());
         let allow_file_open = Arc::new(Notify::new());
         let handler = SshHandler {
+            root,
             files: files.clone(),
             behavior,
             channels: BTreeMap::new(),
@@ -209,6 +226,7 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    root: Option<PathBuf>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
     channels: BTreeMap<ChannelId, Channel<Msg>>,
@@ -226,6 +244,7 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            root: self.root.clone(),
             files: self.files.clone(),
             behavior: self.behavior,
             channels: BTreeMap::new(),
@@ -320,6 +339,19 @@ impl server::Handler for SshHandler {
                 session.channel_success(channel)?;
                 if !matches!(self.behavior, Behavior::NoVersion) {
                     let stream = self.channels.remove(&channel).unwrap().into_stream();
+                    if let Some(root) = self.root.clone() {
+                        let handler = Filesystem {
+                            root,
+                            openssh_symlink_order: matches!(
+                                self.behavior,
+                                Behavior::OpenSshSymlinkOrder
+                            ),
+                            handles: BTreeMap::new(),
+                        };
+                        self.tasks
+                            .push(tokio::spawn(russh_sftp::server::run(stream, handler)));
+                        return Ok(());
+                    }
                     let handler = Protocol {
                         files: self.files.clone(),
                         behavior: self.behavior,
@@ -594,6 +626,301 @@ impl russh_sftp::server::Handler for Protocol {
         if matches!(self.behavior, Behavior::RejectClose) {
             return Err(StatusCode::Failure);
         }
+        Ok(success(id))
+    }
+}
+
+// This variant backs each SSH session's SFTP channels with the same temporary
+// directory. The OS supplies directory, file, and symlink semantics.
+struct Filesystem {
+    root: PathBuf,
+    openssh_symlink_order: bool,
+    handles: BTreeMap<String, DiskHandle>,
+}
+
+enum DiskHandle {
+    File(fs::File),
+    Directory(fs::ReadDir),
+}
+
+fn status(error: io::Error) -> StatusCode {
+    match error.kind() {
+        io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+        io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+        _ => StatusCode::Failure,
+    }
+}
+
+impl Filesystem {
+    fn local_path(&self, remote: &str, follow: bool) -> Result<PathBuf, StatusCode> {
+        if matches!(remote, "." | "/") {
+            return Ok(self.root.clone());
+        }
+        let relative = remote.strip_prefix('/').ok_or(StatusCode::NoSuchFile)?;
+        let local = self.root.join(relative);
+        let resolved = match local.file_name() {
+            Some(name) if !follow || !local.is_symlink() => {
+                let parent = local.parent().ok_or(StatusCode::Failure)?;
+                parent.canonicalize().map_err(status)?.join(name)
+            }
+            _ => local.canonicalize().map_err(status)?,
+        };
+        if resolved.starts_with(&self.root) {
+            Ok(resolved)
+        } else {
+            Err(StatusCode::PermissionDenied)
+        }
+    }
+
+    fn handle(&mut self, id: u32, value: DiskHandle) -> Handle {
+        let handle = id.to_string();
+        self.handles.insert(handle.clone(), value);
+        Handle { id, handle }
+    }
+
+    fn file(&mut self, handle: &str) -> Result<&mut fs::File, StatusCode> {
+        match self.handles.get_mut(handle) {
+            Some(DiskHandle::File(file)) => Ok(file),
+            _ => Err(StatusCode::Failure),
+        }
+    }
+}
+
+impl russh_sftp::server::Handler for Filesystem {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        let local = self
+            .local_path(&path, true)?
+            .canonicalize()
+            .map_err(status)?;
+        let relative = local
+            .strip_prefix(&self.root)
+            .map_err(|_| StatusCode::PermissionDenied)?;
+        let path = format!(
+            "/{}",
+            relative
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        );
+        Ok(Name {
+            id,
+            files: vec![File::dummy(path)],
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        let meta = self.local_path(&path, true)?.metadata().map_err(status)?;
+        Ok(Attrs {
+            id,
+            attrs: (&meta).into(),
+        })
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        let meta = self
+            .local_path(&path, false)?
+            .symlink_metadata()
+            .map_err(status)?;
+        Ok(Attrs {
+            id,
+            attrs: (&meta).into(),
+        })
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        let path = self.local_path(&path, false)?;
+        let meta = path.symlink_metadata().map_err(status)?;
+        if meta.is_symlink() {
+            return Err(StatusCode::PermissionDenied);
+        }
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777)).map_err(status)?;
+        }
+        #[cfg(not(unix))]
+        let _ = attrs;
+        Ok(success(id))
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        _attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        let _file = self.file(&handle)?;
+        #[cfg(unix)]
+        if let Some(mode) = _attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            _file
+                .set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(status)?;
+        }
+        Ok(success(id))
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+        let directory = fs::read_dir(self.local_path(&path, true)?).map_err(status)?;
+        Ok(self.handle(id, DiskHandle::Directory(directory)))
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+        let Some(DiskHandle::Directory(directory)) = self.handles.get_mut(&handle) else {
+            return Err(StatusCode::Failure);
+        };
+        let mut files = Vec::new();
+        for child in directory.take(32) {
+            let child = child.map_err(status)?;
+            let meta = child.path().symlink_metadata().map_err(status)?;
+            files.push(File::new(
+                child.file_name().to_string_lossy(),
+                (&meta).into(),
+            ));
+        }
+        if files.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Name { id, files })
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        if let Some(mode) = _attrs.permissions {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(mode & 0o7777);
+        }
+        builder
+            .create(self.local_path(&path, false)?)
+            .map_err(status)?;
+        Ok(success(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        fs::remove_dir(self.local_path(&path, false)?).map_err(status)?;
+        Ok(success(id))
+    }
+
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        fs::remove_file(self.local_path(&path, false)?).map_err(status)?;
+        Ok(success(id))
+    }
+
+    async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
+        let new = self.local_path(&new, false)?;
+        if new.symlink_metadata().is_ok() {
+            return Err(StatusCode::Failure);
+        }
+        fs::rename(self.local_path(&old, false)?, new).map_err(status)?;
+        Ok(success(id))
+    }
+
+    #[cfg(unix)]
+    async fn symlink(
+        &mut self,
+        id: u32,
+        first: String,
+        second: String,
+    ) -> Result<Status, StatusCode> {
+        let (link, target) = if self.openssh_symlink_order {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let target = if target.starts_with('/') {
+            self.root.join(target.trim_start_matches('/'))
+        } else {
+            PathBuf::from(target)
+        };
+        std::os::unix::fs::symlink(target, self.local_path(&link, false)?).map_err(status)?;
+        Ok(success(id))
+    }
+
+    #[cfg(unix)]
+    async fn readlink(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        let target = fs::read_link(self.local_path(&path, false)?).map_err(status)?;
+        let target = if target.is_absolute() {
+            let relative = target
+                .strip_prefix(&self.root)
+                .map_err(|_| StatusCode::PermissionDenied)?;
+            format!("/{}", relative.display())
+        } else {
+            target.to_string_lossy().into_owned()
+        };
+        Ok(Name {
+            id,
+            files: vec![File::dummy(target)],
+        })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        flags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE);
+        let path = self.local_path(&path, !exclusive)?;
+        let mut options = fs::OpenOptions::from(flags);
+        #[cfg(unix)]
+        if let Some(mode) = _attrs.permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode & 0o7777);
+        }
+        let file = options.open(path).map_err(status)?;
+        Ok(self.handle(id, DiskHandle::File(file)))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        let file = self.file(&handle)?;
+        file.seek(SeekFrom::Start(offset)).map_err(status)?;
+        let mut data = vec![0; len.min(64 * 1024) as usize];
+        let count = file.read(&mut data).map_err(status)?;
+        if count == 0 {
+            return Err(StatusCode::Eof);
+        }
+        data.truncate(count);
+        Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        let file = self.file(&handle)?;
+        file.seek(SeekFrom::Start(offset)).map_err(status)?;
+        file.write_all(&data).map_err(status)?;
+        Ok(success(id))
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+        self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
         Ok(success(id))
     }
 }

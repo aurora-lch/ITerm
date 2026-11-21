@@ -26,6 +26,7 @@ pub(crate) fn init_app(cx: &mut App) {
     gpui_kit::component::set_locale(locale);
     gpui_kit::base::LayoutDirection::from_locale(locale).set_global(cx);
     gpui_kit::init(cx);
+    FilesWindow::bind_keys(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -81,7 +82,7 @@ pub fn run() {
     let handle = runtime.handle().clone();
     let connections = ConnectionStore::from_home();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             init_app(cx);
             cx.on_window_closed(|cx, _| {
