@@ -172,6 +172,30 @@ fn request(server: &TestServer) -> ConnectRequest {
 }
 
 #[gpui_kit::test]
+fn transfer_tasks_share_the_selected_sftp_tab(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let file = app.add(Area::Files, "work", &server, cx);
+    for (button, content) in [
+        ("transfer-tasks", "files-transfers"),
+        ("remote-files", "files-list-surface"),
+    ] {
+        app.click_when_visible(button, cx);
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find(button).checked(), Some(true));
+                assert!(window.try_find(content).is_some());
+                assert_eq!(
+                    app.desktop.read(cx).groups[Area::Files as usize].selected,
+                    Some(file)
+                );
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn file_and_terminal_tabs_share_only_matching_transports(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     let first = app.runtime.block_on(TestServer::start(Behavior::Nested));

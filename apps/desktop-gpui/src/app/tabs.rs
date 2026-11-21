@@ -149,7 +149,18 @@ impl Desktop {
     }
 
     pub(super) fn show(&mut self, area: Option<Area>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_section(area, false, window, cx);
+    }
+
+    fn show_section(
+        &mut self,
+        area: Option<Area>,
+        transfers: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.split.end_resize(cx);
+        self.showing_transfers = transfers;
         self.area = area;
         if let Some(area) = area {
             let group = &self.groups[area as usize];
@@ -168,7 +179,19 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn sync_transfer_views(&self, cx: &mut Context<Self>) {
+        let group = &self.groups[Area::Files as usize];
+        let active = group.active(0).map(|tab| tab.id);
+        for tab in &group.tabs {
+            if let TabView::Files(panel) = &tab.view {
+                let visible = self.showing_transfers && active == Some(tab.id);
+                panel.update(cx, |panel, cx| panel.set_tasks_visible(visible, cx));
+            }
+        }
+    }
+
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_transfer_views(cx);
         if self.form.is_some() {
             return;
         }
@@ -520,16 +543,19 @@ impl Render for Desktop {
                    label: String,
                    icon: Icon,
                    area: Option<Area>,
+                   transfers: bool,
                    action: &dyn Action| {
             crate::ui::button(id, true)
                 .ghost()
                 .icon(icon)
-                .selected(self.area == area)
-                .toggled(self.area == area)
+                .selected(self.area == area && self.showing_transfers == transfers)
+                .toggled(self.area == area && self.showing_transfers == transfers)
                 .accessibility_label(label.clone())
                 .tooltip_with_action(label, action, Some("SshWorkspace"))
                 .tooltip_placement(Placement::Right)
-                .on_click(cx.listener(move |desktop, _, window, cx| desktop.show(area, window, cx)))
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    desktop.show_section(area, transfers, window, cx)
+                }))
         };
         let sidebar = div()
             .w(rems(3.25))
@@ -548,6 +574,7 @@ impl Render for Desktop {
                 tr("sidebar-terminal"),
                 Icon::default().data(include_bytes!("../../assets/icons/ssh.svg")),
                 Some(Area::Terminal),
+                false,
                 &ShowTerminal,
             ))
             .child(nav(
@@ -555,7 +582,16 @@ impl Render for Desktop {
                 tr("sidebar-files"),
                 Icon::default().data(include_bytes!("../../assets/icons/sftp.svg")),
                 Some(Area::Files),
+                false,
                 &ShowFiles,
+            ))
+            .child(nav(
+                "transfer-tasks",
+                tr("sidebar-transfers"),
+                Icon::new(IconName::ArrowUpDown),
+                Some(Area::Files),
+                true,
+                &ShowTransfers,
             ))
             .child(div().flex_1())
             .child(nav(
@@ -563,6 +599,7 @@ impl Render for Desktop {
                 tr("settings-title"),
                 Icon::new(IconName::Settings),
                 None,
+                false,
                 &ShowSettings,
             ));
         let content = match self.area {
@@ -588,6 +625,9 @@ impl Render for Desktop {
             )
             .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| {
                 this.show(Some(Area::Terminal), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowTransfers, window, cx| {
+                this.show_section(Some(Area::Files), true, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
                 this.show(Some(Area::Files), window, cx)

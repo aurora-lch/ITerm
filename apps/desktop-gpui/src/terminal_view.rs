@@ -624,6 +624,7 @@ gpui_kit::actions!(
         SendTab,
         SendBacktab,
         ShowFiles,
+        ShowTransfers,
         ShowSettings,
         ShowTerminal
     ]

@@ -2,11 +2,15 @@
 
 mod download;
 mod operations;
+mod upload;
+mod upload_journal;
+pub(crate) use upload_journal::PendingUpload;
+use upload_journal::{Endpoint, UploadJournal};
 
-use std::{fmt::Display, future::Future, path::PathBuf};
+use std::{fmt::Display, future::Future};
 
 use iterm_core::{
-    sftp::{self, Overwrite, protocol::FileType},
+    sftp::{self, protocol::FileType},
     ssh::{ConnectionState, SshConnection},
 };
 use tokio::{runtime::Handle, sync::watch};
@@ -29,11 +33,23 @@ pub struct FilesBackend {
     pub runtime: Handle,
     pub closed: watch::Receiver<ConnectionState>,
     connection: SshConnection,
+    uploads: UploadJournal,
 }
 
 impl FilesBackend {
-    pub async fn open(host: String, connection: SshConnection) -> Result<Self, String> {
+    pub async fn open(
+        host: String,
+        port: u16,
+        username: String,
+        connection: SshConnection,
+    ) -> Result<Self, String> {
         let backend = Self {
+            uploads: UploadJournal::new(Endpoint {
+                host: host.clone(),
+                port,
+                username,
+                host_key: connection.server_fingerprint().to_owned(),
+            }),
             host,
             runtime: Handle::current(),
             closed: connection.subscribe(),
@@ -113,31 +129,6 @@ impl FilesBackend {
                     .then_with(|| a.name.cmp(&b.name))
             });
             Ok((directory, entries))
-        })
-        .await
-    }
-
-    pub async fn upload(&self, local: PathBuf, directory: String) -> Result<u64, String> {
-        self.while_connected(async {
-            let name = local
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| tr("files-utf8-name-required"))?;
-            // A Windows SFTP server can interpret a backslash in a Unix basename
-            // as a path separator, allowing a write outside the selected folder.
-            if name.contains('\\') {
-                return Err(tr("files-backslash-in-name"));
-            }
-            let remote = child_path(&directory, name)?;
-            let channel = self.open_channel().await?;
-            // SFTP v3 may report only a generic failure for an exclusive open.
-            // Report a known collision clearly and still use exclusive creation.
-            if channel.metadata(remote.clone()).await.is_ok() {
-                return Err(tr_args("files-already-exists", &[("name", name)]));
-            }
-            sftp::upload_file(&channel, local, remote, Overwrite::Deny)
-                .await
-                .map_err(|e| operation_error("files-upload-failed", e))
         })
         .await
     }
@@ -454,3 +445,6 @@ mod lifecycle_tests;
 
 #[cfg(test)]
 mod operations_tests;
+
+#[cfg(test)]
+mod upload_tests;

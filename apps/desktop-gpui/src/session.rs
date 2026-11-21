@@ -160,6 +160,8 @@ impl FilesSession {
         let (sender, events) = async_channel::bounded(2);
         let task = runtime.spawn(async move {
             let host = request.config.host.clone();
+            let port = request.config.port;
+            let username = request.config.username.clone();
             let result = async {
                 let connection = connect(
                     &manager,
@@ -168,7 +170,7 @@ impl FilesSession {
                     FilesSessionEvent::ConfirmHostKey,
                 )
                 .await?;
-                FilesBackend::open(host, connection).await
+                FilesBackend::open(host, port, username, connection).await
             }
             .await;
             let event = match result {

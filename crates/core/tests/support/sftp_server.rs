@@ -42,6 +42,8 @@ pub enum Behavior {
     NoVersion,
     RejectWrite,
     RejectClose,
+    MissingFileSize,
+    AppendOnlyWrites,
     SilentRead,
     DelayedOpen,
     ZeroWindow,
@@ -567,6 +569,43 @@ impl russh_sftp::server::Handler for Protocol {
         })
     }
 
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.stat(id, path).await
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        let path = self
+            .handles
+            .get(&handle)
+            .ok_or(StatusCode::Failure)?
+            .path
+            .clone();
+        let mut response = self.stat(id, path).await?;
+        if matches!(self.behavior, Behavior::MissingFileSize) {
+            response.attrs.size = None;
+        }
+        Ok(response)
+    }
+
+    async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, Self::Error> {
+        let mut files = self.files.lock().unwrap();
+        if files.contains_key(&new) {
+            return Err(StatusCode::Failure);
+        }
+        let contents = files.remove(&old).ok_or(StatusCode::NoSuchFile)?;
+        files.insert(new, contents);
+        Ok(success(id))
+    }
+
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        self.files
+            .lock()
+            .unwrap()
+            .remove(&path)
+            .ok_or(StatusCode::NoSuchFile)?;
+        Ok(success(id))
+    }
+
     async fn open(
         &mut self,
         id: u32,
@@ -637,6 +676,9 @@ impl russh_sftp::server::Handler for Protocol {
         let mut files = self.files.lock().unwrap();
         let contents = files.get_mut(&handle.path).ok_or(StatusCode::NoSuchFile)?;
         let offset = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
+        if matches!(self.behavior, Behavior::AppendOnlyWrites) && offset != contents.len() {
+            return Err(StatusCode::Failure);
+        }
         if contents.len() < offset + data.len() {
             contents.resize(offset + data.len(), 0);
         }
@@ -749,6 +791,14 @@ impl russh_sftp::server::Handler for Filesystem {
             .local_path(&path, false)?
             .symlink_metadata()
             .map_err(status)?;
+        Ok(Attrs {
+            id,
+            attrs: (&meta).into(),
+        })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
+        let meta = self.file(&handle)?.metadata().map_err(status)?;
         Ok(Attrs {
             id,
             attrs: (&meta).into(),

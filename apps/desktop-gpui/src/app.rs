@@ -31,7 +31,7 @@ use crate::{
     settings::SettingsPage,
     terminal_view::{
         CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowSettings, ShowTerminal,
-        TerminalView,
+        ShowTransfers, TerminalView,
     },
     windows_menu::WindowsMenuBar,
 };
@@ -107,6 +107,7 @@ pub(crate) fn init_app(cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("sidebar-terminal"), ShowTerminal),
                 MenuItem::action(tr("sidebar-files"), ShowFiles),
+                MenuItem::action(tr("sidebar-transfers"), ShowTransfers),
                 MenuItem::action(tr("settings-title"), ShowSettings),
             ],
         },
@@ -223,6 +224,7 @@ struct Desktop {
     active_terminal_pane: u64,
     dialog_pane: Option<u64>,
     area: Option<Area>,
+    showing_transfers: bool,
     settings: Entity<SettingsPage>,
     pending: HashMap<u64, Pending>,
     next_id: u64,
@@ -278,6 +280,7 @@ impl Desktop {
             active_terminal_pane: 0,
             dialog_pane: None,
             area: Some(Area::Terminal),
+            showing_transfers: false,
             settings: cx.new(SettingsPage::new),
             pending: HashMap::new(),
             next_id: 1,
@@ -549,6 +552,8 @@ impl Desktop {
                 self.active_terminal_pane = pane;
                 self.dismiss_connection(window, cx);
                 self.area = Some(area);
+                self.showing_transfers = false;
+                self.sync_transfer_views(cx);
                 pane
             }
             Origin::Picker(_, pane) => pane,

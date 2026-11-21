@@ -345,15 +345,23 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
 - `Overwrite::Deny` uses exclusive creation at the destination. Replacing a file
   requires explicit `Overwrite::Allow` and truncates it. Native local and remote
   server path/symlink semantics apply; callers choose and authorize both paths.
-- Cancellation, timeout or an I/O error can leave partial output, including a
+- With the single-attempt helpers, cancellation, timeout or an I/O error can leave partial output, including a
   truncated old destination when overwrite was allowed. No rollback, automatic
-  retry, recursive transfer, persistent queue or resume is implemented here.
+  retry or resume is performed by those helpers.
   Applications can use the remote file streams for their own progress/cancel
   flow and apply a deadline to the entire transfer. `TransferError` retains the
   local/stream I/O or remote open error as returned by the SDK. Remote OPEN
   errors retain SFTP status codes; russh-sftp 3.0.1 can reduce rejected READ,
   WRITE and CLOSE statuses to a message-only I/O error, including an empty
   message. Those stream status codes cannot be recovered by this wrapper.
+
+For a resumable upload, use `upload_resumable` with a task-specific remote
+partial path and the final destination. The caller owns task persistence, local
+file identity and reconnection. Use a partial owned exclusively by the task.
+Recovery reads back at most the last 256 KiB of that file to check the interrupted
+write window. It assumes the earlier acknowledged prefix stayed unchanged.
+Both this helper and
+`download_to_file_with_progress` accept byte-progress callbacks.
 
 Local files use Tokio's normal filesystem access. Browsing local files or
 uploading/downloading them does **not** require a local SFTP server.
