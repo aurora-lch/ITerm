@@ -358,8 +358,21 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
 For a resumable upload, use `upload_resumable` with a task-specific remote
 partial path and the final destination. The caller owns task persistence, local
 file identity and reconnection. Use a partial owned exclusively by the task.
-Recovery reads back at most the last 256 KiB of that file to check the interrupted
-write window. It assumes the earlier acknowledged prefix stayed unchanged.
+Save the initial progress count of every attempt before returning from the
+callback. Save later acknowledged counts as desired and pass
+`UploadStart::FromCheckpoint(count)` on retry. Recovery checks up to 256 KiB
+before that count and all subsequent bytes. A whole zero-filled 8 KiB write
+followed by matching data in the interrupted group can be replayed. The same
+check applies to explicit discard. Servers with WRITE payloads below 8 KiB
+receive one acknowledged fragment at a time, so disconnects leave a contiguous
+prefix. Recovery first truncates a verified sparse partial to the restart offset
+when the server requires smaller writes or a replayed write would cross the old
+end of file. This keeps another interrupted repair recoverable. Records from
+earlier versions can contain smaller gaps of uncertain origin, which fail
+verification.
+Recovery assumes the earlier acknowledged prefix stayed unchanged. Passing
+`true` without a checkpoint requires the entire final 256 KiB (or a shorter
+partial) to match.
 Both this helper and
 `download_to_file_with_progress` accept byte-progress callbacks.
 
