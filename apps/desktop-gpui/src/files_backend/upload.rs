@@ -81,7 +81,7 @@ impl FilesBackend {
         progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<u64, String> {
         let (_control, command) = tokio::sync::oneshot::channel();
-        self.upload_task(local, directory, progress, command, None)
+        self.upload_task(local, directory, None, progress, command, None)
             .await
             .map(|size| size.expect("upload removal was not requested"))
     }
@@ -90,6 +90,7 @@ impl FilesBackend {
         &self,
         local: PathBuf,
         directory: String,
+        relay_name: Option<String>,
         mut progress: impl FnMut(u64, Option<u64>) + Send,
         command: tokio::sync::oneshot::Receiver<UploadCommand>,
         prepared: Option<UploadLease>,
@@ -98,7 +99,7 @@ impl FilesBackend {
             let backend = self.clone();
             let job_local = local.clone();
             let mut lease = tokio::task::spawn_blocking(move || match prepared {
-                None => backend.reserve_upload(job_local, &directory),
+                None => backend.reserve_upload(job_local, &directory, relay_name.as_deref()),
                 Some(lease) => {
                     let lease = lease.claim()?;
                     let source = SourceVersion::read(&job_local)
@@ -180,7 +181,12 @@ impl FilesBackend {
                 )
                 .await
                 .map_err(|e| operation_error("files-upload-failed", e))?;
-                lease.remove()?;
+                lease.remove().map_err(|error| {
+                    tr_args(
+                        "files-upload-cleanup-failed",
+                        &[("name", &name), ("error", &error)],
+                    )
+                })?;
                 Ok(count)
             };
             {

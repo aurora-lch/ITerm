@@ -13,3 +13,6 @@ files-download-partial-changed = 本地下载临时文件已更改。请重新�
 files-download-job-missing = 此下载记录已不存在。
 files-download-partial-missing = 找不到本地下载临时文件。
 files-download-directory-changed = 原下载文件夹已更改。
+files-relay-regular = 服务器间传输仅支持普通文件。请检查 { $name }。
+files-upload-cleanup-failed = 服务器已保存 { $name }，但本机清理失败。{ $error }
+files-relay-removal-detail = { $detail } 本机临时副本也将被删除。

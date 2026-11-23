@@ -40,6 +40,7 @@ pub(crate) struct PendingUpload {
     pub id: Uuid,
     pub local: PathBuf,
     pub directory: String,
+    pub relay_name: Option<String>,
     pub completed: u64,
     pub total: u64,
     pub active: bool,
@@ -100,6 +101,8 @@ pub(super) struct Record {
     // OsString retains non-UTF-8 parent directories through JSON serialization.
     local: OsString,
     pub source: SourceVersion,
+    #[serde(default)]
+    relay: bool,
     pub partial: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     queue_owner: Option<Uuid>,
@@ -113,6 +116,7 @@ impl Record {
             id: self.id,
             local: PathBuf::from(&self.local),
             directory: self.directory.clone(),
+            relay_name: self.relay.then(|| self.name.clone()),
             total: self.source.length,
             completed: self.completed,
             active: false,
@@ -249,6 +253,16 @@ impl UploadJournal {
         try_lock(lock)
     }
 
+    // Files in this private directory belong to this destination account. Keep the
+    // remote name in the journal so local filesystem naming rules do not alter it.
+    pub(super) fn relay_file(&self) -> Result<NamedTempFile, String> {
+        let _catalog = self.catalog()?;
+        tempfile::Builder::new()
+            .prefix(".relay-")
+            .tempfile_in(self.root()?)
+            .map_err(state_error)
+    }
+
     fn start_batch(&self, runtime: tokio::runtime::Handle) -> Result<Arc<BatchOwner>, String> {
         let _catalog = self.catalog()?;
         let id = Uuid::new_v4();
@@ -302,7 +316,7 @@ impl UploadJournal {
         directory: String,
         name: String,
     ) -> Result<UploadLease, String> {
-        self.reserve(local, directory, name, None)
+        self.reserve(local, directory, name, false, None)
     }
 
     fn reserve(
@@ -310,6 +324,7 @@ impl UploadJournal {
         local: PathBuf,
         directory: String,
         name: String,
+        relay: bool,
         owner: Option<&Arc<BatchOwner>>,
     ) -> Result<UploadLease, String> {
         let source =
@@ -320,7 +335,7 @@ impl UploadJournal {
         let fresh = existing.is_none();
         let (mut record, lock) = if let Some(discovered) = existing {
             let (record, lock) = self.lock_existing(discovered)?;
-            if record.source != source {
+            if record.source != source || record.relay != relay {
                 return Err(tr("files-upload-source-changed"));
             }
             (record, lock)
@@ -334,6 +349,7 @@ impl UploadJournal {
                 name,
                 local: local.into_os_string(),
                 source,
+                relay,
                 partial: Uuid::new_v4(),
                 queue_owner: None,
                 owned: false,
@@ -390,6 +406,26 @@ impl UploadJournal {
     fn remove(&self, record: &Record) -> Result<(), String> {
         let id = record.id;
         let root = self.root()?;
+        if record.relay {
+            let local = Path::new(&record.local);
+            if local.parent() != Some(root.as_path())
+                || !local
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".relay-"))
+            {
+                return Err(tr("files-upload-invalid-record"));
+            }
+            match SourceVersion::read(local) {
+                Ok(version) if version == record.source => {
+                    fs::remove_file(local).map_err(state_error)?
+                }
+                // Forgetting a task must not delete a file that replaced its saved copy.
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(state_error(error)),
+            }
+        }
         fs::remove_file(self.path(&record.directory, &record.name)?).map_err(state_error)?;
         fs::remove_file(root.join(format!("{id}.lock"))).map_err(state_error)
     }
@@ -488,7 +524,7 @@ impl FilesBackend {
         paths
             .into_iter()
             .map(|local| match &owner {
-                Ok(owner) => self.reserve_source(local, directory, Some(owner)),
+                Ok(owner) => self.reserve_source(local, directory, None, Some(owner)),
                 Err(error) => Err(error.clone()),
             })
             .collect()
@@ -498,19 +534,20 @@ impl FilesBackend {
         &self,
         local: PathBuf,
         directory: &str,
+        relay_name: Option<&str>,
     ) -> Result<UploadLease, String> {
-        self.reserve_source(local, directory, None)
+        self.reserve_source(local, directory, relay_name, None)
     }
 
     fn reserve_source(
         &self,
         local: PathBuf,
         directory: &str,
+        relay_name: Option<&str>,
         owner: Option<&Arc<BatchOwner>>,
     ) -> Result<UploadLease, String> {
-        let name = local
-            .file_name()
-            .and_then(|name| name.to_str())
+        let name = relay_name
+            .or_else(|| local.file_name().and_then(|name| name.to_str()))
             .ok_or_else(|| tr("files-utf8-name-required"))?
             .to_owned();
         if name.contains('\\') {
@@ -521,7 +558,8 @@ impl FilesBackend {
         let parent = if parent.is_empty() { "/" } else { parent };
         let local =
             std::path::absolute(local).map_err(|e| operation_error("files-upload-failed", e))?;
-        self.uploads.reserve(local, parent.to_owned(), name, owner)
+        self.uploads
+            .reserve(local, parent.to_owned(), name, relay_name.is_some(), owner)
     }
 
     pub(crate) async fn pending_uploads(&self) -> Result<Vec<PendingUpload>, String> {
@@ -623,7 +661,7 @@ mod tests {
             let local = temp.path().join(name);
             fs::write(&local, b"contents").unwrap();
             journal
-                .reserve(local, "/".into(), name.into(), Some(&owner))
+                .reserve(local, "/".into(), name.into(), false, Some(&owner))
                 .unwrap()
         });
         let [a, b, c] = jobs;

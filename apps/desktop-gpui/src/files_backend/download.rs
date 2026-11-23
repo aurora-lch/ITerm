@@ -1,5 +1,6 @@
 use std::{io, path::PathBuf};
 
+use crate::i18n::tr_args;
 use iterm_core::sftp;
 use tokio::{
     fs::File,
@@ -9,7 +10,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{FilesBackend, PendingDownload, download_journal::DownloadLease, operation_error};
+use super::{
+    FilesBackend, PendingDownload, PendingUpload, RemoteEntry, download_journal::DownloadLease,
+    operation_error, operations,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DownloadAttempt {
@@ -51,6 +55,58 @@ impl Drop for DownloadWriter<'_> {
 }
 
 impl FilesBackend {
+    pub(crate) async fn stage_remote_file(
+        &self,
+        source: &FilesBackend,
+        entry: RemoteEntry,
+        directory: String,
+    ) -> Result<PendingUpload, String> {
+        Self::validate_name(&directory, &entry.name)?;
+        operations::entry_parent(&entry)?;
+        self.while_connected(async {
+            let mut temporary = source
+                .while_connected(async {
+                    let channel = source.open_channel().await?;
+                    let attributes = operations::inspect(&channel, &entry.path, &entry).await?;
+                    if !attributes.file_type().is_file() {
+                        return Err(tr_args("files-relay-regular", &[("name", &entry.name)]));
+                    }
+                    let journal = self.uploads.clone();
+                    let (file, path) = tokio::task::spawn_blocking(move || journal.relay_file())
+                        .await
+                        .map_err(|e| operation_error("files-upload-journal-failed", e))??
+                        .into_parts();
+                    let bytes = sftp::download_to_file(
+                        &channel,
+                        entry.path.as_str(),
+                        tokio::fs::File::from_std(file),
+                    )
+                    .await
+                    .map_err(|e| operation_error("files-download-failed", e))?;
+                    if attributes.size.is_some_and(|expected| expected != bytes) {
+                        return Err(tr_args("files-fs-path-changed", &[("path", &entry.path)]));
+                    }
+                    Ok(path)
+                })
+                .await?;
+            let backend = self.clone();
+            // Transfer ownership from the download guard to a durable upload record.
+            // A cancelled partial download drops the guard and never starts an upload.
+            tokio::task::spawn_blocking(move || {
+                let lease = backend.reserve_upload(
+                    temporary.to_path_buf(),
+                    &directory,
+                    Some(&entry.name),
+                )?;
+                temporary.disable_cleanup(true);
+                Ok(lease.record.pending())
+            })
+            .await
+            .map_err(|e| operation_error("files-upload-journal-failed", e))?
+        })
+        .await
+    }
+
     pub(crate) async fn pending_downloads(&self) -> Result<Vec<PendingDownload>, String> {
         let journal = self.downloads.clone();
         journal_task(move || journal.pending()).await

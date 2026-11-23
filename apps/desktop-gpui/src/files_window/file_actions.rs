@@ -48,6 +48,10 @@ impl Command {
     }
 }
 
+struct ClipboardOwner(WeakEntity<FilesWindow>);
+
+impl gpui_kit::Global for ClipboardOwner {}
+
 enum Mutation {
     Create(String),
     Rename(RemoteEntry, String),
@@ -89,7 +93,31 @@ impl FilesWindow {
         }
     }
 
-    pub(super) fn command_enabled(&self, cmd: Command) -> bool {
+    // The source tab owns the selection. A weak reference lets closing it
+    // invalidate the shared clipboard without keeping an SSH connection alive.
+    fn clipboard_owner(&self, cx: &Context<Self>) -> bool {
+        cx.try_global::<ClipboardOwner>()
+            .is_some_and(|owner| owner.0 == cx.weak_entity())
+    }
+
+    fn remote_clipboard(&self, cx: &Context<Self>) -> Option<RemoteFile> {
+        let owner = &cx.try_global::<ClipboardOwner>()?.0;
+        if *owner == cx.weak_entity() {
+            return None;
+        }
+        owner
+            .read_with(cx, |panel, _| {
+                let item = panel.clipboard.as_ref()?;
+                (panel.connected() && !item.cut && item.entry.kind.is_file()).then(|| RemoteFile {
+                    panel: owner.clone(),
+                    entry: item.entry.clone(),
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn command_enabled(&self, cmd: Command, cx: &Context<Self>) -> bool {
         let target = self.selected_entry();
         self.ready()
             && match cmd {
@@ -99,13 +127,15 @@ impl FilesWindow {
                 Command::Rename | Command::Delete | Command::Cut => target.is_some(),
                 Command::Copy => target.is_some_and(|entry| !entry.kind.is_other()),
                 Command::Paste | Command::MoveHere => {
-                    self.directory.is_some() && self.clipboard.is_some()
+                    self.directory.is_some()
+                        && ((self.clipboard_owner(cx) && self.clipboard.is_some())
+                            || (cmd == Command::Paste && self.remote_clipboard(cx).is_some()))
                 }
             }
     }
 
     pub(super) fn command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.command_enabled(cmd) {
+        if !self.command_enabled(cmd, cx) {
             return;
         }
         let entry = self.selected_entry().cloned();
@@ -140,11 +170,15 @@ impl FilesWindow {
                         &[("name", &entry.name)],
                     );
                     self.clipboard = Some(RemoteClipboard { entry, cut });
+                    let owner = ClipboardOwner(cx.weak_entity());
+                    cx.set_global(owner);
                     cx.notify();
                 }
             }
             Command::Paste | Command::MoveHere => {
-                if let Some(mut source) = self.clipboard.clone() {
+                if let Some(file) = self.remote_clipboard(cx) {
+                    self.copy_from_server(&file, window, cx);
+                } else if let Some(mut source) = self.clipboard.clone() {
                     source.cut |= cmd == Command::MoveHere;
                     self.mutate(Mutation::Paste(source), window, cx);
                 }

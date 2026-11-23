@@ -1,11 +1,13 @@
 mod file_actions;
 mod file_menu;
+mod remote_file;
 mod transfer_progress;
 mod transfers;
 
 #[cfg(test)]
 pub(crate) use tests::transfer_tests::wait_for_transfer_signal;
 
+use remote_file::RemoteFile;
 use transfers::{Transfer, Transfers};
 
 use std::path::PathBuf;
@@ -331,7 +333,11 @@ impl FilesWindow {
                                     paths.and_then(|paths| paths.into_iter().next())
                                 {
                                     this.transfer(
-                                        Transfer::Upload { local, directory },
+                                        Transfer::Upload {
+                                            local,
+                                            directory,
+                                            relay_name: None,
+                                        },
                                         window,
                                         cx,
                                     );
@@ -760,17 +766,26 @@ impl FilesWindow {
                                 .to_string()
                         });
                         let permissions = entry.permissions.map(format_permissions);
-                        row.aria_label(format!("{} {}", tr(kind), entry.name))
-                            .child(entry_columns(
-                                width_in_rems,
-                                name,
-                                size.unwrap_or_else(|| "—".into()),
-                                modified.unwrap_or_else(|| "—".into()),
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .child(permissions.unwrap_or_else(|| "—".into())),
-                            ))
-                            .test_support()
+                        row.when(this.ready() && entry.kind.is_file(), |row| {
+                            row.on_drag(
+                                RemoteFile {
+                                    panel: cx.weak_entity(),
+                                    entry: entry.clone(),
+                                },
+                                |item, _, _, cx| cx.new(|_| item.clone()),
+                            )
+                        })
+                        .aria_label(format!("{} {}", tr(kind), entry.name))
+                        .child(entry_columns(
+                            width_in_rems,
+                            name,
+                            size.unwrap_or_else(|| "—".into()),
+                            modified.unwrap_or_else(|| "—".into()),
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(permissions.unwrap_or_else(|| "—".into())),
+                        ))
+                        .test_support()
                     })
                     .collect()
             }),

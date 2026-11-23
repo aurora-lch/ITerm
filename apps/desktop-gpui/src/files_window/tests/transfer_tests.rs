@@ -191,7 +191,7 @@ fn open_task_page_withdraws_resume_while_a_sibling_upload_owns_the_record(cx: &m
     let path = local.path().join("shared.bin");
     std::fs::write(&path, b"shared").unwrap();
     let backend = cx.update(|cx| view.read(cx).backend.clone());
-    drop(backend.reserve_upload(path.clone(), "/").unwrap());
+    drop(backend.reserve_upload(path.clone(), "/", None).unwrap());
     show_tasks(&view, cx);
     let resume_visible = |cx: &mut TestAppContext| {
         handle

@@ -22,6 +22,7 @@ async fn stopping_an_upload_during_publication_reports_its_final_outcome() {
                 .upload_task(
                     source,
                     "/".into(),
+                    None,
                     |done, total| {
                         if Some(done) == total {
                             remove.take().unwrap().send(command).unwrap();
@@ -260,6 +261,181 @@ async fn pause_during_channel_open_keeps_the_upload_available() {
                 .all(|path| !path.contains(".iterm-upload-"))
         );
         files.forget_upload(pending.id).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_keeps_the_complete_download_across_a_failed_upload_and_reconnect() {
+    timeout(DEADLINE, async {
+        let source_server = TestServer::start(super::server::Behavior::Normal).await;
+        let destination_server = TestServer::start(super::server::Behavior::Normal).await;
+        // This is a valid remote name that cannot be used for a Windows temp file.
+        let name = "CON.txt";
+        let path = format!("/{name}");
+        let data: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        source_server
+            .files
+            .lock()
+            .unwrap()
+            .insert(path.clone(), data.clone());
+        let (source_session, source) = start(&source_server).await;
+        let (dest_session, target) = start(&destination_server).await;
+        let entry = source
+            .list("/".into())
+            .await
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|e| e.path == path)
+            .unwrap();
+        let staged = target
+            .stage_remote_file(&source, entry, "/".into())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&staged.local).unwrap(), data);
+        assert!(!destination_server.files.lock().unwrap().contains_key(&path));
+        drop(source_session);
+
+        destination_server
+            .files
+            .lock()
+            .unwrap()
+            .insert(path.clone(), b"existing".to_vec());
+        let (_sender, removed) = tokio::sync::oneshot::channel();
+        assert!(
+            target
+                .upload_task(
+                    staged.local.clone(),
+                    staged.directory,
+                    staged.relay_name,
+                    |_, _| {},
+                    removed,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(destination_server.files.lock().unwrap()[&path], b"existing");
+        assert_eq!(fs::read(&staged.local).unwrap(), data);
+        drop(dest_session);
+
+        destination_server.files.lock().unwrap().remove(&path);
+        let (_session, target) = start(&destination_server).await;
+        let pending = target.pending_uploads().await.unwrap().pop().unwrap();
+        assert_eq!(pending.relay_name.as_deref(), Some(name));
+        let (_sender, removed) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            target
+                .upload_task(
+                    pending.local,
+                    pending.directory,
+                    pending.relay_name,
+                    |_, _| {},
+                    removed,
+                    None
+                )
+                .await
+                .unwrap(),
+            Some(data.len() as u64)
+        );
+        assert_eq!(destination_server.files.lock().unwrap()[&path], data);
+        assert_eq!(source_server.files.lock().unwrap()[&path], data);
+        assert!(!staged.local.exists());
+        assert!(target.pending_uploads().await.unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_download_failure_leaves_no_payload_or_upload() {
+    timeout(DEADLINE, async {
+        let dest = tempfile::tempdir().unwrap();
+        let source_server = TestServer::start(super::server::Behavior::RejectClose).await;
+        let dest_server = TestServer::start_filesystem(dest.path()).await;
+        let (_source_session, source) = start(&source_server).await;
+        let (_target_session, target) = start(&dest_server).await;
+        // This peer rejects CLOSE on directory handles too, so use the selection
+        // made before the failure rather than asking it for a fresh listing.
+        let entry = super::RemoteEntry {
+            path: "/hello.bin".into(),
+            name: "hello.bin".into(),
+            kind: iterm_core::sftp::protocol::FileType::File,
+            size: None,
+            modified: None,
+            permissions: None,
+        };
+        assert!(
+            target
+                .stage_remote_file(&source, entry, "/".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        assert!(target.pending_uploads().await.unwrap().is_empty());
+        let probe = target.uploads.relay_file().unwrap();
+        let root = probe.path().parent().unwrap().to_owned();
+        drop(probe);
+        assert!(fs::read_dir(root).unwrap().all(|f| {
+            !f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".relay-")
+        }));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_keeps_local_file_when_destination_rejects_close_after_all_bytes() {
+    timeout(DEADLINE, async {
+        let source_server = TestServer::start(super::server::Behavior::Normal).await;
+        let destination_server = TestServer::start(super::server::Behavior::RejectClose).await;
+        let (_source_session, source) = start(&source_server).await;
+        let (_target_session, target) = start(&destination_server).await;
+        let path = "/report.bin";
+        source_server
+            .files
+            .lock()
+            .unwrap()
+            .insert(path.into(), b"report".to_vec());
+        let entry = source
+            .list("/".into())
+            .await
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|e| e.path == path)
+            .unwrap();
+        let staged = target
+            .stage_remote_file(&source, entry, "/".into())
+            .await
+            .unwrap();
+        let (_sender, removed) = tokio::sync::oneshot::channel();
+        let mut sent = 0;
+        assert!(
+            target
+                .upload_task(
+                    staged.local.clone(),
+                    staged.directory,
+                    staged.relay_name,
+                    |done, _| sent = done,
+                    removed,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(sent, 6);
+        assert!(!destination_server.files.lock().unwrap().contains_key(path));
+        assert_eq!(fs::read(&staged.local).unwrap(), b"report");
+        assert_eq!(
+            target.pending_uploads().await.unwrap()[0].local,
+            staged.local
+        );
     })
     .await
     .unwrap();

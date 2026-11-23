@@ -13,3 +13,6 @@ files-download-partial-changed = The partial download has changed. Download the 
 files-download-job-missing = This saved download is no longer available.
 files-download-partial-missing = The partial download file is missing.
 files-download-directory-changed = The original download folder has changed.
+files-relay-regular = Only regular files can be transferred between servers. Check { $name }.
+files-upload-cleanup-failed = The server saved { $name }, but local cleanup failed. { $error }
+files-relay-removal-detail = { $detail } This also deletes the local temporary copy.
