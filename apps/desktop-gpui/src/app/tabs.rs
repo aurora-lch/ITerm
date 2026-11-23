@@ -425,6 +425,12 @@ impl Desktop {
                     .label(tab.name.clone())
                     .aria_label(label)
                     .suffix(suffix)
+                    .map(|element| match &tab.view {
+                        TabView::Files(panel) => {
+                            FilesWindow::upload_drop_target(element, panel.downgrade())
+                        }
+                        TabView::Terminal(_) => element,
+                    })
                     .when(!self.showing_transfers, |tab_element| {
                         let tab_element =
                             super::split::drop_on_tab(tab_element, area, pane, id, cx);

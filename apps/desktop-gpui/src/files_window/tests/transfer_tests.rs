@@ -6,6 +6,38 @@ fn show_tasks(view: &Entity<FilesWindow>, cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn file_drop_during_directory_refresh_uploads_when_the_listing_finishes(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let file = local.path().join("during-refresh.txt");
+    std::fs::write(&file, b"refresh").unwrap();
+    click(handle, "files-refresh", cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let position = window.find("files-list-surface").bounds().center();
+            for event in [
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths([file].into_iter().collect()),
+                },
+                FileDropEvent::Submit { position },
+            ] {
+                window.dispatch_event(PlatformInput::FileDrop(event), cx);
+            }
+        })
+        .unwrap();
+    assert!(cx.update(|cx| view.read(cx).busy_operation().is_some()));
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(
+        server.files.lock().unwrap()["/during-refresh.txt"],
+        b"refresh"
+    );
+}
+
+#[gpui_kit::test]
 fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContext) {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let (server, session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);

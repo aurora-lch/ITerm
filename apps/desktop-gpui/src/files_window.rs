@@ -40,14 +40,14 @@ use crate::{
 
 enum Operation {
     Picker { _response: Task<()> },
-    Listing(AbortHandle),
+    Listing { task: AbortHandle, refreshing: bool },
     Changing(AbortHandle),
     Transfer(AbortHandle),
 }
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        if let Self::Listing(task) | Self::Changing(task) | Self::Transfer(task) = self {
+        if let Self::Listing { task, .. } | Self::Changing(task) | Self::Transfer(task) = self {
             task.abort();
         }
     }
@@ -101,6 +101,7 @@ impl FilesWindow {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.operation = None;
+                this.transfers.queued_uploads.clear();
                 this.status = tr("files-disconnected");
                 cx.notify();
             });
@@ -210,11 +211,14 @@ impl FilesWindow {
     }
 
     pub(crate) fn busy_operation(&self) -> Option<String> {
-        matches!(
-            self.operation,
-            Some(Operation::Changing(_) | Operation::Transfer(_))
-        )
-        .then(|| self.status.clone())
+        match self.operation {
+            Some(Operation::Changing(_) | Operation::Transfer(_)) => Some(self.status.clone()),
+            _ => self
+                .transfers
+                .queued_uploads
+                .front()
+                .map(|upload| tr_args("files-task-upload", &[("name", &upload.name())])),
+        }
     }
 
     pub(crate) fn cancel_pending(&mut self) {
@@ -222,12 +226,13 @@ impl FilesWindow {
         // from starting a directory refresh after this tab has been closed.
         self.closing = true;
         self.operation = None;
+        self.transfers.queued_uploads.clear();
     }
 
     fn run<T: Send + 'static>(
         &mut self,
         task: JoinHandle<Result<T, String>>,
-        operation: fn(AbortHandle) -> Operation,
+        operation: impl FnOnce(AbortHandle) -> Operation,
         finish: impl FnOnce(&mut Self, Result<T, String>, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -260,6 +265,7 @@ impl FilesWindow {
             return;
         }
         self.status = transfer_result.clone().unwrap_or_default();
+        let refreshing = self.directory.as_ref() == Some(&path);
         let backend = self.backend.clone();
         let task = self
             .backend
@@ -267,7 +273,7 @@ impl FilesWindow {
             .spawn(async move { backend.list(path).await });
         self.run(
             task,
-            Operation::Listing,
+            |task| Operation::Listing { task, refreshing },
             move |this, result, window, cx| {
                 match result {
                     Ok((directory, entries)) => {
@@ -287,6 +293,7 @@ impl FilesWindow {
                 let path = this.directory.clone().unwrap_or_default();
                 this.path_input
                     .update(cx, |field, cx| field.set_value(path, window, cx));
+                this.start_next_upload(window, cx);
             },
             window,
             cx,
@@ -603,7 +610,7 @@ impl FilesWindow {
     ) -> Div {
         let ready = self.ready();
         let has_parent = self.parent_directory().is_some();
-        let listing = matches!(self.operation, Some(Operation::Listing(_)));
+        let listing = matches!(self.operation, Some(Operation::Listing { .. }));
         let icon_button = |id: &'static str, icon, enabled| {
             let label = tr(id);
             crate::ui::button(id, enabled)
@@ -808,6 +815,7 @@ impl FilesWindow {
 
         div()
             .size_full()
+            .map(|panel| Self::upload_drop_target(panel, cx.weak_entity()))
             .flex()
             .flex_col()
             .pt_3()
