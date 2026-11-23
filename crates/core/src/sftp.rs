@@ -176,6 +176,7 @@ pub async fn download_file(
         remote_path,
         options.open(local_path),
         None::<fn(u64, Option<u64>)>,
+        None,
     )
     .await
 }
@@ -192,6 +193,7 @@ pub async fn download_to_file(
         remote_path,
         std::future::ready(Ok(destination)),
         None::<fn(u64, Option<u64>)>,
+        None,
     )
     .await
 }
@@ -210,6 +212,25 @@ pub async fn download_to_file_with_progress(
         remote_path,
         std::future::ready(Ok(destination)),
         Some(progress),
+        None,
+    )
+    .await
+}
+
+/// Download on the same open handles across pauses, preserving progress and offsets.
+pub async fn download_to_file_with_pause(
+    session: &SftpSession,
+    remote_path: impl Into<String>,
+    destination: tokio::fs::File,
+    progress: impl FnMut(u64, Option<u64>),
+    paused: tokio::sync::watch::Receiver<bool>,
+) -> Result<u64, TransferError> {
+    download_with_destination(
+        session,
+        remote_path,
+        std::future::ready(Ok(destination)),
+        Some(progress),
+        Some(paused),
     )
     .await
 }
@@ -219,6 +240,7 @@ async fn download_with_destination(
     remote_path: impl Into<String>,
     destination: impl Future<Output = io::Result<tokio::fs::File>>,
     mut progress: Option<impl FnMut(u64, Option<u64>)>,
+    mut paused: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<u64, TransferError> {
     transfer(session, async {
         let mut source = session.open(remote_path).await?;
@@ -232,7 +254,15 @@ async fn download_with_destination(
             } else {
                 None
             };
-            let mut read = source.read(&mut buffer).await?;
+            let mut read_next = async |buffer: &mut [u8]| {
+                if let Some(signal) = paused.as_mut() {
+                    signal.wait_for(|paused| !paused).await.map_err(|_| {
+                        io::Error::new(io::ErrorKind::Interrupted, "download controller closed")
+                    })?;
+                }
+                source.read(buffer).await
+            };
+            let mut read = read_next(&mut buffer).await?;
             let mut destination = destination.await?;
             while read > 0 {
                 destination.write_all(&buffer[..read]).await?;
@@ -240,7 +270,7 @@ async fn download_with_destination(
                 if let Some(report) = &mut progress {
                     report(done, total);
                 }
-                read = source.read(&mut buffer).await?;
+                read = read_next(&mut buffer).await?;
             }
             destination.flush().await?;
             Ok::<u64, io::Error>(done)

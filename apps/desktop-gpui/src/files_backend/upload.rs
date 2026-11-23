@@ -60,12 +60,26 @@ impl FilesBackend {
         self.upload_with_progress(local, directory, |_, _| {}).await
     }
 
+    #[cfg(test)]
     pub async fn upload_with_progress(
         &self,
         local: PathBuf,
         directory: String,
-        mut progress: impl FnMut(u64, Option<u64>) + Send,
+        progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<u64, String> {
+        let (_control, removed) = tokio::sync::oneshot::channel();
+        self.upload_task(local, directory, progress, removed)
+            .await
+            .map(|size| size.expect("upload removal was not requested"))
+    }
+
+    pub async fn upload_task(
+        &self,
+        local: PathBuf,
+        directory: String,
+        mut progress: impl FnMut(u64, Option<u64>) + Send,
+        removed: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<Option<u64>, String> {
         self.while_connected(async {
             let name = local
                 .file_name()
@@ -88,64 +102,75 @@ impl FilesBackend {
                     .await
                     .map_err(|e| operation_error("files-upload-journal-failed", e))??
             };
-            let channel = self.open_channel().await?;
-            check_directory(&channel, directory).await?;
-            let mut partial = partial_path(directory, lease.record.partial)?;
-            if exists(&channel, &final_path).await? {
-                if lease.fresh {
-                    lease.remove()?;
-                } else if lease.record.owned && !exists(&channel, &partial).await? {
-                    return Err(tr_args("files-upload-commit-unknown", &[("name", &name)]));
+            let upload = async {
+                let channel = self.open_channel().await?;
+                check_directory(&channel, directory).await?;
+                let mut partial = partial_path(directory, lease.record.partial)?;
+                if exists(&channel, &final_path).await? {
+                    if lease.fresh {
+                        lease.remove()?;
+                    } else if lease.record.owned && !exists(&channel, &partial).await? {
+                        return Err(tr_args("files-upload-commit-unknown", &[("name", &name)]));
+                    }
+                    return Err(tr_args("files-already-exists", &[("name", &name)]));
                 }
-                return Err(tr_args("files-already-exists", &[("name", &name)]));
+                // An interrupted exclusive OPEN may have created a remote file without
+                // acknowledging it. Never adopt or delete such a path. A new attempt
+                // must use a fresh exclusive OPEN and establish its own ownership.
+                if !lease.fresh && !lease.record.owned {
+                    lease.record.partial = uuid::Uuid::new_v4();
+                    partial = partial_path(directory, lease.record.partial)?;
+                    lease
+                        .save()
+                        .map_err(|e| operation_error("files-upload-journal-failed", e))?;
+                }
+                let resume = lease.record.owned;
+                let mut first = true;
+                let mut last_save = Instant::now();
+                let count = sftp::upload_resumable(
+                    &channel,
+                    &local,
+                    &partial,
+                    &final_path,
+                    resume,
+                    |completed, total| {
+                        if (first || total == Some(completed))
+                            && SourceVersion::read(&local)? != lease.record.source
+                        {
+                            return Err(io::Error::other(tr("files-upload-source-changed")).into());
+                        }
+                        // The first report follows the acknowledged exclusive OPEN or verified
+                        // resume offset. Save it before allowing the first new write. Later
+                        // samples are only display hints; retry reads the actual remote size.
+                        if first
+                            || (lease.record.completed == 0 && completed > 0)
+                            || last_save.elapsed() >= Duration::from_secs(2)
+                            || total == Some(completed)
+                        {
+                            lease.record.owned = true;
+                            lease.record.completed = completed;
+                            lease.save()?;
+                            last_save = Instant::now();
+                        }
+                        first = false;
+                        progress(completed, total);
+                        Ok(())
+                    },
+                )
+                .await
+                .map_err(|e| operation_error("files-upload-failed", e))?;
+                lease.remove()?;
+                Ok(count)
+            };
+            tokio::select! {
+                biased;
+                Ok(()) = removed => (),
+                result = upload => return result.map(Some),
             }
-            // An interrupted exclusive OPEN may have created a remote file without
-            // acknowledging it. Never adopt or delete such a path. A new attempt
-            // must use a fresh exclusive OPEN and establish its own ownership.
-            if !lease.fresh && !lease.record.owned {
-                lease.record.partial = uuid::Uuid::new_v4();
-                partial = partial_path(directory, lease.record.partial)?;
-                lease
-                    .save()
-                    .map_err(|e| operation_error("files-upload-journal-failed", e))?;
-            }
-            let resume = lease.record.owned;
-            let mut first = true;
-            let mut last_save = Instant::now();
-            let count = sftp::upload_resumable(
-                &channel,
-                &local,
-                &partial,
-                &final_path,
-                resume,
-                |completed, total| {
-                    if (first || total == Some(completed))
-                        && SourceVersion::read(&local)? != lease.record.source
-                    {
-                        return Err(io::Error::other(tr("files-upload-source-changed")).into());
-                    }
-                    // The first report follows the acknowledged exclusive OPEN or verified
-                    // resume offset. Save it before allowing the first new write. Later
-                    // samples are only display hints; retry reads the actual remote size.
-                    if first
-                        || (lease.record.completed == 0 && completed > 0)
-                        || last_save.elapsed() >= Duration::from_secs(2)
-                        || total == Some(completed)
-                    {
-                        lease.record.owned = true;
-                        lease.record.completed = completed;
-                        lease.save()?;
-                        last_save = Instant::now();
-                    }
-                    first = false;
-                    progress(completed, total);
-                    Ok(())
-                },
-            )
-            .await
-            .map_err(|e| operation_error("files-upload-failed", e))?;
+            // The upload future has dropped its channel. Remove the local record
+            // while this task still holds its exclusive lease.
             lease.remove()?;
-            Ok(count)
+            Ok(None)
         })
         .await
     }

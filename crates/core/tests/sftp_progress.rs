@@ -319,3 +319,48 @@ async fn explicit_discard_only_removes_a_matching_regular_partial() {
         .unwrap();
     assert!(!staged.exists());
 }
+
+#[tokio::test]
+async fn a_download_can_pause_after_writing_a_prefix_and_resume_at_that_offset() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let body: Vec<_> = (0..512 * 1024).map(|n| (n % 251) as u8).collect();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/large".into(), body.clone());
+    let ssh = server.connect().await;
+    let channel = ssh.open_sftp().await.unwrap();
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let file = tokio::fs::File::create(out.path()).await.unwrap();
+    let (control, pause) = tokio::sync::watch::channel(false);
+    let mut observed = pause.clone();
+    let mut first = true;
+    let download = iterm_core::sftp::download_to_file_with_pause(
+        &channel,
+        "/large",
+        file,
+        |done, _| {
+            assert!(!*control.borrow(), "progress advanced during pause");
+            if first && done > 0 {
+                first = false;
+                assert!(done < body.len() as u64);
+                control.send_replace(true);
+            }
+        },
+        pause,
+    );
+    tokio::pin!(download);
+    tokio::select! {
+        result = &mut download => panic!("finished before resume: {result:?}"),
+        result = observed.wait_for(|paused| *paused) => { result.unwrap(); }
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut download)
+            .await
+            .is_err()
+    );
+    control.send_replace(false);
+    assert_eq!(download.await.unwrap(), body.len() as u64);
+    assert_eq!(fs::read(out.path()).unwrap(), body);
+}

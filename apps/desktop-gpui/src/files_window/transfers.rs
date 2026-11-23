@@ -64,6 +64,7 @@ impl TransferTask {
 
     fn active(&self) -> bool {
         matches!(self.state, TransferState::Running | TransferState::Pausing)
+            || (!self.transfer.is_upload() && self.state == TransferState::Paused)
     }
 }
 
@@ -73,10 +74,16 @@ enum RemoveUpload {
     ForgetLocalRecord,
 }
 
+enum ActiveControl {
+    Download(tokio::sync::watch::Sender<bool>),
+    Upload(tokio::sync::oneshot::Sender<()>),
+}
+
 #[derive(Default)]
 pub(super) struct Transfers {
     pub(super) visible: bool,
     rows: Vec<TransferTask>,
+    control: Option<ActiveControl>,
     pending_load: Option<Task<()>>,
     recovery_error: Option<String>,
     removal_error: Option<(Uuid, String)>,
@@ -138,6 +145,7 @@ impl FilesWindow {
         self.transfers.pending_load = Some(cx.spawn(async move |this, cx| {
             let result = pending.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update(cx, |this, cx| {
+                this.transfers.pending_load = None;
                 this.transfers.recovery_error = result
                     .map(|pending| this.transfers.reconcile(pending))
                     .err();
@@ -170,22 +178,33 @@ impl FilesWindow {
         let backend = self.backend.clone();
         let work = transfer.clone();
         let uploaded = name.clone();
-        let mut task = self.backend.runtime.spawn(async move {
-            match work {
-                Transfer::Upload { local, directory } => backend
-                    .upload_with_progress(local, directory, report)
-                    .await
-                    .map(|bytes| (bytes, uploaded)),
-                Transfer::Download {
-                    remote,
-                    name,
-                    directory,
-                } => backend
-                    .download_with_progress(remote, name, directory, report)
-                    .await
-                    .map(|(bytes, path)| (bytes, path.display().to_string())),
+        let (control, mut task) = match work {
+            Transfer::Upload { local, directory } => {
+                let (sender, removed) = tokio::sync::oneshot::channel();
+                let task = self.backend.runtime.spawn(async move {
+                    backend
+                        .upload_task(local, directory, report, removed)
+                        .await
+                        .map(|result| result.map(|bytes| (bytes, uploaded)))
+                });
+                (ActiveControl::Upload(sender), task)
             }
-        });
+            Transfer::Download {
+                remote,
+                name,
+                directory,
+            } => {
+                let (sender, paused) = tokio::sync::watch::channel(false);
+                let task = self.backend.runtime.spawn(async move {
+                    backend
+                        .download_with_progress(remote, name, directory, report, paused)
+                        .await
+                        .map(|(bytes, path)| Some((bytes, path.display().to_string())))
+                });
+                (ActiveControl::Download(sender), task)
+            }
+        };
+        self.transfers.control = Some(control);
         self.transfers.pending_load = None;
         self.status = tr_args(
             if transfer.is_upload() {
@@ -242,11 +261,12 @@ impl FilesWindow {
 
     fn finish_transfer(
         &mut self,
-        result: Result<Result<(u64, String), String>, tokio::task::JoinError>,
+        result: Result<Result<Option<(u64, String)>, String>, tokio::task::JoinError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.operation = None;
+        self.transfers.control = None;
         if self.closing {
             return;
         }
@@ -267,7 +287,17 @@ impl FilesWindow {
             })
         });
         let message = match result {
-            Ok((bytes, destination)) => {
+            Ok(None) => {
+                self.transfers.pending_load = None;
+                self.transfers.rows.retain(|row| !row.active());
+                self.status = tr("files-upload-removed");
+                if self.transfers.visible {
+                    self.load_pending_uploads(cx);
+                }
+                cx.notify();
+                return;
+            }
+            Ok(Some((bytes, destination))) => {
                 let message = tr_count(
                     if upload {
                         "files-uploaded"
@@ -318,6 +348,28 @@ impl FilesWindow {
             self.load_pending_uploads(cx);
         }
         cx.notify();
+    }
+
+    fn set_download_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if let Some(ActiveControl::Download(signal)) = &self.transfers.control
+            && let Some(row) = self.transfers.rows.iter_mut().find(|row| row.active())
+        {
+            signal.send_replace(paused);
+            row.state = if paused {
+                TransferState::Paused
+            } else {
+                TransferState::Running
+            };
+            self.status = tr_args(
+                if paused {
+                    "files-download-paused"
+                } else {
+                    "files-downloading"
+                },
+                &[("name", &row.transfer.name())],
+            );
+            cx.notify();
+        }
     }
 
     fn pause_upload(&mut self, cx: &mut Context<Self>) {

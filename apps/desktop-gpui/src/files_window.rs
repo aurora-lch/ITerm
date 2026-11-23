@@ -1288,7 +1288,7 @@ mod tests {
                     window.find(("files-task-metrics", 0usize)).label(),
                     Some(expected.as_str())
                 );
-                assert!(window.try_find(("files-task-pause", 0usize)).is_none());
+                assert!(window.try_find(("files-task-pause", 0usize)).is_some());
             })
             .unwrap();
         assert_eq!(

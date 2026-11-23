@@ -1,3 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["apps/desktop-gpui", "crates/core", "crates/terminal-alacritty"]
+
+[patch.crates-io]
+# russh-sftp 3.0.1 with a timeout fix for pipelined READs in client/rawsession.rs.
+russh-sftp = { path = "crates/vendor/russh-sftp" }

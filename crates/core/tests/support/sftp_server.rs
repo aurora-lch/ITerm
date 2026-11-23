@@ -45,6 +45,8 @@ pub enum Behavior {
     MissingFileSize,
     AppendOnlyWrites,
     SilentRead,
+    SlowRead,
+    StallLastPrefetchedRead,
     DelayedOpen,
     ZeroWindow,
     DelayedFileOpen,
@@ -645,10 +647,23 @@ impl russh_sftp::server::Handler for Protocol {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if matches!(self.behavior, Behavior::SlowRead) {
+            tokio::time::sleep(Duration::from_millis(125)).await;
+        }
         if matches!(self.behavior, Behavior::SilentRead) {
             self.read_started.notify_one();
             std::future::pending::<()>().await;
         }
+        let len = if matches!(self.behavior, Behavior::StallLastPrefetchedRead) {
+            // A one-byte probe makes offsets equal to request positions.
+            if offset == 16 {
+                self.read_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            1
+        } else {
+            len
+        };
         let handle = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
         let files = self.files.lock().unwrap();
         let data = files.get(&handle.path).ok_or(StatusCode::NoSuchFile)?;

@@ -118,3 +118,70 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         .unwrap();
     drop(session);
 }
+
+#[gpui_kit::test]
+fn download_resumes_in_the_same_task_and_publishes_the_complete_file(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
+    let expected: Vec<u8> = (0..512 * 1024).map(|n| (n % 251) as u8).collect();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/hello.bin".into(), expected.clone());
+    let disk = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(disk.path(), cx));
+    click(handle, "/hello.bin", cx);
+    click(handle, "files-download", cx);
+    show_tasks(&view, cx);
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
+            .await
+            .unwrap();
+    });
+    click(handle, ("files-task-pause", 0usize), cx);
+    server.allow_file_open.notify_one();
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    let part = std::fs::read_dir(disk.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(part.metadata().unwrap().len(), 0);
+    assert!(!disk.path().join("hello.bin").exists());
+    click(handle, ("files-task-resume", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(
+        std::fs::read(disk.path().join("hello.bin")).unwrap(),
+        expected
+    );
+}
+
+#[gpui_kit::test]
+fn removing_a_running_upload_also_removes_its_recovery_record(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let source = disk.path().join("remove.bin");
+    std::fs::write(&source, b"keep source").unwrap();
+    click(handle, "files-upload", cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    show_tasks(&view, cx);
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
+            .await
+            .unwrap();
+    });
+    click(handle, ("files-task-remove", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert!(cx.update(|cx| view.read(cx).status.contains("Upload task removed")));
+    let backend = cx.update(|cx| view.read(cx).backend.clone());
+    assert!(
+        runtime
+            .block_on(backend.pending_uploads())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!server.files.lock().unwrap().contains_key("/remove.bin"));
+    assert_eq!(std::fs::read(source).unwrap(), b"keep source");
+}
