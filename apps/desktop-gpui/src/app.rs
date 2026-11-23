@@ -7,8 +7,8 @@ mod tests;
 use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui_kit::{
-    App, Context, Entity, Focusable, KeyBinding, Menu, MenuItem, OperatingSystem, PromptButton,
-    PromptLevel, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, PromptButton, PromptLevel,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
     component::{ActiveTheme, Theme, WindowExt},
     div,
     prelude::*,
@@ -185,16 +185,6 @@ enum Origin {
 }
 
 impl Origin {
-    fn picker(area: Area, pane: u64) -> Self {
-        Self::Picker(
-            area,
-            match area {
-                Area::Terminal => pane,
-                Area::Files => 0,
-            },
-        )
-    }
-
     fn area(self) -> Area {
         match self {
             Self::Dialog => Area::Terminal,
@@ -220,8 +210,6 @@ struct Desktop {
     manager: SessionManager,
     connections: Result<ConnectionStore, String>,
     groups: [Group; 2],
-    split: SplitLayout,
-    active_terminal_pane: u64,
     dialog_pane: Option<u64>,
     area: Option<Area>,
     showing_transfers: bool,
@@ -258,7 +246,7 @@ impl Desktop {
             .detach();
         cx.observe_window_activation(window, |desktop, window, cx| {
             if !window.is_window_active() {
-                desktop.split.cancel_drag(window, cx);
+                desktop.cancel_drag(window, cx);
                 cx.notify();
             }
         })
@@ -276,8 +264,6 @@ impl Desktop {
             manager,
             connections,
             groups: Default::default(),
-            split: SplitLayout::default(),
-            active_terminal_pane: 0,
             dialog_pane: None,
             area: Some(Area::Terminal),
             showing_transfers: false,
@@ -294,7 +280,7 @@ impl Desktop {
     }
 
     fn open_picker(&mut self, area: Area, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_pane_picker(area, self.current_pane(area), window, cx);
+        self.open_pane_picker(area, self.groups[area as usize].active_pane, window, cx);
     }
 
     fn open_pane_picker(
@@ -304,11 +290,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.split.end_resize(cx);
-        let selected = self.selected_in(area, pane);
         let group = &mut self.groups[area as usize];
-        let origin = Origin::picker(area, pane);
-        let can_cancel = selected.is_some();
+        group.split.end_resize(cx);
+        group.active_pane = pane;
+        let origin = Origin::Picker(area, pane);
+        let can_cancel = group.split.active(pane).is_some();
         if let Some(slot) = group.pickers.get_mut(&pane) {
             slot.view.update(cx, |picker, cx| {
                 picker.set_cancellable(can_cancel, cx);
@@ -340,10 +326,6 @@ impl Desktop {
                     visible: true,
                 },
             );
-        }
-        if area == Area::Terminal {
-            self.active_terminal_pane = pane;
-            group.selected = selected;
         }
         if self.area == Some(area) {
             self.focus_active(window, cx);
@@ -391,27 +373,13 @@ impl Desktop {
                                 setup: Setup::Terminal(term, sub),
                             }) = desktop.pending.remove(&id)
                             {
-                                let focus = cx.on_focus(
-                                    &term.focus_handle(cx),
-                                    window,
-                                    move |desktop, window, cx| {
-                                        if desktop.area == Some(Area::Terminal)
-                                            && let Some(pane) = desktop.split.pane_for(id)
-                                            && desktop.split.active(pane) == Some(id)
-                                            && !desktop.groups[Area::Terminal as usize]
-                                                .showing_picker(pane)
-                                        {
-                                            desktop.remember_terminal_pane(pane, window, cx);
-                                        }
-                                    },
-                                );
                                 desktop.ready(
                                     origin,
                                     SessionTab {
                                         id,
                                         name,
                                         view: TabView::Terminal(term),
-                                        _subscriptions: vec![sub, focus],
+                                        _subscription: sub,
                                     },
                                     window,
                                     cx,
@@ -453,7 +421,7 @@ impl Desktop {
                                                 id,
                                                 name: p.name,
                                                 view: TabView::Files(panel),
-                                                _subscriptions: vec![sub],
+                                                _subscription: sub,
                                             },
                                             window,
                                             cx,
@@ -539,17 +507,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.split.end_resize(cx);
         let area = origin.area();
+        let group = &mut self.groups[area as usize];
+        group.split.end_resize(cx);
         let pane = match origin {
             Origin::Dialog => {
-                let pane = self.dialog_pane.unwrap_or(self.active_terminal_pane);
-                let pane = if self.split.has_pane(pane) {
-                    pane
-                } else {
-                    self.active_terminal_pane
-                };
-                self.active_terminal_pane = pane;
+                let pane = self
+                    .dialog_pane
+                    .filter(|pane| group.split.has_pane(*pane))
+                    .unwrap_or(group.active_pane);
+                group.active_pane = pane;
                 self.dismiss_connection(window, cx);
                 self.area = Some(area);
                 self.showing_transfers = false;
@@ -558,11 +525,10 @@ impl Desktop {
             }
             Origin::Picker(_, pane) => pane,
         };
-        if area == Area::Terminal {
-            self.split.add(tab.id, pane);
-        }
-        let is_active_pane = pane == self.current_pane(area);
+        let id = tab.id;
         let group = &mut self.groups[area as usize];
+        group.split.add(id, pane);
+        let is_active_pane = pane == group.active_pane;
         // A menu connection can complete while the pane's picker is awaiting credentials.
         if origin == Origin::Dialog
             && let Some(slot) = group.pickers.get_mut(&pane)
@@ -575,9 +541,6 @@ impl Desktop {
             group.pickers.remove(&pane);
         }
         tab.name = group.unique_name(tab.name);
-        if is_active_pane {
-            group.selected = Some(tab.id);
-        }
         group.tabs.push(tab);
         if is_active_pane && self.area == Some(area) && origin != Origin::Dialog {
             self.focus_active(window, cx);
@@ -591,16 +554,15 @@ impl Desktop {
         match origin {
             Origin::Dialog => self.dismiss_connection(window, cx),
             Origin::Picker(area, pane) => {
-                let empty = self.selected_in(area, pane).is_none();
                 let group = &mut self.groups[area as usize];
-                if empty {
+                if group.split.active(pane).is_none() {
                     if let Some(picker) = group.picker(pane) {
                         picker.update(cx, |picker, cx| picker.dismiss(window, cx));
                     }
                 } else {
                     group.pickers.remove(&pane);
                 }
-                if self.area == Some(area) && pane == self.current_pane(area) {
+                if self.area == Some(area) && pane == group.active_pane {
                     self.focus_active(window, cx);
                     self.update_title(window, cx);
                 }
@@ -613,8 +575,8 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return;
         }
-        self.split.end_resize(cx);
-        self.dialog_pane = Some(self.active_terminal_pane);
+        self.cancel_drag(window, cx);
+        self.dialog_pane = Some(self.groups[Area::Terminal as usize].active_pane);
         let form = cx.new(|cx| ConnectionDialog::new(self.connections.clone(), window, cx));
         self._form_subscription = Some(cx.subscribe_in(
             &form,

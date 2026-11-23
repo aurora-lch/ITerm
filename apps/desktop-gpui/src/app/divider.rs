@@ -1,4 +1,4 @@
-use super::{Desktop, split::SplitLayout};
+use super::{Area, Desktop, split::SplitLayout};
 use crate::terminal_view::TerminalView;
 use gpui_kit::{
     Along, App, Axis, Bounds, Context, CursorStyle, Entity, HitboxBehavior, MouseButton,
@@ -36,7 +36,7 @@ impl Guide {
 impl Render for Guide {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let line = div()
-            .id("terminal-resize-guide")
+            .id("session-resize-guide")
             .test_support()
             .absolute()
             .bg(cx.theme().ring);
@@ -60,6 +60,7 @@ impl SplitLayout {
 // The kit's regular divider changes its panels on every move. Claim only its grab
 // band, leaving the committed layout intact until the pointer is released.
 pub(super) fn input(
+    area: Area,
     axis: Axis,
     divider: &Entity<ResizableState>,
     cx: &mut Context<Desktop>,
@@ -103,17 +104,15 @@ pub(super) fn input(
                 if phase.capture()
                     && e.button == MouseButton::Left
                     && hit.is_hovered_at(e.position, window)
-                    && owner.read(cx).split.resize.is_none()
+                    && owner.read(cx).groups[area as usize].split.resize.is_none()
                 {
                     owner.update(cx, |desktop, cx| {
-                        let terminals = desktop.split.terminals_for(
-                            &state,
-                            &desktop.groups[super::Area::Terminal as usize].tabs,
-                        );
+                        let group = &mut desktop.groups[area as usize];
+                        let terminals = group.split.terminals_for(&state, &group.tabs);
                         for terminal in &terminals {
                             terminal.update(cx, |terminal, _| terminal.pause_redraw());
                         }
-                        desktop.split.resize = Some(DividerDrag {
+                        group.split.resize = Some(DividerDrag {
                             divider: state.clone(),
                             guide: cx.new(|_| Guide {
                                 axis,
@@ -139,7 +138,11 @@ pub(super) fn input(
 
 // Listen at the workspace so crossing a sibling pane doesn't lose the gesture.
 // Only the guide entity changes during movement.
-pub(super) fn track(active: Option<&DividerDrag>, cx: &mut Context<Desktop>) -> impl IntoElement {
+pub(super) fn track(
+    area: Area,
+    active: Option<&DividerDrag>,
+    cx: &mut Context<Desktop>,
+) -> impl IntoElement {
     let owner = cx.entity();
     let active_axis = active.map(|drag| drag.guide.read(cx).axis);
     canvas(
@@ -166,7 +169,8 @@ pub(super) fn track(active: Option<&DividerDrag>, cx: &mut Context<Desktop>) -> 
                 if !phase.capture() {
                     return;
                 }
-                let Some(drag) = desktop.read(cx).split.resize.as_ref() else {
+                let Some(drag) = desktop.read(cx).groups[area as usize].split.resize.as_ref()
+                else {
                     return;
                 };
                 if e.pressed_button == Some(MouseButton::Left) {
@@ -179,7 +183,7 @@ pub(super) fn track(active: Option<&DividerDrag>, cx: &mut Context<Desktop>) -> 
                     });
                 } else {
                     desktop.update(cx, |desktop, cx| {
-                        desktop.split.end_resize(cx);
+                        desktop.groups[area as usize].split.end_resize(cx);
                         cx.notify();
                     });
                 }
@@ -188,12 +192,12 @@ pub(super) fn track(active: Option<&DividerDrag>, cx: &mut Context<Desktop>) -> 
             window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
                 if !phase.capture()
                     || e.button != MouseButton::Left
-                    || owner.read(cx).split.resize.is_none()
+                    || owner.read(cx).groups[area as usize].split.resize.is_none()
                 {
                     return;
                 }
                 owner.update(cx, |desktop, cx| {
-                    if let Some(drag) = &desktop.split.resize {
+                    if let Some(drag) = &desktop.groups[area as usize].split.resize {
                         let guide = drag.guide.read(cx);
                         let final_size = guide.at(e.position);
                         if final_size != guide.start {
@@ -202,7 +206,7 @@ pub(super) fn track(active: Option<&DividerDrag>, cx: &mut Context<Desktop>) -> 
                             });
                         }
                     }
-                    desktop.split.end_resize(cx);
+                    desktop.groups[area as usize].split.end_resize(cx);
                     cx.notify();
                 });
                 cx.stop_propagation();
