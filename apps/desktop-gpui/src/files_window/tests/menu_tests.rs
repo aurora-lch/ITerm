@@ -658,3 +658,30 @@ fn closing_the_tab_stops_a_queued_remote_deletion(cx: &mut TestAppContext) {
     assert!(files.iter().any(|entry| entry.name == "keep.txt"));
     assert_eq!(fs::read(disk.path().join("keep.txt")).unwrap(), b"keep");
 }
+
+#[gpui_kit::test]
+fn paste_copies_a_file_between_two_server_windows(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _source_session, source_handle, _) = open(Behavior::Normal, &runtime, cx);
+    let target_disk = tempfile::tempdir().unwrap();
+    let target_server = runtime.block_on(TestServer::start_filesystem(target_disk.path()));
+    let (_target_server, _target_session, target_handle, target) =
+        open_server(target_server, &runtime, cx);
+    right_click(source_handle, row(source_handle, "File hello.bin", cx), cx);
+    click_item(source_handle, "Copy", cx);
+    right_click(target_handle, "files-list-surface", cx);
+    click_item(target_handle, "Paste", cx);
+    wait_for_directory("/", &target, &runtime, cx);
+
+    assert_eq!(
+        fs::read(target_disk.path().join("hello.bin")).unwrap(),
+        server.files.lock().unwrap()["/hello.bin"]
+    );
+    assert!(cx.update(|cx| {
+        target
+            .read(cx)
+            .entries
+            .iter()
+            .any(|e| e.name == "hello.bin")
+    }));
+}

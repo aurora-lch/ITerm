@@ -108,7 +108,7 @@ fn split_path(path: &str) -> Result<(&str, &str), String> {
     Ok((if directory.is_empty() { "/" } else { directory }, name))
 }
 
-fn entry_parent(entry: &RemoteEntry) -> Result<&str, String> {
+pub(super) fn entry_parent(entry: &RemoteEntry) -> Result<&str, String> {
     let (directory, name) = split_path(&entry.path)?;
     if name != entry.name || mutation_path(directory, name)? != entry.path {
         return Err(tr("files-invalid-path"));
@@ -130,7 +130,7 @@ pub(super) async fn check_directory(channel: &SftpSession, path: &str) -> Result
     Ok(())
 }
 
-async fn inspect(
+pub(super) async fn inspect(
     channel: &SftpSession,
     path: &str,
     selected: &RemoteEntry,

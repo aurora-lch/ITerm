@@ -69,7 +69,9 @@ impl FilesWindow {
     ) -> impl IntoElement + use<> {
         let name = row.transfer.name();
         let (label, icon, source, destination) = match &row.transfer {
-            Transfer::Upload { local, directory } => (
+            Transfer::Upload {
+                local, directory, ..
+            } => (
                 "files-task-upload",
                 IconName::Upload,
                 local.display().to_string(),

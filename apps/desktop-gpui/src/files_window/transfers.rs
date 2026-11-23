@@ -19,6 +19,7 @@ pub(super) enum Transfer {
     Upload {
         local: PathBuf,
         directory: String,
+        relay_name: Option<String>,
     },
     Download {
         remote: String,
@@ -30,6 +31,10 @@ pub(super) enum Transfer {
 impl Transfer {
     pub(super) fn name(&self) -> String {
         match self {
+            Self::Upload {
+                relay_name: Some(name),
+                ..
+            } => name.clone(),
             Self::Upload { local, .. } => local
                 .file_name()
                 .unwrap_or_default()
@@ -150,7 +155,9 @@ impl Transfers {
             if row.restored {
                 return false;
             }
-            if let Transfer::Upload { local, directory } = &row.transfer
+            if let Transfer::Upload {
+                local, directory, ..
+            } = &row.transfer
                 && row.can_resume_upload()
             {
                 let record = owners.get(&(local, directory));
@@ -174,6 +181,7 @@ impl Transfers {
             let transfer = Transfer::Upload {
                 local: record.local,
                 directory: record.directory,
+                relay_name: record.relay_name,
             };
             if let Some(row) = self.rows.iter_mut().rev().find(|row| {
                 row.transfer == transfer && !matches!(row.state, TransferState::Completed(_))
@@ -206,12 +214,24 @@ impl FilesWindow {
         panel: WeakEntity<Self>,
     ) -> E {
         let target = panel.clone();
+        let remote_target = panel.clone();
         element
             .can_drop(move |item, _, cx| {
+                if let Some(file) = item.downcast_ref::<RemoteFile>() {
+                    return file.panel != target
+                        && target
+                            .read_with(cx, |view, _| view.ready() && view.directory.is_some())
+                            .unwrap_or(false);
+                }
                 !item.is::<ExternalPaths>()
                     || target
                         .read_with(cx, |view, _| view.accepts_upload_drop())
                         .unwrap_or(false)
+            })
+            .drag_over::<RemoteFile>(|style, _, _, cx| style.bg(cx.theme().list_hover))
+            .on_drop(move |file: &RemoteFile, window, cx| {
+                let _ =
+                    remote_target.update(cx, |view, cx| view.copy_from_server(file, window, cx));
             })
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().list_hover))
             .on_drop(move |paths: &ExternalPaths, window, cx| {
@@ -248,6 +268,7 @@ impl FilesWindow {
         for local in &paths {
             let transfer = Transfer::Upload {
                 local: local.clone(),
+                relay_name: None,
                 directory: directory.clone(),
             };
             let mut row = TransferTask::new(transfer, TransferState::Queued);
@@ -471,12 +492,16 @@ impl FilesWindow {
         let backend = self.backend.clone();
         let upload = transfer.is_upload();
         let (control, mut task) = match transfer {
-            Transfer::Upload { local, directory } => {
+            Transfer::Upload {
+                local,
+                directory,
+                relay_name,
+            } => {
                 let uploaded = name.clone();
                 let (sender, removed) = tokio::sync::oneshot::channel();
                 let task = self.backend.runtime.spawn(async move {
                     backend
-                        .upload_task(local, directory, report, removed, prepared)
+                        .upload_task(local, directory, relay_name, report, removed, prepared)
                         .await
                         .map(|result| result.map(|bytes| (bytes, uploaded)))
                 });
@@ -601,9 +626,10 @@ impl FilesWindow {
                 row.state = TransferState::Completed(message.clone());
                 row.checkpoint = None;
                 if let Transfer::Upload { directory, .. } = &row.transfer
-                    && self.directory.as_ref() == Some(directory)
+                    && let Some(current) = &self.directory
+                    && current.trim_end_matches('/') == directory.trim_end_matches('/')
                 {
-                    self.transfers.refresh_directory = Some(directory.clone());
+                    self.transfers.refresh_directory = Some(current.clone());
                 }
                 message
             }
@@ -684,10 +710,23 @@ impl FilesWindow {
                 "files-forget-detail",
             ),
         };
+        let mut detail = tr(detail);
+        if self.transfers.rows.iter().any(|row| {
+            row.checkpoint == Some(id)
+                && matches!(
+                    row.transfer,
+                    Transfer::Upload {
+                        relay_name: Some(_),
+                        ..
+                    }
+                )
+        }) {
+            detail = tr_args("files-relay-removal-detail", &[("detail", &detail)]);
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             &tr_args(title, &[("name", &name)]),
-            Some(&tr(detail)),
+            Some(&detail),
             &[
                 PromptButton::cancel(tr("files-action-cancel")),
                 PromptButton::new(tr(label)),
@@ -776,6 +815,7 @@ mod tests {
             id: Uuid::new_v4(),
             local: PathBuf::from("source.bin"),
             directory: "/".into(),
+            relay_name: None,
             completed: 1024,
             total: 4096,
             active: false,
@@ -783,6 +823,7 @@ mod tests {
         let transfer = Transfer::Upload {
             local: record.local.clone(),
             directory: record.directory.clone(),
+            relay_name: record.relay_name.clone(),
         };
         let mut tasks = Transfers::default();
         tasks

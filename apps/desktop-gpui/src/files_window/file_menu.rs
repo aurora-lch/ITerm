@@ -82,26 +82,31 @@ impl FilesWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let items = |cmd| self.file_menu_item(cmd, self.command_enabled(cmd, cx));
+        let download = self
+            .selected_file()
+            .is_some()
+            .then(|| items(Command::Download));
+        let commands = [
+            Command::Refresh,
+            Command::Create,
+            Command::Copy,
+            Command::Cut,
+            Command::Paste,
+            Command::Rename,
+            Command::Delete,
+        ]
+        .map(|cmd| (cmd, items(cmd)));
         let popup = PopupMenu::build(window, cx, |menu, _, _| {
             let mut menu = menu.action_context(self.list_focus.clone());
-            if self.selected_file().is_some() {
-                menu = menu
-                    .item(self.file_menu_item(Command::Download))
-                    .separator();
+            if let Some(item) = download {
+                menu = menu.item(item).separator();
             }
-            for cmd in [
-                Command::Refresh,
-                Command::Create,
-                Command::Copy,
-                Command::Cut,
-                Command::Paste,
-                Command::Rename,
-                Command::Delete,
-            ] {
+            for (cmd, item) in commands {
                 if matches!(cmd, Command::Copy | Command::Rename) {
                     menu = menu.separator();
                 }
-                menu = menu.item(self.file_menu_item(cmd));
+                menu = menu.item(item);
             }
             menu
         });
@@ -110,7 +115,7 @@ impl FilesWindow {
         }));
     }
 
-    fn file_menu_item(&self, cmd: Command) -> PopupMenuItem {
+    fn file_menu_item(&self, cmd: Command, enabled: bool) -> PopupMenuItem {
         let (action_label, icon) = cmd.presentation();
         let label = match cmd {
             Command::Create => "files-menu-create",
@@ -123,7 +128,7 @@ impl FilesWindow {
             cmd,
             &self.list_focus,
             icon,
-            self.command_enabled(cmd),
+            enabled,
             cmd == Command::Delete,
         );
         if matches!(cmd, Command::Create | Command::Rename) {

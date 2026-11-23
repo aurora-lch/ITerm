@@ -275,6 +275,49 @@ fn external_file_drops_upload_to_the_tab_under_the_pointer(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn remote_file_drag_copies_to_the_directory_open_in_the_target_tab(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point, test::TestEventExt};
+    let app = Fixture::new(cx);
+    let target = app.runtime.block_on(TestServer::start(Behavior::Nested));
+    let source = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    app.add(Area::Files, "target", &target, cx);
+    app.click_when_visible("/nested", cx);
+    app.window
+        .update(cx, |_, window, cx| window.double_click("/nested", cx))
+        .unwrap();
+    app.click_when_visible("/nested/inside.bin", cx);
+    app.add(Area::Files, "source", &source, cx);
+    app.click_when_visible("/hello.bin", cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let from = window.find("/hello.bin").bounds().center();
+            let to = window
+                .within(("session-tabs", 0usize))
+                .find_by_label("target")
+                .bounds()
+                .center();
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, MouseButton::Left, cx);
+            window.pointer_move(point(from.x + px(8.), from.y), Some(MouseButton::Left), cx);
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+            window.pointer_up(to, MouseButton::Left, cx);
+        })
+        .unwrap();
+    app.wait_for(cx, "remote file in the target tab", |_, _| {
+        target
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/nested/hello.bin")
+    });
+    assert_eq!(
+        target.files.lock().unwrap()["/nested/hello.bin"],
+        source.files.lock().unwrap()["/hello.bin"]
+    );
+}
+
+#[gpui_kit::test]
 fn file_and_terminal_tabs_share_only_matching_transports(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     let first = app.runtime.block_on(TestServer::start(Behavior::Nested));
