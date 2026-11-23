@@ -87,6 +87,15 @@ impl FilesWindow {
         let title = tr_args(label, &[("name", &name)]);
         let progress = *row.progress.lock().unwrap();
         let state = tr(match &row.state {
+            TransferState::Queued
+                if row
+                    .reservation
+                    .as_ref()
+                    .is_some_and(|job| job.lease.is_none()) =>
+            {
+                "files-task-saving"
+            }
+            TransferState::Queued => "files-task-queued",
             TransferState::Running if !progress.started() => "files-task-preparing",
             TransferState::Running => "files-task-running",
             TransferState::Pausing => "files-task-pausing",
@@ -238,7 +247,7 @@ impl FilesWindow {
                 .label(tr("files-remove-upload"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(ActiveControl::Upload(remove)) = this.transfers.control.take() {
-                        let _ = remove.send(());
+                        let _ = remove.send(UploadCommand::Remove);
                         cx.notify();
                     }
                 })),
@@ -307,6 +316,7 @@ impl FilesWindow {
         }
         if row.transfer.is_upload()
             && !row.active()
+            && row.state != TransferState::Queued
             && row.checkpoint.is_none()
             && self.transfers.pending_load.is_none()
             && self.transfers.recovery_error.is_none()

@@ -4,8 +4,9 @@ mod download;
 mod operations;
 mod upload;
 mod upload_journal;
-pub(crate) use upload_journal::PendingUpload;
+pub(crate) use upload::UploadCommand;
 use upload_journal::{Endpoint, UploadJournal};
+pub(crate) use upload_journal::{PendingUpload, UploadLease};
 
 use std::{fmt::Display, future::Future};
 
@@ -343,6 +344,43 @@ pub(crate) mod transfer_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_remote_download_never_publishes_a_numbered_copy() {
+        let server = TestServer::start(Behavior::Normal).await;
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("/archive".into(), vec![11; 512 * 1024]);
+        let (_session, files) = start(&server).await;
+        let disk = tempfile::tempdir().unwrap();
+        let original = disk.path().join("archive");
+        std::fs::write(&original, b"previous download").unwrap();
+        let (_control, paused) = tokio::sync::watch::channel(false);
+        let result = files
+            .download_with_progress(
+                "/archive".into(),
+                "archive".into(),
+                disk.path().to_owned(),
+                |done, _| {
+                    if done == 0 {
+                        server
+                            .files
+                            .lock()
+                            .unwrap()
+                            .get_mut("/archive")
+                            .unwrap()
+                            .truncate(43);
+                    }
+                },
+                paused,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"previous download");
+        assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]

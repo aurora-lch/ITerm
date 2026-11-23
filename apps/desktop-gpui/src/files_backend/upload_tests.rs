@@ -7,6 +7,41 @@ use super::{
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn stopping_an_upload_during_publication_reports_its_final_outcome() {
+    for command in [super::UploadCommand::Remove, super::UploadCommand::Pause] {
+        timeout(DEADLINE, async {
+            let server = TestServer::start(super::server::Behavior::Normal).await;
+            let (_session, mut files) = start(&server).await;
+            let local = tempfile::tempdir().unwrap();
+            files.uploads.directory = Some(local.path().join("journal"));
+            let source = local.path().join("published.bin");
+            fs::write(&source, b"finished").unwrap();
+            let (remove, removed) = tokio::sync::oneshot::channel();
+            let mut remove = Some(remove);
+            let result = files
+                .upload_task(
+                    source,
+                    "/".into(),
+                    |done, total| {
+                        if Some(done) == total {
+                            remove.take().unwrap().send(command).unwrap();
+                        }
+                    },
+                    removed,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result, Some(8));
+            assert_eq!(server.files.lock().unwrap()["/published.bin"], b"finished");
+            assert!(files.pending_uploads().await.unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reconnect_lists_and_resumes_an_interrupted_upload() {
     timeout(DEADLINE, async {
         let remote = tempfile::tempdir().unwrap();

@@ -101,7 +101,7 @@ impl FilesWindow {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.operation = None;
-                this.transfers.queued_uploads.clear();
+                this.transfers.release_queue();
                 this.status = tr("files-disconnected");
                 cx.notify();
             });
@@ -133,7 +133,7 @@ impl FilesWindow {
     }
 
     fn ready(&self) -> bool {
-        self.connected() && self.operation.is_none()
+        self.connected() && self.operation.is_none() && self.transfers.saving_batches == 0
     }
 
     fn parent_directory(&self) -> Option<&str> {
@@ -215,8 +215,7 @@ impl FilesWindow {
             Some(Operation::Changing(_) | Operation::Transfer(_)) => Some(self.status.clone()),
             _ => self
                 .transfers
-                .queued_uploads
-                .front()
+                .next_queued()
                 .map(|upload| tr_args("files-task-upload", &[("name", &upload.name())])),
         }
     }
@@ -226,7 +225,7 @@ impl FilesWindow {
         // from starting a directory refresh after this tab has been closed.
         self.closing = true;
         self.operation = None;
-        self.transfers.queued_uploads.clear();
+        self.transfers.release_queue();
     }
 
     fn run<T: Send + 'static>(

@@ -5,15 +5,8 @@ fn show_tasks(view: &Entity<FilesWindow>, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-#[gpui_kit::test]
-fn file_drop_during_directory_refresh_uploads_when_the_listing_finishes(cx: &mut TestAppContext) {
+fn drop_files(handle: AnyWindowHandle, paths: &[PathBuf], cx: &mut TestAppContext) {
     use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
-    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
-    let local = tempfile::tempdir().unwrap();
-    let file = local.path().join("during-refresh.txt");
-    std::fs::write(&file, b"refresh").unwrap();
-    click(handle, "files-refresh", cx);
     handle
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
@@ -21,7 +14,7 @@ fn file_drop_during_directory_refresh_uploads_when_the_listing_finishes(cx: &mut
             for event in [
                 FileDropEvent::Entered {
                     position,
-                    paths: ExternalPaths([file].into_iter().collect()),
+                    paths: ExternalPaths(paths.iter().cloned().collect()),
                 },
                 FileDropEvent::Submit { position },
             ] {
@@ -29,12 +22,258 @@ fn file_drop_during_directory_refresh_uploads_when_the_listing_finishes(cx: &mut
             }
         })
         .unwrap();
+}
+
+fn wait_for_upload_open(server: &TestServer, runtime: &Runtime, cx: &mut TestAppContext) {
+    let until = Instant::now() + DEADLINE;
+    let first_open = server.file_open_started.notified();
+    tokio::pin!(first_open);
+    loop {
+        cx.run_until_parked();
+        if runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(2), first_open.as_mut())
+                .await
+                .is_ok()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < until, "first upload never started");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn queued_batch_keeps_a_bounded_number_of_journal_descriptors(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..64)
+        .map(|i| {
+            let path = local.path().join(format!("file-{i}.bin"));
+            std::fs::write(&path, b"x").unwrap();
+            path
+        })
+        .collect();
+    drop_files(handle, &files, cx);
+    wait_for_upload_open(&server, &runtime, cx);
+    let backend = cx.update(|cx| view.read(cx).backend.clone());
+    let pending = runtime.block_on(backend.pending_uploads()).unwrap();
+    assert_eq!(pending.len(), files.len());
+    let locks: std::collections::HashSet<_> = pending
+        .iter()
+        .map(|record| format!("{}.lock", record.id))
+        .collect();
+    let fds: Vec<_> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .collect();
+    let endpoint = fds
+        .iter()
+        .find(|fd| {
+            fd.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| locks.contains(name))
+        })
+        .expect("running upload owns its job lock")
+        .parent()
+        .unwrap();
+    let count = fds
+        .iter()
+        .filter(|fd| fd.parent() == Some(endpoint))
+        .count();
+    assert!(
+        count <= 3,
+        "{count} journal descriptors for {} files",
+        files.len()
+    );
+}
+
+#[gpui_kit::test]
+fn dropped_batch_survives_disconnect_during_its_first_upload(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let files = ["a.bin", "b.bin", "c.bin"].map(|name| {
+        let path = local.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path
+    });
+    drop_files(handle, &files, cx);
+
+    wait_for_upload_open(&server, &runtime, cx);
+
+    show_tasks(&view, cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find(("files-task", 1usize))
+                    .label()
+                    .unwrap()
+                    .contains("Queued")
+            );
+            assert!(
+                window
+                    .find(("files-task", 2usize))
+                    .label()
+                    .unwrap()
+                    .contains("Queued")
+            );
+        })
+        .unwrap();
+    let original = cx.update(|cx| view.read(cx).backend.clone());
+    let active = runtime.block_on(original.pending_uploads()).unwrap();
+    assert_eq!(active.len(), 3);
+    assert!(active.iter().all(|record| record.active));
+    server.break_transport();
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, original.wait_closed())
+            .await
+            .unwrap()
+    });
+    cx.run_until_parked();
+    let (_fresh_session, reconnected) = runtime.block_on(start(&server));
+    let until = Instant::now() + DEADLINE;
+    let pending = loop {
+        cx.run_until_parked();
+        let pending = runtime.block_on(reconnected.pending_uploads()).unwrap();
+        if pending.iter().all(|record| !record.active) {
+            break pending;
+        }
+        assert!(
+            Instant::now() < until,
+            "disconnected tab retained upload leases"
+        );
+    };
+    let saved: Vec<_> = pending
+        .into_iter()
+        .map(|record| (record.local, record.directory))
+        .collect();
+    assert_eq!(saved, files.map(|path| (path, "/".to_string())));
+    let (reopened, panel) = mount_panel(reconnected, cx);
+    wait_for_directory("/", &panel, &runtime, cx);
+    show_tasks(&panel, cx);
+    let until = Instant::now() + DEADLINE;
+    loop {
+        cx.run_until_parked();
+        if reopened
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                (0usize..3).all(|i| window.try_find(("files-task-resume", i)).is_some())
+            })
+            .unwrap()
+        {
+            break;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        assert!(Instant::now() < until, "missing resumable task");
+    }
+    click(reopened, ("files-task-resume", 1usize), cx);
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
+            .await
+            .unwrap()
+    });
+    server.allow_file_open.notify_waiters();
+    wait_for_directory("/", &panel, &runtime, cx);
+    assert_eq!(server.files.lock().unwrap()["/b.bin"], b"b.bin");
+}
+
+#[gpui_kit::test]
+fn open_task_page_withdraws_resume_while_a_sibling_upload_owns_the_record(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let path = local.path().join("shared.bin");
+    std::fs::write(&path, b"shared").unwrap();
+    let backend = cx.update(|cx| view.read(cx).backend.clone());
+    drop(backend.reserve_upload(path.clone(), "/").unwrap());
+    show_tasks(&view, cx);
+    let resume_visible = |cx: &mut TestAppContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("files-task-resume", 0usize)).is_some()
+            })
+            .unwrap()
+    };
+    let until = Instant::now() + DEADLINE;
+    while !resume_visible(cx) {
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        cx.run_until_parked();
+        assert!(Instant::now() < until, "missing paused upload");
+    }
+    let (second, other_view) = mount_panel(backend, cx);
+    wait_for_directory("/", &other_view, &runtime, cx);
+    click(second, "files-upload", cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    cx.run_until_parked();
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
+            .await
+            .unwrap()
+    });
+
+    let until = Instant::now() + DEADLINE;
+    while resume_visible(cx) {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+        cx.run_until_parked();
+        assert!(Instant::now() < until, "stale Resume remained visible");
+    }
+    server.allow_file_open.notify_one();
+    wait_for_directory("/", &other_view, &runtime, cx);
+}
+
+#[gpui_kit::test]
+fn file_drop_during_directory_refresh_uploads_when_the_listing_finishes(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let file = local.path().join("during-refresh.txt");
+    std::fs::write(&file, b"refresh").unwrap();
+    click(handle, "files-refresh", cx);
+    drop_files(handle, &[file], cx);
     assert!(cx.update(|cx| view.read(cx).busy_operation().is_some()));
     wait_for_directory("/", &view, &runtime, cx);
     assert_eq!(
         server.files.lock().unwrap()["/during-refresh.txt"],
         b"refresh"
     );
+}
+
+#[gpui_kit::test]
+fn failed_drop_reservation_can_be_retried_without_losing_the_rest_of_the_batch(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let missing = disk.path().join("missing.bin");
+    let valid = disk.path().join("valid.bin");
+    std::fs::write(&valid, b"valid").unwrap();
+    drop_files(handle, &[missing.clone(), valid], cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(server.files.lock().unwrap()["/valid.bin"], b"valid");
+    show_tasks(&view, cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find(("files-task", 0usize))
+                    .label()
+                    .unwrap()
+                    .contains("Failed")
+            );
+        })
+        .unwrap();
+    std::fs::write(missing, b"recovered").unwrap();
+    click(handle, ("files-task-resume", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(server.files.lock().unwrap()["/missing.bin"], b"recovered");
 }
 
 #[gpui_kit::test]
