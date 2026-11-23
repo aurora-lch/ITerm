@@ -118,6 +118,22 @@ pub(crate) fn init_app(cx: &mut App) {
     ]);
 }
 
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let main_thread = MainThreadMarker::new().expect("GPUI starts on the main thread");
+    let data = NSData::with_bytes(include_bytes!("../assets/app-icon/ITerm.icns"));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: AppKit receives a non-null image on the main thread.
+        unsafe {
+            NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&icon))
+        };
+    }
+}
+
 pub fn run() {
     let runtime = Builder::new_multi_thread()
         .enable_all()
@@ -130,6 +146,8 @@ pub fn run() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            set_dock_icon();
             init_app(cx);
             let shutdown_runtime = handle.clone();
             let shutdown_manager = shared_manager.clone();
