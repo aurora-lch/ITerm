@@ -15,6 +15,16 @@ rustup update stable
 cargo run --locked -p desktop-gpui
 ```
 
+The running app displays the ITerm icon in the Dock. To build a Finder-launchable
+app with the same icon, run the following from the repository root:
+
+```sh
+cargo install cargo-bundle --locked
+cd apps/desktop-gpui
+cargo bundle --release
+open ../../target/release/bundle/osx/ITerm.app
+```
+
 ## Debug on Windows (x64)
 
 Install Rust and Visual Studio 2022 Build Tools with **Desktop development with C++**

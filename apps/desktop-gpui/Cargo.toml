@@ -3,6 +3,14 @@ name = "desktop-gpui"
 version = "0.1.0"
 edition = "2024"
 
+[package.metadata.bundle]
+name = "ITerm"
+identifier = "com.aurora-lch.ITerm.desktop"
+icon = ["assets/app-icon/ITerm.icns"]
+
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 chrono = "0.4"
 dirs = "5"
@@ -30,6 +38,9 @@ rustix = { version = "1", features = ["fs"] }
 winapi-util = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
 security-framework = "3"
 security-framework-sys = "2"
 
