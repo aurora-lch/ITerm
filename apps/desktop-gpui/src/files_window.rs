@@ -9,8 +9,9 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, ElementId, Entity, FocusHandle, Focusable, Hsla, InteractiveText,
-    MouseButton, PathPromptOptions, PromptButton, PromptLevel, ScrollStrategy, SharedString,
-    StyledText, Subscription, Task, TestSupportExt, UniformListScrollHandle, Window,
+    MouseButton, PathPromptOptions, Pixels, PromptButton, PromptLevel, ScrollStrategy,
+    SharedString, Size, StyledText, Subscription, Task, TestSupportExt, UniformListScrollHandle,
+    Window,
     assets::IconName,
     base::motion::{Interpolate, Transition, TransitionState},
     component::{
@@ -23,7 +24,7 @@ use gpui_kit::{
         spinner::Spinner,
         tooltip::Tooltip,
     },
-    div,
+    container_query, div,
     prelude::*,
     uniform_list,
 };
@@ -512,7 +513,13 @@ fn entry_name(full_name: SharedString) -> impl IntoElement {
         .test_support()
 }
 
-fn entry_columns(name: Div, size: String, modified: String, permissions: impl IntoElement) -> Div {
+fn entry_columns(
+    width_in_rems: f32,
+    name: Div,
+    size: String,
+    modified: String,
+    permissions: impl IntoElement,
+) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -520,32 +527,37 @@ fn entry_columns(name: Div, size: String, modified: String, permissions: impl In
         .gap_2()
         .items_center()
         .child(name.flex_1().min_w_0())
-        .child(
-            div()
-                .id("size-column")
-                .w_20()
-                .mr_4()
-                .flex_shrink_0()
-                .text_right()
-                .child(size)
-                .test_support(),
-        )
-        .child(
-            div()
-                .id("modified-column")
-                .w_32()
-                .flex_shrink_0()
-                .child(modified)
-                .test_support(),
-        )
-        .child(
-            div()
-                .id("permissions-column")
-                .w_24()
-                .flex_shrink_0()
-                .child(permissions)
-                .test_support(),
-        )
+        // Keep room for the filename as the user narrows a pane.
+        .when(width_in_rems >= 16., |row| {
+            row.child(
+                div()
+                    .id("size-column")
+                    .w_20()
+                    .mr_4()
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(size)
+                    .test_support(),
+            )
+        })
+        .when(width_in_rems >= 30., |row| {
+            row.child(
+                div()
+                    .id("modified-column")
+                    .w_32()
+                    .flex_shrink_0()
+                    .child(modified)
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .id("permissions-column")
+                    .w_24()
+                    .flex_shrink_0()
+                    .child(permissions)
+                    .test_support(),
+            )
+        })
 }
 
 fn directory_progress(cx: &App) -> impl IntoElement {
@@ -571,10 +583,24 @@ impl Focusable for FilesWindow {
 }
 
 impl Render for FilesWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.transfers.visible {
             return self.render_transfers(cx).into_any_element();
         }
+        container_query(cx.processor(|panel, size: Size<Pixels>, window, cx| {
+            panel.render_browser(size.width / window.rem_size(), window, cx)
+        }))
+        .into_any_element()
+    }
+}
+
+impl FilesWindow {
+    fn render_browser(
+        &mut self,
+        width_in_rems: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let ready = self.ready();
         let has_parent = self.parent_directory().is_some();
         let listing = matches!(self.operation, Some(Operation::Listing(_)));
@@ -725,6 +751,7 @@ impl Render for FilesWindow {
                         let permissions = entry.permissions.map(format_permissions);
                         row.aria_label(format!("{} {}", tr(kind), entry.name))
                             .child(entry_columns(
+                                width_in_rems,
                                 name,
                                 size.unwrap_or_else(|| "—".into()),
                                 modified.unwrap_or_else(|| "—".into()),
@@ -815,6 +842,7 @@ impl Render for FilesWindow {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(entry_columns(
+                        width_in_rems,
                         div().child(tr("files-name")),
                         tr("files-size"),
                         tr("files-modified"),
@@ -843,7 +871,6 @@ impl Render for FilesWindow {
                         ),
                 )
             })
-            .into_any_element()
     }
 }
 

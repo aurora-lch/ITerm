@@ -17,12 +17,12 @@ use gpui_kit::{
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
-struct DraggedTerminal {
+struct DraggedTab {
     id: u64,
     name: String,
 }
 
-impl Render for DraggedTerminal {
+impl Render for DraggedTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .rounded_md()
@@ -36,17 +36,23 @@ impl Render for DraggedTerminal {
     }
 }
 
-pub(super) fn draggable_tab(tab: Tab, id: u64, name: &str, cx: &mut Context<Desktop>) -> Tab {
+pub(super) fn draggable_tab(
+    tab: Tab,
+    area: Area,
+    id: u64,
+    name: &str,
+    cx: &mut Context<Desktop>,
+) -> Tab {
     let desktop = cx.weak_entity();
     tab.on_drag(
-        DraggedTerminal {
+        DraggedTab {
             id,
             name: name.to_owned(),
         },
         move |item, _, _, cx| {
             let preview = cx.new(|_| item.clone());
             let _ = desktop.update(cx, |desktop, _| {
-                desktop.split.tab_drag = Some(preview.downgrade())
+                desktop.groups[area as usize].split.tab_drag = Some(preview.downgrade())
             });
             preview
         },
@@ -59,7 +65,7 @@ pub(super) struct SplitLayout {
     root: Pane,
     next_pane: u64,
     pub(super) resize: Option<divider::DividerDrag>,
-    tab_drag: Option<gpui_kit::WeakEntity<DraggedTerminal>>,
+    tab_drag: Option<gpui_kit::WeakEntity<DraggedTab>>,
 }
 
 impl Default for SplitLayout {
@@ -303,39 +309,75 @@ impl SplitLayout {
             && cx.stop_active_drag(window)
     }
 
-    pub(super) fn render(&self, desktop: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
+    pub(super) fn render(
+        &self,
+        area: Area,
+        desktop: &Desktop,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> AnyElement {
         div()
             .relative()
             .size_full()
-            .child(self.render_pane(&self.root, desktop, cx))
+            .id(match area {
+                Area::Terminal => "terminal-layout",
+                Area::Files => "sftp-layout",
+            })
+            .child(self.render_pane(area, &self.root, desktop, window, cx))
             .when(matches!(self.root, Pane::Split { .. }), |workspace| {
-                workspace.child(divider::track(self.resize.as_ref(), cx))
+                workspace.child(divider::track(area, self.resize.as_ref(), cx))
             })
             .into_any_element()
     }
 
-    fn render_pane(&self, pane: &Pane, desktop: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
+    fn render_pane(
+        &self,
+        area: Area,
+        pane: &Pane,
+        desktop: &Desktop,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> AnyElement {
         match pane {
             Pane::Tabs(leaf) => {
-                let tabs = &desktop.groups[Area::Terminal as usize].tabs;
+                let group = &desktop.groups[area as usize];
+                let sessions = leaf
+                    .tabs
+                    .iter()
+                    .filter_map(|id| group.tabs.iter().find(|tab| tab.id == *id));
                 let content = leaf
                     .active
-                    .map(|id| self.terminal(id, leaf, desktop, tabs, cx));
+                    .and_then(|id| group.tabs.iter().find(|tab| tab.id == id))
+                    .map(|tab| self.session(area, tab, leaf, group.active_pane, cx));
+                let pane = leaf.id;
+                let owner = cx.weak_entity();
+                let key = match area {
+                    Area::Terminal => "terminal-pane-focus",
+                    Area::Files => "sftp-pane-focus",
+                };
+                let scope = window.use_keyed_state((key, pane as usize), cx, |window, cx| {
+                    let focus = cx.focus_handle();
+                    let subscription = window.on_focus_in(&focus, cx, move |window, cx| {
+                        let _ = owner.update(cx, |desktop, cx| {
+                            if desktop.area == Some(area)
+                                && desktop.groups[area as usize].split.has_pane(pane)
+                            {
+                                desktop.remember_pane(area, pane, window, cx);
+                            }
+                        });
+                    });
+                    (focus, subscription)
+                });
                 div()
-                    .id(("terminal-leaf", leaf.id as usize))
+                    .id(("session-leaf", leaf.id as usize))
+                    .track_focus(&scope.read(cx).0)
                     .test_support()
                     .size_full()
                     .flex()
                     .flex_col()
                     .min_w_0()
                     .min_h_0()
-                    .child(desktop.render_terminal_pane(
-                        leaf.id,
-                        &leaf.tabs,
-                        leaf.active,
-                        content,
-                        cx,
-                    ))
+                    .child(desktop.render_tab_group(area, leaf.id, sessions, content, cx))
                     .into_any_element()
             }
             Pane::Split {
@@ -343,7 +385,7 @@ impl SplitLayout {
                 sizes,
                 children,
             } => {
-                let key = ("terminal-split", sizes.entity_id());
+                let key = ("session-split", sizes.entity_id());
                 let group = match axis {
                     Axis::Horizontal => h_resizable(key),
                     Axis::Vertical => v_resizable(key),
@@ -355,34 +397,28 @@ impl SplitLayout {
                         resizable_panel()
                             .min_h_0()
                             .min_w_0()
-                            .child(self.render_pane(child, desktop, cx))
+                            .child(self.render_pane(area, child, desktop, window, cx))
                     }));
                 div()
                     .relative()
                     .size_full()
                     .child(group)
-                    .child(divider::input(*axis, sizes, cx))
+                    .child(divider::input(area, *axis, sizes, cx))
                     .children(guide.map(|drag| drag.guide.clone()))
                     .into_any_element()
             }
         }
     }
 
-    fn terminal(
+    fn session(
         &self,
-        id: u64,
+        area: Area,
+        tab: &SessionTab,
         leaf: &PaneTabs,
-        desktop: &Desktop,
-        tabs: &[SessionTab],
+        active_pane: u64,
         cx: &mut Context<Desktop>,
     ) -> AnyElement {
-        let terminal = tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .and_then(|tab| match &tab.view {
-                TabView::Terminal(view) => Some(view.clone()),
-                TabView::Files(_) => None,
-            });
+        let id = tab.id;
         // Measure once per frame. Both the preview and the drop use current pane
         // geometry and pointer position; canceling a drag leaves no pending target.
         let pane_id = leaf.id;
@@ -390,26 +426,28 @@ impl SplitLayout {
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measured = bounds.clone();
         let preview_bounds = bounds.clone();
-        let indicator = div().absolute().inset_0().drag_over::<DraggedTerminal>(
-            move |style, source, window, cx| {
-                let bounds = preview_bounds.get();
-                if source.id == id && !can_split_self {
-                    return style;
-                }
-                let Some(edge) = drop_edge(bounds, window.mouse_position()) else {
-                    return style;
-                };
-                let style = style.border_color(cx.theme().ring.opacity(0.22));
-                match edge {
-                    Placement::Left => style.border_l(bounds.size.width / 2.),
-                    Placement::Right => style.border_r(bounds.size.width / 2.),
-                    Placement::Top => style.border_t(bounds.size.height / 2.),
-                    Placement::Bottom => style.border_b(bounds.size.height / 2.),
-                }
-            },
-        );
+        let indicator =
+            div()
+                .absolute()
+                .inset_0()
+                .drag_over::<DraggedTab>(move |style, source, window, cx| {
+                    let bounds = preview_bounds.get();
+                    if source.id == id && !can_split_self {
+                        return style;
+                    }
+                    let Some(edge) = drop_edge(bounds, window.mouse_position()) else {
+                        return style;
+                    };
+                    let style = style.border_color(cx.theme().ring.opacity(0.22));
+                    match edge {
+                        Placement::Left => style.border_l(bounds.size.width / 2.),
+                        Placement::Right => style.border_r(bounds.size.width / 2.),
+                        Placement::Top => style.border_t(bounds.size.height / 2.),
+                        Placement::Bottom => style.border_b(bounds.size.height / 2.),
+                    }
+                });
         div()
-            .id(("terminal-pane", id as usize))
+            .id(("session-pane", id as usize))
             .test_support()
             .relative()
             .size_full()
@@ -417,28 +455,29 @@ impl SplitLayout {
             .min_h_0()
             .overflow_hidden()
             .when(matches!(self.root, Pane::Split { .. }), |pane| {
-                let color = if pane_id == desktop.active_terminal_pane {
+                let color = if pane_id == active_pane {
                     cx.theme().ring
                 } else {
                     cx.theme().border
                 };
                 pane.border_1().border_color(color)
             })
-            .when_some(terminal, |pane, terminal| {
-                pane.child(terminal.cached(gpui_kit::StyleRefinement::default().size_full()))
-            })
+            .child(tab.view.element())
             .on_prepaint(move |size, _, _| measured.set(size))
             .child(indicator)
             .on_drop(
-                cx.listener(move |desktop, source: &DraggedTerminal, window, cx| {
+                cx.listener(move |desktop, source: &DraggedTab, window, cx| {
                     if source.id == id && !can_split_self {
                         return;
                     }
                     let Some(edge) = drop_edge(bounds.get(), window.mouse_position()) else {
                         return;
                     };
-                    if desktop.split.place(source.id, pane_id, edge, cx) {
-                        desktop.activate_terminal_tab(source.id, window, cx);
+                    if desktop.groups[area as usize]
+                        .split
+                        .place(source.id, pane_id, edge, cx)
+                    {
+                        desktop.activate_tab(area, source.id, window, cx);
                     }
                 }),
             )
@@ -448,42 +487,51 @@ impl SplitLayout {
 
 pub(super) fn drop_tab_bar(
     bar: impl IntoElement,
+    area: Area,
     pane: u64,
     cx: &mut Context<Desktop>,
 ) -> AnyElement {
     div()
-        .id(("terminal-tab-target", pane as usize))
+        .id(("session-tab-target", pane as usize))
         .test_support()
         .w_full()
         .min_w_0()
-        .drag_over::<DraggedTerminal>(|style, _, _, cx| style.bg(cx.theme().accent))
-        .on_drop(
-            cx.listener(move |desktop, item: &DraggedTerminal, window, cx| {
-                if desktop.split.merge(item.id, pane, None) {
-                    desktop.activate_terminal_tab(item.id, window, cx);
-                }
-            }),
-        )
+        .drag_over::<DraggedTab>(|style, _, _, cx| style.bg(cx.theme().accent))
+        .on_drop(cx.listener(move |desktop, item: &DraggedTab, window, cx| {
+            if desktop.groups[area as usize]
+                .split
+                .merge(item.id, pane, None)
+            {
+                desktop.activate_tab(area, item.id, window, cx);
+            }
+        }))
         .child(bar)
         .into_any_element()
 }
 
-pub(super) fn drop_on_tab(tab: Tab, pane: u64, before: u64, cx: &mut Context<Desktop>) -> Tab {
-    tab.drag_over::<DraggedTerminal>(move |style, item, _, cx| {
+pub(super) fn drop_on_tab(
+    tab: Tab,
+    area: Area,
+    pane: u64,
+    before: u64,
+    cx: &mut Context<Desktop>,
+) -> Tab {
+    tab.drag_over::<DraggedTab>(move |style, item, _, cx| {
         if item.id == before {
             style
         } else {
             style.border_l_2().border_color(cx.theme().ring)
         }
     })
-    .on_drop(
-        cx.listener(move |desktop, item: &DraggedTerminal, window, cx| {
-            if desktop.split.merge(item.id, pane, Some(before)) {
-                desktop.activate_terminal_tab(item.id, window, cx);
-            }
-            cx.stop_propagation();
-        }),
-    )
+    .on_drop(cx.listener(move |desktop, item: &DraggedTab, window, cx| {
+        if desktop.groups[area as usize]
+            .split
+            .merge(item.id, pane, Some(before))
+        {
+            desktop.activate_tab(area, item.id, window, cx);
+        }
+        cx.stop_propagation();
+    }))
 }
 
 // Compare relative distances so wide or narrow panes still offer four usable

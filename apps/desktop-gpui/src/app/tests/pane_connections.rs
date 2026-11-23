@@ -8,14 +8,14 @@ fn concurrent_connections_and_menu_commands_keep_the_requesting_pane(cx: &mut Te
     let second = app.add(Area::Terminal, "Original right", &server, cx);
     app.drag_tab_to_edge("Original left", second, 0.1, 0.5, cx);
     let (left, right) = cx.update(|cx| {
-        let layout = &app.desktop.read(cx).split;
+        let layout = &app.desktop.read(cx).groups[Area::Terminal as usize].split;
         (
             layout.pane_for(first).unwrap(),
             layout.pane_for(second).unwrap(),
         )
     });
     let trust = tempfile::tempdir().unwrap();
-    let leaf = |pane: u64| ("terminal-leaf", pane as usize);
+    let leaf = |pane: u64| ("session-leaf", pane as usize);
     for (pane, name) in [(left, "New left"), (right, "New right")] {
         app.window
             .update(cx, |_, window, cx| {
@@ -25,7 +25,7 @@ fn concurrent_connections_and_menu_commands_keep_the_requesting_pane(cx: &mut Te
             .unwrap();
         let mut connection = request(&server);
         connection.config.host_key = HostKeyPolicy::ConfirmUnknown(trust.path().join(name));
-        app.start(Origin::picker(Area::Terminal, pane), name, connection, cx);
+        app.start(Origin::Picker(Area::Terminal, pane), name, connection, cx);
     }
     app.wait_for(cx, "both local host-key prompts", |desktop, cx| {
         [left, right].into_iter().all(|pane| {
@@ -48,8 +48,8 @@ fn concurrent_connections_and_menu_commands_keep_the_requesting_pane(cx: &mut Te
     cx.update(|cx| {
         let desktop = app.desktop.read(cx);
         let group = &desktop.groups[Area::Terminal as usize];
-        assert_eq!(desktop.active_terminal_pane, right);
-        assert_eq!(group.selected, Some(second));
+        assert_eq!(group.active_pane, right);
+        assert_eq!(group.selected(), Some(second));
         assert!(group.showing_picker(right));
         assert!(group.picker(right).unwrap().read(cx).host_key.is_some());
         let new = group
@@ -57,7 +57,7 @@ fn concurrent_connections_and_menu_commands_keep_the_requesting_pane(cx: &mut Te
             .iter()
             .find(|tab| tab.name == "New left")
             .unwrap();
-        assert_eq!(desktop.split.active(left), Some(new.id));
+        assert_eq!(group.split.active(left), Some(new.id));
     });
     app.window
         .update(cx, |_, window, cx| {
@@ -86,7 +86,7 @@ fn concurrent_connections_and_menu_commands_keep_the_requesting_pane(cx: &mut Te
             .iter()
             .find(|tab| tab.name == "Menu shell")
             .unwrap();
-        assert_eq!(desktop.split.pane_for(menu.id), Some(right));
-        assert_eq!(desktop.split.active(right), Some(menu.id));
+        assert_eq!(terminal.split.pane_for(menu.id), Some(right));
+        assert_eq!(terminal.split.active(right), Some(menu.id));
     });
 }
