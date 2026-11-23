@@ -1,9 +1,11 @@
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 mod view;
+use gpui_kit::{ExternalPaths, WeakEntity};
 use uuid::Uuid;
 
 use super::{transfer_progress::TransferProgress, *};
@@ -23,7 +25,7 @@ pub(super) enum Transfer {
 }
 
 impl Transfer {
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         match self {
             Self::Upload { local, .. } => local
                 .file_name()
@@ -84,6 +86,8 @@ pub(super) struct Transfers {
     pub(super) visible: bool,
     rows: Vec<TransferTask>,
     control: Option<ActiveControl>,
+    pub(super) queued_uploads: VecDeque<Transfer>,
+    refresh_directory: Option<String>,
     pending_load: Option<Task<()>>,
     recovery_error: Option<String>,
     removal_error: Option<(Uuid, String)>,
@@ -125,6 +129,66 @@ impl Transfers {
 }
 
 impl FilesWindow {
+    pub(crate) fn upload_drop_target<E: InteractiveElement>(
+        element: E,
+        panel: WeakEntity<Self>,
+    ) -> E {
+        let target = panel.clone();
+        element
+            .can_drop(move |item, _, cx| {
+                !item.is::<ExternalPaths>()
+                    || target
+                        .read_with(cx, |view, _| view.accepts_upload_drop())
+                        .unwrap_or(false)
+            })
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().list_hover))
+            .on_drop(move |paths: &ExternalPaths, window, cx| {
+                let _ = panel.update(cx, |view, cx| view.enqueue_uploads(paths, window, cx));
+            })
+    }
+
+    fn accepts_upload_drop(&self) -> bool {
+        self.connected()
+            && self.directory.is_some()
+            && match self.operation {
+                None | Some(Operation::Transfer(_)) => true,
+                Some(Operation::Listing { refreshing, .. }) => refreshing,
+                _ => false,
+            }
+    }
+
+    fn enqueue_uploads(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        self.transfers
+            .queued_uploads
+            .extend(paths.paths().iter().map(|local| Transfer::Upload {
+                local: local.clone(),
+                directory: directory.clone(),
+            }));
+        if self.ready() {
+            self.start_next_upload(window, cx);
+        }
+    }
+
+    pub(super) fn start_next_upload(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next) = self.transfers.queued_uploads.pop_front() else {
+            return false;
+        };
+        self.transfer(next, window, cx);
+        true
+    }
+
     pub(crate) fn set_tasks_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.transfers.visible != visible {
             self.transfers.visible = visible;
@@ -276,7 +340,6 @@ impl FilesWindow {
         };
         let name = row.transfer.name();
         let upload = row.transfer.is_upload();
-        let mut refresh = None;
         let paused = row.state == TransferState::Pausing
             && result.as_ref().is_err_and(|error| error.is_cancelled());
         let result = result.unwrap_or_else(|error| {
@@ -290,12 +353,7 @@ impl FilesWindow {
             Ok(None) => {
                 self.transfers.pending_load = None;
                 self.transfers.rows.retain(|row| !row.active());
-                self.status = tr("files-upload-removed");
-                if self.transfers.visible {
-                    self.load_pending_uploads(cx);
-                }
-                cx.notify();
-                return;
+                tr("files-upload-removed")
             }
             Ok(Some((bytes, destination))) => {
                 let message = tr_count(
@@ -316,7 +374,7 @@ impl FilesWindow {
                 if let Transfer::Upload { directory, .. } = &row.transfer
                     && self.directory.as_ref() == Some(directory)
                 {
-                    refresh = Some(directory.clone());
+                    self.transfers.refresh_directory = Some(directory.clone());
                 }
                 message
             }
@@ -337,8 +395,11 @@ impl FilesWindow {
                 message
             }
         };
-        if self.connected() {
-            if let Some(path) = refresh {
+        if connected {
+            if self.start_next_upload(window, cx) {
+                return;
+            }
+            if let Some(path) = self.transfers.refresh_directory.take() {
                 self.list(path, Some(message), window, cx);
             } else {
                 self.status = message;

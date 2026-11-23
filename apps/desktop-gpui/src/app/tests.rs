@@ -196,6 +196,85 @@ fn transfer_tasks_share_the_selected_sftp_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn external_file_drops_upload_to_the_tab_under_the_pointer(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
+
+    let app = Fixture::new(cx);
+    let target = app.runtime.block_on(TestServer::start(Behavior::Nested));
+    let selected = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    app.add(Area::Files, "target", &target, cx);
+    app.click_when_visible("/nested", cx);
+    app.window
+        .update(cx, |_, window, cx| window.double_click("/nested", cx))
+        .unwrap();
+    app.click_when_visible("/nested/inside.bin", cx);
+    app.add(Area::Files, "selected", &selected, cx);
+    app.click_when_visible("/hello.bin", cx);
+
+    let local = tempfile::tempdir().unwrap();
+    let drop_files = |names: &[&str], position, window: &mut Window, cx: &mut App| {
+        let paths = names.iter().map(|name| {
+            let path = local.path().join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            path
+        });
+        for event in [
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(paths.collect()),
+            },
+            FileDropEvent::Submit { position },
+        ] {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        }
+    };
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let list = window.find("files-list-surface").bounds().center();
+            drop_files(&["list.txt"], list, window, cx);
+            let tab = window
+                .within(("session-tabs", 0usize))
+                .find_by_label("target")
+                .bounds()
+                .center();
+            drop_files(&["one.txt", "inside.bin", "two.txt"], tab, window, cx);
+        })
+        .unwrap();
+    app.click_when_visible("transfer-tasks", cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let tab = window
+                .within(("session-tabs", 0usize))
+                .find_by_label("target")
+                .bounds()
+                .center();
+            drop_files(&["three.txt"], tab, window, cx);
+        })
+        .unwrap();
+    app.wait_for(cx, "uploads on both SFTP connections", |_, _| {
+        target
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/nested/three.txt")
+            && selected.files.lock().unwrap().contains_key("/list.txt")
+    });
+    let files = target.files.lock().unwrap();
+    assert_eq!(files["/nested/one.txt"], b"one.txt");
+    assert_eq!(files["/nested/inside.bin"], b"inside");
+    assert_eq!(files["/nested/two.txt"], b"two.txt");
+    assert_eq!(files["/nested/three.txt"], b"three.txt");
+    assert!(!files.contains_key("/nested/list.txt"));
+    drop(files);
+    let files = selected.files.lock().unwrap();
+    assert_eq!(files["/list.txt"], b"list.txt");
+    assert!(!files.contains_key("/one.txt"));
+    assert!(!files.contains_key("/two.txt"));
+}
+
+#[gpui_kit::test]
 fn file_and_terminal_tabs_share_only_matching_transports(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     let first = app.runtime.block_on(TestServer::start(Behavior::Nested));
