@@ -7,24 +7,16 @@ use gpui_kit::{
     rgb, size,
 };
 use terminal_alacritty::{
-    Color, Colors, CursorShape, Flags, NamedColor, RenderableContent, Rgb, Terminal,
-    point_to_viewport,
+    Color, CursorShape, Flags, NamedColor, RenderableContent, Terminal, point_to_viewport,
 };
 
-pub(super) const FOREGROUND: u32 = 0xe4e7ef;
-pub(super) const BACKGROUND: u32 = 0x15181e;
-pub(super) const COMPOSITION_BACKGROUND: u32 = 0x282d40;
-const CURSOR: u32 = 0xa5b4fc;
-const SELECTION_BACKGROUND: u32 = 0x394e70;
+use crate::{terminal_output::TerminalModel, terminal_palette::TerminalPalette};
+
 #[derive(Clone, Copy)]
 pub struct CellMetrics {
     pub width: f32,
     pub height: f32,
 }
-const ANSI_COLORS: [u32; 16] = [
-    0x24273a, 0xed8796, 0xa6da95, 0xeed49f, 0x8aadf4, 0xc6a0f6, 0x8bd5ca, 0xcad3f5, 0x6e738d,
-    0xf5a9b8, 0xb8e6a7, 0xf5e0b5, 0xa6bff7, 0xd4b8fa, 0xa5e3d9, 0xffffff,
-];
 
 /// Sample bytes exercise the same feed API used by a future PTY/SSH consumer.
 #[cfg(test)]
@@ -67,7 +59,10 @@ struct DisplayCell<'a> {
     cursor: Option<CursorShape>,
 }
 
-fn display_cells(content: RenderableContent<'_>) -> impl Iterator<Item = (usize, DisplayCell<'_>)> {
+fn display_cells<'a>(
+    content: RenderableContent<'a>,
+    palette: &TerminalPalette,
+) -> impl Iterator<Item = (usize, DisplayCell<'a>)> {
     let mut cells = content.display_iter.peekable();
     std::iter::from_fn(move || {
         let indexed = cells.next()?;
@@ -85,10 +80,10 @@ fn display_cells(content: RenderableContent<'_>) -> impl Iterator<Item = (usize,
         let visible = !indexed
             .flags
             .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-        let mut foreground = resolve_color(indexed.fg, content.colors);
-        let mut background = resolve_color(indexed.bg, content.colors);
+        let mut foreground = palette.resolve(indexed.fg, content.colors);
+        let mut background = palette.resolve(indexed.bg, content.colors);
         if indexed.flags.contains(Flags::DIM) {
-            foreground = dim(foreground);
+            foreground = palette.dim(foreground);
         }
         if indexed.flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut foreground, &mut background);
@@ -96,8 +91,8 @@ fn display_cells(content: RenderableContent<'_>) -> impl Iterator<Item = (usize,
         if content.selection.is_some_and(|range| {
             range.contains_cell(&indexed, content.cursor.point, content.cursor.shape)
         }) {
-            background = SELECTION_BACKGROUND;
-            foreground = 0xffffff;
+            background = palette.selection_background;
+            foreground = palette.selection_foreground;
         }
         let cursor = (indexed.point == content.cursor.point
             && content.cursor.shape != CursorShape::Hidden)
@@ -118,70 +113,6 @@ fn display_cells(content: RenderableContent<'_>) -> impl Iterator<Item = (usize,
     })
 }
 
-fn pack(color: Rgb) -> u32 {
-    (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
-}
-
-fn dim(color: u32) -> u32 {
-    let component = |shift: u32| -> u32 { ((color >> shift) & 0xff) * 2 / 3 };
-    (component(16) << 16) | (component(8) << 8) | component(0)
-}
-
-fn resolve_color(color: Color, colors: &Colors) -> u32 {
-    match color {
-        Color::Spec(color) => pack(color),
-        Color::Indexed(index) => {
-            colors[usize::from(index)]
-                .map(pack)
-                .unwrap_or_else(|| match index {
-                    0..=15 => ANSI_COLORS[usize::from(index)],
-                    16..=231 => {
-                        let index = index - 16;
-                        let component = |n| if n == 0 { 0 } else { 55 + n * 40 };
-                        pack(Rgb {
-                            r: component(index / 36),
-                            g: component((index / 6) % 6),
-                            b: component(index % 6),
-                        })
-                    }
-                    232..=255 => {
-                        let value = 8 + (index - 232) * 10;
-                        pack(Rgb {
-                            r: value,
-                            g: value,
-                            b: value,
-                        })
-                    }
-                })
-        }
-        Color::Named(named) => colors[named].map(pack).unwrap_or_else(|| match named {
-            NamedColor::Foreground | NamedColor::BrightForeground => FOREGROUND,
-            NamedColor::Background => BACKGROUND,
-            NamedColor::Cursor => CURSOR,
-            NamedColor::DimForeground => dim(FOREGROUND),
-            _ if (named as usize) < 16 => ANSI_COLORS[named as usize],
-            _ => dim(ANSI_COLORS[named as usize - NamedColor::DimBlack as usize]),
-        }),
-    }
-}
-
-pub(super) fn query_color(index: usize, colors: &Colors) -> Rgb {
-    let color = if index <= 255 {
-        resolve_color(Color::Indexed(index as u8), colors)
-    } else if index == NamedColor::Background as usize {
-        resolve_color(Color::Named(NamedColor::Background), colors)
-    } else if index == NamedColor::Cursor as usize {
-        resolve_color(Color::Named(NamedColor::Cursor), colors)
-    } else {
-        resolve_color(Color::Named(NamedColor::Foreground), colors)
-    };
-    Rgb {
-        r: (color >> 16) as u8,
-        g: (color >> 8) as u8,
-        b: color as u8,
-    }
-}
-
 struct TextSpan {
     columns: Range<usize>,
     text: String,
@@ -199,14 +130,14 @@ struct PaintRow {
 }
 
 impl PaintRow {
-    fn push(&mut self, cell: DisplayCell<'_>, cursor_color: u32) {
+    fn push(&mut self, cell: DisplayCell<'_>, cursor_color: u32, canvas_background: u32) {
         let columns = cell.column..cell.column + usize::from(cell.columns);
         let (foreground, background) = if cell.cursor == Some(CursorShape::Block) {
             (cell.background, cursor_color)
         } else {
             (cell.foreground, cell.background)
         };
-        if background != BACKGROUND {
+        if background != canvas_background {
             if let Some((prev, color)) = self.backgrounds.last_mut()
                 && *color == background
                 && prev.end == columns.start
@@ -260,14 +191,18 @@ impl PaintRow {
     }
 }
 
-fn paint_rows(terminal: &Terminal) -> (Vec<PaintRow>, u32) {
+fn paint_rows(
+    terminal: &Terminal,
+    palette: &TerminalPalette,
+    canvas_background: u32,
+) -> (Vec<PaintRow>, u32) {
     let content = terminal.content();
-    let cursor_color = resolve_color(Color::Named(NamedColor::Cursor), content.colors);
+    let cursor_color = palette.resolve(Color::Named(NamedColor::Cursor), content.colors);
     let mut rows: Vec<_> = (0..terminal.size().rows)
         .map(|_| PaintRow::default())
         .collect();
-    for (row, cell) in display_cells(content) {
-        rows[row].push(cell, cursor_color);
+    for (row, cell) in display_cells(content, palette) {
+        rows[row].push(cell, cursor_color, canvas_background);
     }
     (rows, cursor_color)
 }
@@ -279,15 +214,19 @@ pub(super) struct GridFrame {
     metrics: CellMetrics,
     cursor_color: u32,
     base_font: Font,
+    pub(super) palette: &'static TerminalPalette,
+    pub(super) background: u32,
     pub(super) cursor_position: gpui_kit::Point<Pixels>,
     pub(super) history: usize,
     pub(super) offset: usize,
 }
 
 impl GridFrame {
-    pub(super) fn new(terminal: &Terminal, metrics: CellMetrics, cx: &App) -> Self {
-        let (rows, cursor_color) = paint_rows(terminal);
+    pub(super) fn new(terminal: &TerminalModel, metrics: CellMetrics, cx: &App) -> Self {
+        let palette = terminal.palette();
         let content = terminal.content();
+        let background = palette.resolve(Color::Named(NamedColor::Background), content.colors);
+        let (rows, cursor_color) = paint_rows(terminal, palette, background);
         let cursor = content.cursor.point;
         let mut base_font = font(cx.theme().mono_font_family.clone());
         // Ligatures would change the number of grid columns occupied by a run.
@@ -298,6 +237,8 @@ impl GridFrame {
         ));
         Self {
             rows,
+            palette,
+            background,
             cursor_color,
             metrics,
             base_font,
@@ -423,14 +364,13 @@ impl TextSpan {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayCell, demo_terminal, display_cells, resolve_color};
-    use terminal_alacritty::{
-        Color, Colors, CursorShape, NamedColor, Rgb, Scroll, Terminal, TerminalSize,
-    };
+    use super::{DisplayCell, demo_terminal, display_cells};
+    use crate::terminal_palette::DARK;
+    use terminal_alacritty::{CursorShape, Scroll, Terminal, TerminalSize};
 
     fn project_cells(terminal: &Terminal) -> Vec<Vec<DisplayCell<'_>>> {
         let mut rows: Vec<Vec<_>> = (0..terminal.size().rows).map(|_| Vec::new()).collect();
-        for (row, cell) in display_cells(terminal.content()) {
+        for (row, cell) in display_cells(terminal.content(), &DARK) {
             rows[row].push(cell);
         }
         rows
@@ -466,39 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn color_cube_and_grayscale_match_xterm_indices() {
-        let colors = Colors::default();
-        for (index, expected) in [
-            (16, 0x000000),
-            (21, 0x0000ff),
-            (231, 0xffffff),
-            (232, 0x080808),
-            (255, 0xeeeeee),
-        ] {
-            assert_eq!(resolve_color(Color::Indexed(index), &colors), expected);
-        }
-        assert_eq!(
-            resolve_color(
-                Color::Spec(Rgb {
-                    r: 18,
-                    g: 52,
-                    b: 86
-                }),
-                &colors
-            ),
-            0x123456
-        );
-        assert_eq!(
-            resolve_color(Color::Named(NamedColor::Foreground), &colors),
-            0xe4e7ef
-        );
-        assert_eq!(
-            resolve_color(Color::Named(NamedColor::Background), &colors),
-            0x15181e
-        );
-    }
-
-    #[test]
     fn canvas_batches_text_without_losing_terminal_columns_or_styles() {
         let mut term = Terminal::new(
             TerminalSize {
@@ -509,7 +416,7 @@ mod tests {
         )
         .unwrap();
         term.feed("log ok\x1b[31;44mERR \x1b[0m界面e\u{301}!".as_bytes());
-        let (rows, _) = super::paint_rows(&term);
+        let (rows, _) = super::paint_rows(&term, &DARK, DARK.background);
         let row = &rows[0];
         let spans: Vec<_> = row
             .text
@@ -527,10 +434,7 @@ mod tests {
             ]
         );
         assert_eq!(row.text[1].foreground, 0xed8796);
-        assert_eq!(
-            row.backgrounds,
-            [(6..10, 0x8aadf4), (16..17, super::CURSOR)]
-        );
+        assert_eq!(row.backgrounds, [(6..10, 0x8aadf4), (16..17, DARK.cursor)]);
         assert!(rows[1].text.is_empty());
     }
 
@@ -595,10 +499,10 @@ mod tests {
         let rows = project_cells(&terminal);
         assert_eq!(rows[0][1].text(), "界");
         assert_eq!(rows[0][1].columns, 2);
-        assert_eq!(rows[0][1].background, super::SELECTION_BACKGROUND);
-        assert_eq!(rows[0][2].background, super::SELECTION_BACKGROUND);
-        assert_eq!(rows[0][3].background, super::BACKGROUND);
-        assert_eq!(rows[1][0].background, super::BACKGROUND);
+        assert_eq!(rows[0][1].background, DARK.selection_background);
+        assert_eq!(rows[0][2].background, DARK.selection_background);
+        assert_eq!(rows[0][3].background, DARK.background);
+        assert_eq!(rows[1][0].background, DARK.background);
     }
 
     #[test]

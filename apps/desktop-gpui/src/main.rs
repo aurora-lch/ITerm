@@ -12,6 +12,7 @@ mod scroll_area;
 mod session;
 mod settings;
 mod terminal_output;
+mod terminal_palette;
 mod terminal_preview;
 mod terminal_scrollbar;
 mod terminal_view;

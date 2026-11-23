@@ -103,6 +103,39 @@ const OUTPUT: &str = "x界e\u{301}\r\nnext!";
 const SELECTION: &str = "界e\u{301}\nne";
 
 #[gpui_kit::test]
+fn terminal_tracks_theme_for_existing_cells_and_color_replies(cx: &mut TestAppContext) {
+    use crate::terminal_output::TerminalOutput;
+    use gpui_kit::component::{Theme, ThemeMode};
+
+    let runtime = Runtime::new().unwrap();
+    let (handle, view) = open_terminal(&runtime, None, "\x1b[41mA\x1b[0m", cx);
+    let model = view.read_with(cx, |view, _| view.terminal.clone());
+    let mut output = TerminalOutput::new(model, async_channel::bounded(1).0);
+    for (mode, background, red, reply) in [
+        (ThemeMode::Dark, 0x15181e, 0xed8796, "1515/1818/1e1e"),
+        (ThemeMode::Light, 0xf7f8fc, 0xa52736, "f7f7/f8f8/fcfc"),
+    ] {
+        cx.update(|cx| Theme::change(mode, None, cx));
+        assert_eq!(
+            output.feed_chunk(b"\x1b]11;?\x07"),
+            [format!("\x1b]11;rgb:{reply}\x07").into_bytes()]
+        );
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let quads = window.painted_quads();
+                for color in [background, red] {
+                    assert!(
+                        quads.iter().any(|q| q.background == rgb(color).into()),
+                        "{mode:?} {color:06x}"
+                    );
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn canvas_paints_one_background_across_wide_text_and_spaces(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
     let (handle, view) = open_terminal(&runtime, None, "\x1b[48;2;10;20;30m界  A\x1b[0m", cx);
@@ -401,6 +434,15 @@ fn divider_holds_displayed_output_across_window_refreshes(cx: &mut TestAppContex
         view.pause_redraw();
         view.terminal.lock().feed(b"\r\x1b[48;2;40;64;90mB");
         view.redraw(cx);
+    });
+    cx.update(|cx| {
+        use gpui_kit::component::{Theme, ThemeMode};
+        let next = if cx.theme().is_dark() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        Theme::change(next, None, cx);
     });
     assert_eq!(colors(cx), [true, false]);
     view.update(cx, |view, cx| view.resume_redraw(cx));

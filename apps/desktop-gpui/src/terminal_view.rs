@@ -7,9 +7,9 @@ use std::{rc::Rc, time::Duration};
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta,
-    Task, UTF16Selection, Window,
+    Subscription, Task, UTF16Selection, Window,
     assets::IconName,
-    component::{ActiveTheme, menu::PopupMenu},
+    component::{ActiveTheme, Theme, menu::PopupMenu},
     div, point,
     prelude::*,
     px, rgb, size,
@@ -25,7 +25,7 @@ use crate::{
     connection::ConnectRequest,
     input,
     session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent},
-    terminal_output::{SharedTerminal, new_terminal},
+    terminal_output::{SharedTerminal, TerminalModel},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
     ui::{ContextPopup, menu_long_press},
@@ -53,6 +53,7 @@ pub struct TerminalView {
     manager: SessionManager,
     focus: FocusHandle,
     terminal: SharedTerminal,
+    _theme: Subscription,
     session: Option<Session>,
     _reader: Option<Task<()>>,
     _redraw_reader: Option<Task<()>>,
@@ -85,9 +86,22 @@ impl TerminalView {
             runtime,
             manager,
             focus: cx.focus_handle(),
-            terminal: new_terminal(TerminalSize {
-                columns: 80,
-                rows: 24,
+            terminal: TerminalModel::shared(
+                TerminalSize {
+                    columns: 80,
+                    rows: 24,
+                },
+                cx.theme().mode,
+            ),
+            // Background tabs must answer color queries even while they are not rendered.
+            _theme: cx.observe_global::<Theme>(|view, cx| {
+                let mut model = view.terminal.lock();
+                if model.theme_mode == cx.theme().mode {
+                    return;
+                }
+                model.theme_mode = cx.theme().mode;
+                drop(model);
+                view.redraw(cx);
             }),
             session: None,
             _reader: None,
@@ -139,7 +153,7 @@ impl TerminalView {
         self.disconnect(cx);
         self.scroll_pixels = 0.;
         let size = self.terminal.lock().size();
-        self.terminal = new_terminal(size);
+        self.terminal = TerminalModel::shared(size, cx.theme().mode);
         {
             let mut terminal = self.terminal.lock();
             terminal.cell_width = self.metrics.width as u16;
@@ -513,8 +527,8 @@ impl Render for TerminalView {
             .h_full()
             .overflow_hidden()
             .cursor_text()
-            .bg(rgb(terminal_preview::BACKGROUND))
-            .text_color(rgb(terminal_preview::FOREGROUND))
+            .bg(rgb(frame.background))
+            .text_color(rgb(frame.palette.foreground))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &SendTab, window, cx| {
@@ -569,7 +583,7 @@ impl Render for TerminalView {
                         .absolute()
                         .left(frame.cursor_position.x)
                         .top(frame.cursor_position.y)
-                        .bg(rgb(terminal_preview::COMPOSITION_BACKGROUND))
+                        .bg(rgb(frame.palette.composition_background))
                         .font_family(family)
                         .text_size(px(14.))
                         .underline()
