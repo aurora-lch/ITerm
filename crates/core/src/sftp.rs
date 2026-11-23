@@ -8,16 +8,23 @@
 use std::{future::Future, ops::Deref, path::Path, time::Duration};
 
 use russh::ChannelMsg;
-use tokio::{
-    fs::OpenOptions,
-    io::{self, AsyncReadExt, AsyncWriteExt},
-    task::AbortHandle,
-};
+use tokio::{fs::OpenOptions, io, task::AbortHandle};
 
 use crate::ssh::{ConnectionId, ConnectionLease, PendingChannel, SshError};
 
+mod download;
+use download::download_with_destination;
+
+mod download_checkpoint;
+pub use download_checkpoint::{
+    DownloadCheckpoint, DownloadOutcome, DownloadStart, download_resumable,
+};
+
 mod resumable;
-pub use resumable::{upload_resumable, verify_and_remove_partial};
+pub use resumable::{
+    UploadStart, upload_resumable, verify_and_remove_partial,
+    verify_and_remove_partial_from_checkpoint,
+};
 
 pub use russh_sftp::{
     client::{error::Error as SftpError, fs},
@@ -156,9 +163,11 @@ pub async fn upload_file(
 ///
 /// The source is opened and its first read completed before the destination, so
 /// missing/unreadable sources cannot immediately truncate an existing file.
-/// Local writes are flushed and the
-/// remote handle's CLOSE acknowledged before success. Cancellation/errors can
-/// leave partial output, with the same replacement policy as [`upload_file`].
+/// Success requires a local flush and an acknowledged remote CLOSE. At EOF the
+/// transfer verifies the size and modification time when the server supplies them.
+/// Concurrent writes that preserve both attributes can escape detection during
+/// uninterrupted streaming. Cancellation or errors can leave partial output,
+/// with the same replacement policy as [`upload_file`].
 pub async fn download_file(
     session: &SftpSession,
     remote_path: impl Into<String>,
@@ -217,7 +226,8 @@ pub async fn download_to_file_with_progress(
     .await
 }
 
-/// Download on the same open handles across pauses, preserving progress and offsets.
+/// Download on the same open handles across pauses. Resuming re-reads the remote
+/// prefix to verify previously delivered bytes, then continues at that offset.
 pub async fn download_to_file_with_pause(
     session: &SftpSession,
     remote_path: impl Into<String>,
@@ -232,55 +242,6 @@ pub async fn download_to_file_with_pause(
         Some(progress),
         Some(paused),
     )
-    .await
-}
-
-async fn download_with_destination(
-    session: &SftpSession,
-    remote_path: impl Into<String>,
-    destination: impl Future<Output = io::Result<tokio::fs::File>>,
-    mut progress: Option<impl FnMut(u64, Option<u64>)>,
-    mut paused: Option<tokio::sync::watch::Receiver<bool>>,
-) -> Result<u64, TransferError> {
-    transfer(session, async {
-        let mut source = session.open(remote_path).await?;
-        let copied = async {
-            let mut buffer = vec![0u8; BUFFER_SIZE];
-            let mut done = 0;
-            let total = if let Some(report) = &mut progress {
-                let total = source.metadata().await.ok().and_then(|attrs| attrs.size);
-                report(0, total);
-                total
-            } else {
-                None
-            };
-            let mut read_next = async |buffer: &mut [u8]| {
-                if let Some(signal) = paused.as_mut() {
-                    signal.wait_for(|paused| !paused).await.map_err(|_| {
-                        io::Error::new(io::ErrorKind::Interrupted, "download controller closed")
-                    })?;
-                }
-                source.read(buffer).await
-            };
-            let mut read = read_next(&mut buffer).await?;
-            let mut destination = destination.await?;
-            while read > 0 {
-                destination.write_all(&buffer[..read]).await?;
-                done += read as u64;
-                if let Some(report) = &mut progress {
-                    report(done, total);
-                }
-                read = read_next(&mut buffer).await?;
-            }
-            destination.flush().await?;
-            Ok::<u64, io::Error>(done)
-        }
-        .await;
-        let closed = source.close().await;
-        let bytes = copied?;
-        closed?;
-        Ok(bytes)
-    })
     .await
 }
 

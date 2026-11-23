@@ -106,13 +106,7 @@ impl ReadState {
         handle: &str,
         features: Features,
     ) -> io::Result<()> {
-        let max_len = features.max_packet_len.saturating_sub(READ_OVERHEAD_LENGTH) as u64;
-        let max_len = features
-            .limits
-            .and_then(|l| l.read_len)
-            .unwrap_or(max_len)
-            .min(max_len);
-        let len = self.chunk_len.unwrap_or(max_len.max(1) as u32);
+        let len = self.chunk_len.unwrap_or_else(|| max_read_len(features));
 
         // Probe the server's actual read size before filling the queue.
         let count = if self.chunk_len.is_some() {
@@ -140,6 +134,15 @@ const READ_OVERHEAD_LENGTH: u32 = 13;
 // write packet overhead excluding handle: packet_len(4) + type(1) + id(4) +
 // handle_len(4) + offset(8) + data_len(4)
 const WRITE_OVERHEAD_LENGTH: u32 = 25;
+
+fn max_read_len(features: Features) -> u32 {
+    let packet_limit = features.max_packet_len.saturating_sub(READ_OVERHEAD_LENGTH) as u64;
+    let server_limit = features
+        .limits
+        .and_then(|limits| limits.read_len)
+        .unwrap_or(packet_limit);
+    server_limit.min(packet_limit).max(1) as u32
+}
 
 struct FileState {
     read: ReadState,
@@ -191,9 +194,71 @@ impl File {
         }
     }
 
+    /// Returns the maximum data payload for one WRITE on this open handle.
+    pub fn max_write_len(&self) -> usize {
+        let packet_write_len = self
+            .features
+            .max_packet_len
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
+            as usize;
+        let server_write_len = self
+            .features
+            .limits
+            .and_then(|limits| limits.write_len)
+            .unwrap_or(u32::MAX as u64)
+            .min(usize::MAX as u64) as usize;
+        let preferred_write_len = self
+            .features
+            .max_write_packet_len
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
+            .max(1) as usize;
+
+        packet_write_len
+            .min(server_write_len)
+            .min(preferred_write_len)
+    }
+
+    /// Wait for outstanding WRITE replies without issuing an fsync request.
+    pub async fn wait_for_write_acks(&mut self) -> io::Result<()> {
+        future::poll_fn(|cx| poll_drain_writes(&mut self.state.write_acks, cx)).await
+    }
+
     /// Queries metadata about the remote file.
     pub async fn metadata(&self) -> SftpResult<Metadata> {
         Ok(self.session.fstat(self.handle.as_str()).await?.attrs)
+    }
+
+    /// Fill a buffer from an explicit offset without changing the file cursor
+    /// or issuing speculative reads beyond the requested range.
+    pub async fn read_exact_at(&self, mut offset: u64, mut buffer: &mut [u8]) -> io::Result<()> {
+        offset.checked_add(buffer.len() as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read extends beyond the SFTP offset range",
+            )
+        })?;
+        let max_len = max_read_len(self.features) as usize;
+        while !buffer.is_empty() {
+            let len = buffer.len().min(max_len);
+            let request = self.session.read_nowait(&self.handle, offset, len as u32)?;
+            let data = check_read_result(request.await)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short file during positional read",
+                )
+            })?;
+            if data.len() > len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SFTP DATA exceeds requested length",
+                ));
+            }
+            let (filled, remaining) = buffer.split_at_mut(data.len());
+            filled.copy_from_slice(&data);
+            buffer = remaining;
+            offset += data.len() as u64;
+        }
+        Ok(())
     }
 
     /// Sets metadata for a remote file.
@@ -371,28 +436,7 @@ impl AsyncWrite for File {
             }
         }
 
-        let packet_write_len = self
-            .features
-            .max_packet_len
-            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
-            as usize;
-        let server_write_len = self
-            .features
-            .limits
-            .and_then(|limits| limits.write_len)
-            .unwrap_or(u32::MAX as u64)
-            .min(usize::MAX as u64) as usize;
-        let preferred_write_len = self
-            .features
-            .max_write_packet_len
-            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
-            .max(1) as usize;
-
-        let len = buf
-            .len()
-            .min(packet_write_len)
-            .min(server_write_len)
-            .min(preferred_write_len);
+        let len = buf.len().min(self.max_write_len());
         if len == 0 && !buf.is_empty() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

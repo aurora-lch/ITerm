@@ -1,17 +1,24 @@
 use std::{
     io,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use iterm_core::sftp::{self, SftpError, SftpSession, protocol::StatusCode};
 
 use super::{
-    FilesBackend, operation_error,
+    FilesBackend, UploadLease, operation_error,
     operations::{check_directory, mutation_path},
     upload_journal::SourceVersion,
 };
 use crate::i18n::{tr, tr_args};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UploadCommand {
+    Pause,
+    Remove,
+}
 
 fn partial_path(directory: &str, id: uuid::Uuid) -> Result<String, String> {
     mutation_path(directory, &format!(".iterm-upload-{id}.part"))
@@ -48,9 +55,15 @@ impl FilesBackend {
             if !lease.record.owned || !same_source {
                 return Err(tr("files-upload-cannot-discard"));
             }
-            sftp::verify_and_remove_partial(&channel, &pending.local, &partial, pending.total)
-                .await
-                .map_err(|e| operation_error("files-upload-discard-failed", e))?;
+            sftp::verify_and_remove_partial_from_checkpoint(
+                &channel,
+                &pending.local,
+                &partial,
+                pending.total,
+                Some(pending.completed),
+            )
+            .await
+            .map_err(|e| operation_error("files-upload-discard-failed", e))?;
         }
         lease.remove()
     }
@@ -67,8 +80,8 @@ impl FilesBackend {
         directory: String,
         progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<u64, String> {
-        let (_control, removed) = tokio::sync::oneshot::channel();
-        self.upload_task(local, directory, progress, removed)
+        let (_control, command) = tokio::sync::oneshot::channel();
+        self.upload_task(local, directory, progress, command, None)
             .await
             .map(|size| size.expect("upload removal was not requested"))
     }
@@ -78,30 +91,31 @@ impl FilesBackend {
         local: PathBuf,
         directory: String,
         mut progress: impl FnMut(u64, Option<u64>) + Send,
-        removed: tokio::sync::oneshot::Receiver<()>,
+        command: tokio::sync::oneshot::Receiver<UploadCommand>,
+        prepared: Option<UploadLease>,
     ) -> Result<Option<u64>, String> {
         self.while_connected(async {
-            let name = local
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| tr("files-utf8-name-required"))?
-                .to_owned();
-            if name.contains('\\') {
-                return Err(tr("files-backslash-in-name"));
-            }
-            let final_path = mutation_path(&directory, &name)?;
-            let directory = final_path.rsplit_once('/').unwrap().0;
-            let directory = if directory.is_empty() { "/" } else { directory };
-            let mut lease = {
-                let journal = self.uploads.clone();
-                let directory = directory.to_owned();
-                let local = std::path::absolute(&local)
-                    .map_err(|e| operation_error("files-upload-failed", e))?;
-                let name = name.clone();
-                tokio::task::spawn_blocking(move || journal.prepare(local, directory, name))
-                    .await
-                    .map_err(|e| operation_error("files-upload-journal-failed", e))??
-            };
+            let backend = self.clone();
+            let job_local = local.clone();
+            let mut lease = tokio::task::spawn_blocking(move || match prepared {
+                None => backend.reserve_upload(job_local, &directory),
+                Some(lease) => {
+                    let lease = lease.claim()?;
+                    let source = SourceVersion::read(&job_local)
+                        .map_err(|e| operation_error("files-upload-failed", e))?;
+                    if source != lease.record.source {
+                        return Err(tr("files-upload-source-changed"));
+                    }
+                    Ok(lease)
+                }
+            })
+            .await
+            .map_err(|e| operation_error("files-upload-journal-failed", e))??;
+            let pending = lease.pending();
+            let directory = pending.directory.as_str();
+            let name = lease.record.name.clone();
+            let final_path = mutation_path(directory, &name)?;
+            let publishing = AtomicBool::new(false);
             let upload = async {
                 let channel = self.open_channel().await?;
                 check_directory(&channel, directory).await?;
@@ -124,7 +138,11 @@ impl FilesBackend {
                         .save()
                         .map_err(|e| operation_error("files-upload-journal-failed", e))?;
                 }
-                let resume = lease.record.owned;
+                let resume = if lease.record.owned {
+                    sftp::UploadStart::FromCheckpoint(lease.record.completed)
+                } else {
+                    sftp::UploadStart::Create
+                };
                 let mut first = true;
                 let mut last_save = Instant::now();
                 let count = sftp::upload_resumable(
@@ -141,7 +159,7 @@ impl FilesBackend {
                         }
                         // The first report follows the acknowledged exclusive OPEN or verified
                         // resume offset. Save it before allowing the first new write. Later
-                        // samples are only display hints; retry reads the actual remote size.
+                        // samples bound the prefix that recovery must verify on a retry.
                         if first
                             || (lease.record.completed == 0 && completed > 0)
                             || last_save.elapsed() >= Duration::from_secs(2)
@@ -153,6 +171,9 @@ impl FilesBackend {
                             last_save = Instant::now();
                         }
                         first = false;
+                        if total == Some(completed) {
+                            publishing.store(true, Ordering::Relaxed);
+                        }
                         progress(completed, total);
                         Ok(())
                     },
@@ -162,10 +183,22 @@ impl FilesBackend {
                 lease.remove()?;
                 Ok(count)
             };
-            tokio::select! {
-                biased;
-                Ok(()) = removed => (),
-                result = upload => return result.map(Some),
+            {
+                tokio::pin!(upload);
+                tokio::select! {
+                    biased;
+                    Ok(command) = command => {
+                        // RENAME may already be on the wire. Keep the checkpoint until
+                        // we know whether the server published the final file.
+                        if publishing.load(Ordering::Relaxed) {
+                            return upload.await.map(Some);
+                        }
+                        if matches!(command, UploadCommand::Pause) {
+                            return Ok(None);
+                        }
+                    },
+                    result = &mut upload => return result.map(Some),
+                }
             }
             // The upload future has dropped its channel. Remove the local record
             // while this task still holds its exclusive lease.

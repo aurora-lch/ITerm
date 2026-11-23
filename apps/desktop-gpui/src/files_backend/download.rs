@@ -1,15 +1,158 @@
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::PathBuf};
 
 use iterm_core::sftp;
-use tempfile::{NamedTempFile, TempPath};
+use tokio::{
+    fs::File,
+    io::AsyncWriteExt,
+    runtime::{Handle, RuntimeFlavor},
+    sync::watch,
+};
+use uuid::Uuid;
 
-use super::{FilesBackend, operation_error};
-use crate::i18n::tr_args;
+use super::{FilesBackend, PendingDownload, download_journal::DownloadLease, operation_error};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DownloadAttempt {
+    New(Uuid),
+    Resume { id: Uuid, strict: bool },
+}
+
+async fn journal_task<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| operation_error("files-download-journal-failed", error))?
+}
+
+// A cancelled Tokio file write can still be running on the blocking pool.
+// Keep the journal lease until that write finishes, including on tab close.
+struct DownloadWriter<'a> {
+    parts: Option<(DownloadLease, File)>,
+    backend: &'a FilesBackend,
+}
+
+impl Drop for DownloadWriter<'_> {
+    fn drop(&mut self) {
+        let Some((mut lease, file)) = self.parts.take() else {
+            return;
+        };
+        if !self.backend.is_open() {
+            lease.keep();
+        }
+        if let Err(mut file) = file.try_into_std() {
+            self.backend.runtime.spawn(async move {
+                let _ = file.flush().await;
+                drop(file);
+                drop(lease);
+            });
+        }
+    }
+}
 
 impl FilesBackend {
+    pub(crate) async fn pending_downloads(&self) -> Result<Vec<PendingDownload>, String> {
+        let journal = self.downloads.clone();
+        journal_task(move || journal.pending()).await
+    }
+
+    pub(crate) async fn discard_download(&self, id: Uuid) -> Result<Option<PathBuf>, String> {
+        let journal = self.downloads.clone();
+        journal_task(move || journal.discard(id)).await
+    }
+
+    pub(crate) async fn run_download(
+        &self,
+        attempt: DownloadAttempt,
+        remote: String,
+        name: String,
+        directory: PathBuf,
+        progress: impl FnMut(u64, Option<u64>) + Send,
+        mut paused: watch::Receiver<bool>,
+    ) -> Result<Option<(u64, PathBuf)>, String> {
+        let journal = self.downloads.clone();
+        let (lease, published) = journal_task(move || {
+            let mut lease = match attempt {
+                DownloadAttempt::New(id) => journal.create(id, remote, name, directory)?,
+                DownloadAttempt::Resume { id, .. } => journal.claim(id)?,
+            };
+            let published = lease.published()?;
+            Ok((lease, published))
+        })
+        .await?;
+        let checkpoint = lease.checkpoint();
+        if let Some(path) = published {
+            return Ok(Some((checkpoint.map_or(0, |cp| cp.completed), path)));
+        }
+        let remote = lease.remote().to_owned();
+        let file = File::from_std(lease.file()?);
+        let mut writer = DownloadWriter {
+            parts: Some((lease, file)),
+            backend: self,
+        };
+        let (lease, file) = writer.parts.as_mut().unwrap();
+        // Reconciliation, publication and cleanup are local. Once the server has
+        // acknowledged CLOSE, losing the connection must not mask a saved download.
+        let channel = tokio::select! {
+            biased;
+            Ok(_) = paused.wait_for(|stop| *stop) => {
+                lease.keep();
+                return Ok(None);
+            }
+            opened = self.while_connected(self.open_channel()) => opened?,
+        };
+        let connection = channel.connection_id().as_u64();
+        let start = match checkpoint {
+            Some(checkpoint) => sftp::DownloadStart::Resume {
+                checkpoint,
+                strict: matches!(attempt, DownloadAttempt::Resume { strict: true, .. })
+                    || lease.same_connection(connection),
+            },
+            None => sftp::DownloadStart::Create,
+        };
+        let outcome = self
+            .while_connected(async {
+                sftp::download_resumable(
+                    &channel,
+                    &remote,
+                    file,
+                    start,
+                    paused,
+                    progress,
+                    |checkpoint| {
+                        // A local journal can live on a slow volume. Hand the desktop's
+                        // Tokio worker to other SSH jobs while committing the checkpoint.
+                        let mut save = || lease.save(checkpoint, connection);
+                        let saved =
+                            if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+                                tokio::task::block_in_place(save)
+                            } else {
+                                save()
+                            };
+                        saved.map_err(|e| io::Error::other(e).into())
+                    },
+                )
+                .await
+                .map_err(|error| operation_error("files-download-failed", error))
+            })
+            .await;
+        // A failed READ can precede transport notification, even at offset zero.
+        if outcome.is_err() && lease.checkpoint().is_some() {
+            lease.keep();
+        }
+        match outcome? {
+            sftp::DownloadOutcome::Paused(_) => {
+                lease.keep();
+                Ok(None)
+            }
+            sftp::DownloadOutcome::Complete(bytes) => {
+                let (mut lease, file) = writer.parts.take().unwrap();
+                drop(file);
+                journal_task(move || lease.publish().map(|path| Some((bytes, path)))).await
+            }
+        }
+    }
+
     #[cfg(test)]
     pub async fn download(
         &self,
@@ -17,72 +160,34 @@ impl FilesBackend {
         directory: PathBuf,
     ) -> Result<(u64, PathBuf), String> {
         let name = remote.rsplit('/').next().unwrap_or_default().to_owned();
-        let (_control, paused) = tokio::sync::watch::channel(false);
+        let (_control, paused) = watch::channel(false);
         self.download_with_progress(remote, name, directory, |_, _| {}, paused)
             .await
     }
 
+    #[cfg(test)]
     pub async fn download_with_progress(
         &self,
         remote: String,
         name: String,
         directory: PathBuf,
         progress: impl FnMut(u64, Option<u64>) + Send,
-        paused: tokio::sync::watch::Receiver<bool>,
+        paused: watch::Receiver<bool>,
     ) -> Result<(u64, PathBuf), String> {
-        self.while_connected(async {
-            let name = portable_filename(&name);
-            let save_error = |error: io::Error| {
-                tr_args(
-                    "files-save-download-error",
-                    &[
-                        ("path", &directory.to_string_lossy()),
-                        ("error", &error.to_string()),
-                    ],
-                )
-            };
-            tokio::fs::create_dir_all(&directory)
-                .await
-                .map_err(save_error)?;
-            let (file, temporary) = NamedTempFile::new_in(&directory)
-                .map_err(save_error)?
-                .into_parts();
-            let channel = self.open_channel().await?;
-            let bytes = sftp::download_to_file_with_pause(
-                &channel,
-                remote,
-                tokio::fs::File::from_std(file),
-                progress,
-                paused,
-            )
-            .await
-            .map_err(|e| operation_error("files-download-failed", e))?;
-            let path = save_download(temporary, &directory, name).map_err(save_error)?;
-            Ok((bytes, path))
-        })
+        self.run_download(
+            DownloadAttempt::New(Uuid::new_v4()),
+            remote,
+            name,
+            directory,
+            progress,
+            paused,
+        )
         .await
+        .map(|result| result.expect("test did not request a pause"))
     }
 }
 
-// Publish only a completed download. The exclusive rename decides collisions
-// even when two windows download the same remote filename at the same time.
-fn save_download(mut temporary: TempPath, directory: &Path, name: &str) -> io::Result<PathBuf> {
-    let mut destination = directory.join(name);
-    let mut copy = 1u64;
-    loop {
-        match temporary.persist_noclobber(&destination) {
-            Ok(()) => return Ok(destination),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                temporary = error.path;
-                destination = directory.join(numbered_filename(name, copy));
-                copy += 1;
-            }
-            Err(error) => return Err(error.error),
-        }
-    }
-}
-
-fn numbered_filename(name: &str, copy: u64) -> String {
+pub(super) fn numbered_filename(name: &str, copy: u64) -> String {
     let dot = name.rfind('.').filter(|&dot| dot > 0).unwrap_or(name.len());
     let (stem, extension) = name.split_at(dot);
     let suffix = format!(" ({copy}){extension}");
@@ -94,7 +199,7 @@ fn numbered_filename(name: &str, copy: u64) -> String {
 }
 
 // Remote names must remain a single, portable local filename.
-fn portable_filename(name: &str) -> &str {
+pub(super) fn portable_filename(name: &str) -> &str {
     let stem = name
         .split('.')
         .next()

@@ -1,11 +1,16 @@
 //! Independent SFTP operations on the authenticated transport retained by a file tab.
 
 mod download;
+mod download_journal;
 mod operations;
 mod upload;
 mod upload_journal;
-pub(crate) use upload_journal::PendingUpload;
+pub(crate) use download::DownloadAttempt;
+use download_journal::DownloadJournal;
+pub(crate) use download_journal::PendingDownload;
+pub(crate) use upload::UploadCommand;
 use upload_journal::{Endpoint, UploadJournal};
+pub(crate) use upload_journal::{PendingUpload, UploadLease};
 
 use std::{fmt::Display, future::Future};
 
@@ -34,6 +39,7 @@ pub struct FilesBackend {
     pub closed: watch::Receiver<ConnectionState>,
     connection: SshConnection,
     uploads: UploadJournal,
+    downloads: DownloadJournal,
 }
 
 impl FilesBackend {
@@ -43,13 +49,15 @@ impl FilesBackend {
         username: String,
         connection: SshConnection,
     ) -> Result<Self, String> {
+        let endpoint = Endpoint {
+            host: host.clone(),
+            port,
+            username,
+            host_key: connection.server_fingerprint().to_owned(),
+        };
         let backend = Self {
-            uploads: UploadJournal::new(Endpoint {
-                host: host.clone(),
-                port,
-                username,
-                host_key: connection.server_fingerprint().to_owned(),
-            }),
+            uploads: UploadJournal::new(endpoint.clone()),
+            downloads: DownloadJournal::new(endpoint),
             host,
             runtime: Handle::current(),
             closed: connection.subscribe(),
@@ -324,6 +332,102 @@ pub(crate) mod transfer_tests {
     }
 
     #[tokio::test]
+    async fn disconnect_keeps_a_download_partial_in_its_original_directory() {
+        let server = TestServer::start(Behavior::Normal).await;
+        let content: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("/large".into(), content.clone());
+        let (_manager, files) = start(&server).await;
+        let destination = tempfile::tempdir().unwrap();
+        let (_control, paused) = tokio::sync::watch::channel(false);
+        let mut interrupted = false;
+        let result = files
+            .download_with_progress(
+                "/large".into(),
+                "large".into(),
+                destination.path().to_owned(),
+                |done, _| {
+                    if done >= 2 * 1024 * 1024 && !interrupted {
+                        interrupted = true;
+                        server.break_transport();
+                    }
+                },
+                paused,
+            )
+            .await;
+        assert!(interrupted && result.is_err());
+        assert!(!destination.path().join("large").exists());
+        let partials: Vec<_> = std::fs::read_dir(destination.path()).unwrap().collect();
+        assert_eq!(
+            partials.len(),
+            1,
+            "disconnect discarded the download partial"
+        );
+        assert!(partials[0].as_ref().unwrap().metadata().unwrap().len() > 0);
+        drop(files);
+        drop(_manager);
+
+        let (_new_session, reconnected) = start(&server).await;
+        let records = reconnected.pending_downloads().await.unwrap();
+        assert_eq!(records.len(), 1);
+        let job = &records[0];
+        assert!(!job.active && job.completed > 0);
+        assert_eq!(job.directory, destination.path());
+        let mut first_progress = None;
+        let (_control, paused) = tokio::sync::watch::channel(false);
+        let result = reconnected
+            .run_download(
+                super::DownloadAttempt::Resume {
+                    id: job.id,
+                    strict: false,
+                },
+                job.remote.clone(),
+                job.name.clone(),
+                job.directory.clone(),
+                |bytes, _| {
+                    first_progress.get_or_insert(bytes);
+                },
+                paused,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_progress, Some(job.completed));
+        assert_eq!(
+            result,
+            (content.len() as u64, destination.path().join("large"))
+        );
+        assert_eq!(std::fs::read(result.1).unwrap(), content);
+        assert!(reconnected.pending_downloads().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_before_the_first_read_can_be_resumed() {
+        let server = TestServer::start(Behavior::SilentRead).await;
+        let (_session, files) = start(&server).await;
+        let destination = tempfile::tempdir().unwrap();
+        let download = files.download("/hello.bin".into(), destination.path().to_owned());
+        tokio::pin!(download);
+        tokio::select! {
+            result = &mut download => panic!("download ended before disconnect: {result:?}"),
+            _ = server.read_started.notified() => server.break_transport(),
+        }
+        assert!(download.await.is_err());
+        let (_new_session, reconnected) = start(&server).await;
+        let jobs = reconnected.pending_downloads().await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].completed, jobs[0].total), (0, Some(8)));
+        assert_eq!(
+            reconnected.discard_download(jobs[0].id).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn cancelling_a_download_releases_its_channel_and_leaves_the_session_open() {
         timeout(DEADLINE, async {
             let mut server = TestServer::start(Behavior::SilentRead).await;
@@ -346,7 +450,48 @@ pub(crate) mod transfer_tests {
     }
 
     #[tokio::test]
-    async fn rejected_remote_close_leaves_no_local_file() {
+    async fn truncated_remote_download_never_publishes_a_numbered_copy() {
+        let server = TestServer::start(Behavior::Normal).await;
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("/archive".into(), vec![11; 512 * 1024]);
+        let (_session, files) = start(&server).await;
+        let disk = tempfile::tempdir().unwrap();
+        let original = disk.path().join("archive");
+        std::fs::write(&original, b"previous download").unwrap();
+        let (_control, paused) = tokio::sync::watch::channel(false);
+        let result = files
+            .download_with_progress(
+                "/archive".into(),
+                "archive".into(),
+                disk.path().to_owned(),
+                |done, _| {
+                    if done == 0 {
+                        server
+                            .files
+                            .lock()
+                            .unwrap()
+                            .get_mut("/archive")
+                            .unwrap()
+                            .truncate(43);
+                    }
+                },
+                paused,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"previous download");
+        assert!(!disk.path().join("archive (1)").exists());
+        for job in files.pending_downloads().await.unwrap() {
+            assert_eq!(files.discard_download(job.id).await.unwrap(), None);
+        }
+        assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_remote_close_keeps_the_partial_unpublished() {
         timeout(DEADLINE, async {
             let server = TestServer::start(Behavior::RejectClose).await;
             let (_session, files) = start(&server).await;
@@ -357,6 +502,11 @@ pub(crate) mod transfer_tests {
                     .await
                     .is_err()
             );
+            assert!(!disk.path().join("hello.bin").exists());
+            let jobs = files.pending_downloads().await.unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].completed, 8);
+            assert_eq!(files.discard_download(jobs[0].id).await.unwrap(), None);
             assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 0);
         })
         .await

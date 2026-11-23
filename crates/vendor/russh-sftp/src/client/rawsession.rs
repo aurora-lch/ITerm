@@ -1,4 +1,4 @@
-// ITerm patch: account for progress of earlier READs when timing pipelined file requests.
+// ITerm patch: account for queued file requests when timing pipelined transfers.
 use bytes::Bytes;
 use dashmap::DashMap as HashMap;
 use std::{
@@ -80,7 +80,7 @@ pub(crate) struct SessionInner {
 impl SessionInner {
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
         // A short read or seek may discard a prefetched request locally while
-        // its reply still takes time on the wire, ahead of another READ or CLOSE.
+        // its reply still takes time on the wire, ahead of another READ, FSTAT or CLOSE.
         if let Some(id) = id {
             if matches!(&packet, Packet::Data(_))
                 || matches!(&packet, Packet::Status(status) if status.status_code == StatusCode::Eof)
@@ -285,7 +285,7 @@ impl RawSftpSession {
 
     fn send(&self, id: Option<u32>, packet: Packet) -> SftpResult<Request> {
         let after_reads = match packet {
-            Packet::Read(_) | Packet::Close(_) => id,
+            Packet::Read(_) | Packet::Fstat(_) | Packet::Close(_) => id,
             _ => None,
         };
         self.send_bytes(
@@ -475,6 +475,9 @@ impl RawSftpSession {
         }
 
         let id = self.use_next_id();
+        // File polls WRITE acknowledgements in submission order. Start this
+        // request's deadline once it reaches the front, independently of later replies.
+        let duration = Duration::from_secs(self.timeout.load(Ordering::Relaxed));
         self.send_bytes(
             Some(id),
             Bytes::try_from(WriteRef {
@@ -483,7 +486,7 @@ impl RawSftpSession {
                 offset,
                 data,
             })?,
-            self.response_timer(None),
+            Box::pin(async move { runtime::timeout(duration, std::future::pending()).await }),
         )
     }
 

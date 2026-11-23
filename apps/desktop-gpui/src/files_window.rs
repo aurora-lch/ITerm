@@ -3,6 +3,9 @@ mod file_menu;
 mod transfer_progress;
 mod transfers;
 
+#[cfg(test)]
+pub(crate) use tests::transfer_tests::wait_for_transfer_signal;
+
 use transfers::{Transfer, Transfers};
 
 use std::path::PathBuf;
@@ -100,8 +103,12 @@ impl FilesWindow {
                 .wait_for(|state| *state != ConnectionState::Connected)
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.operation = None;
-                this.transfers.queued_uploads.clear();
+                // The transfer worker cancels its network I/O on disconnect. Let it finish
+                // reporting the outcome of local publication after a successful SFTP CLOSE.
+                if !matches!(this.operation, Some(Operation::Transfer(_))) {
+                    this.operation = None;
+                }
+                this.transfers.release_queue();
                 this.status = tr("files-disconnected");
                 cx.notify();
             });
@@ -133,7 +140,7 @@ impl FilesWindow {
     }
 
     fn ready(&self) -> bool {
-        self.connected() && self.operation.is_none()
+        self.connected() && self.operation.is_none() && self.transfers.saving_batches == 0
     }
 
     fn parent_directory(&self) -> Option<&str> {
@@ -215,8 +222,7 @@ impl FilesWindow {
             Some(Operation::Changing(_) | Operation::Transfer(_)) => Some(self.status.clone()),
             _ => self
                 .transfers
-                .queued_uploads
-                .front()
+                .next_queued()
                 .map(|upload| tr_args("files-task-upload", &[("name", &upload.name())])),
         }
     }
@@ -226,7 +232,7 @@ impl FilesWindow {
         // from starting a directory refresh after this tab has been closed.
         self.closing = true;
         self.operation = None;
-        self.transfers.queued_uploads.clear();
+        self.transfers.release_queue();
     }
 
     fn run<T: Send + 'static>(
@@ -369,12 +375,10 @@ impl FilesWindow {
                 return;
             }
         };
-        self.transfer(
-            Transfer::Download {
-                remote: entry.path.clone(),
-                name: entry.name.clone(),
-                directory,
-            },
+        self.check_for_saved_download(
+            entry.path.clone(),
+            entry.name.clone(),
+            directory,
             window,
             cx,
         );
@@ -888,7 +892,7 @@ mod tests {
     mod menu_tests;
     mod name_dialog_tests;
     mod row_motion_tests;
-    mod transfer_tests;
+    pub(super) mod transfer_tests;
 
     use std::time::{Duration, Instant};
 
@@ -1307,12 +1311,7 @@ mod tests {
         cx.update(|cx| crate::settings::set_test_download_directory(temp.path(), cx));
         click(handle, "/hello.bin", cx);
         click(handle, "files-download", cx);
-        cx.run_until_parked();
-        runtime.block_on(async {
-            tokio::time::timeout(DEADLINE, server.read_started.notified())
-                .await
-                .unwrap();
-        });
+        wait_for_transfer_signal(&server.read_started, &runtime, cx);
         cx.update(|cx| view.update(cx, |view, cx| view.set_tasks_visible(true, cx)));
         handle
             .update(cx, |_, window, cx| {

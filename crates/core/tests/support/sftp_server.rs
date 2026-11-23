@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -20,7 +20,8 @@ use russh::{
     server::{self, Auth, ChannelOpenHandle, Msg, Session},
 };
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
+    StatusCode, Version,
 };
 use tokio::{
     net::TcpListener,
@@ -41,22 +42,34 @@ pub enum Behavior {
     Silent,
     NoVersion,
     RejectWrite,
+    RejectOnePipelinedWrite,
+    RejectSmallWrite,
+    RejectUnalignedRepairWrite,
     RejectClose,
     MissingFileSize,
     AppendOnlyWrites,
     SilentRead,
     SlowRead,
+    SlowWrite,
+    LostFirstWriteReply,
     StallLastPrefetchedRead,
     DelayedOpen,
     ZeroWindow,
     DelayedFileOpen,
     BurstTerminal,
+    UnsupportedFstat,
+    MissingFstatReply,
+    OverstatedFileSize,
+    TraceReads,
 }
+
+type ReadTrace = Arc<Mutex<Vec<(u64, u32)>>>;
 
 type PtySizes = Arc<Mutex<BTreeMap<ChannelId, (u32, u32)>>>;
 
 pub struct TestServer {
     pub resizes: PtySizes,
+    pub reads: ReadTrace,
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub closed: mpsc::UnboundedReceiver<ChannelId>,
     pub open_started: Arc<Notify>,
@@ -119,7 +132,9 @@ impl TestServer {
         let allow_file_open = Arc::new(Notify::new());
         let password_attempts = Arc::new(AtomicUsize::new(0));
         let resizes = PtySizes::default();
+        let reads = ReadTrace::default();
         let handler = SshHandler {
+            reads: reads.clone(),
             resizes: resizes.clone(),
             password_attempts: password_attempts.clone(),
             root,
@@ -166,6 +181,7 @@ impl TestServer {
             }
         });
         Self {
+            reads,
             resizes,
             files,
             closed,
@@ -240,6 +256,7 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    reads: ReadTrace,
     resizes: PtySizes,
     password_attempts: Arc<AtomicUsize>,
     root: Option<PathBuf>,
@@ -260,6 +277,7 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            reads: self.reads.clone(),
             resizes: self.resizes.clone(),
             password_attempts: self.password_attempts.clone(),
             root: self.root.clone(),
@@ -372,6 +390,7 @@ impl server::Handler for SshHandler {
                         return Ok(());
                     }
                     let handler = Protocol {
+                        reads: self.reads.clone(),
                         files: self.files.clone(),
                         behavior: self.behavior,
                         handles: BTreeMap::new(),
@@ -460,6 +479,7 @@ struct OpenHandle {
 }
 
 struct Protocol {
+    reads: ReadTrace,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
     handles: BTreeMap<String, OpenHandle>,
@@ -507,6 +527,55 @@ impl russh_sftp::server::Handler for Protocol {
     type Error = StatusCode;
     fn unimplemented(&self) -> Self::Error {
         StatusCode::OpUnsupported
+    }
+
+    async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
+        let mut version = Version::new();
+        if matches!(self.behavior, Behavior::RejectSmallWrite) {
+            version
+                .extensions
+                .insert(russh_sftp::extensions::LIMITS.into(), "1".into());
+        }
+        Ok(version)
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        _: Vec<u8>,
+    ) -> Result<Packet, StatusCode> {
+        if matches!(self.behavior, Behavior::RejectSmallWrite)
+            && request == russh_sftp::extensions::LIMITS
+        {
+            // OpenSSH limits, in order: packet size, read size, write size, handles.
+            let data = [0u64, 0, 3000, 0]
+                .into_iter()
+                .flat_map(u64::to_be_bytes)
+                .collect();
+            return Ok(Packet::ExtendedReply(ExtendedReply { id, data }));
+        }
+        Err(StatusCode::OpUnsupported)
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        if !matches!(
+            self.behavior,
+            Behavior::RejectSmallWrite | Behavior::RejectUnalignedRepairWrite
+        ) {
+            return Err(StatusCode::OpUnsupported);
+        }
+        let handle = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
+        let size = attrs.size.ok_or(StatusCode::OpUnsupported)?;
+        let mut files = self.files.lock().unwrap();
+        let bytes = files.get_mut(&handle.path).ok_or(StatusCode::NoSuchFile)?;
+        bytes.truncate(usize::try_from(size).map_err(|_| StatusCode::Failure)?);
+        Ok(success(id))
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
@@ -582,9 +651,18 @@ impl russh_sftp::server::Handler for Protocol {
             .ok_or(StatusCode::Failure)?
             .path
             .clone();
+        if matches!(self.behavior, Behavior::UnsupportedFstat) {
+            return Err(StatusCode::OpUnsupported);
+        }
         let mut response = self.stat(id, path).await?;
+        if matches!(self.behavior, Behavior::MissingFstatReply) {
+            response.id = 0;
+        }
         if matches!(self.behavior, Behavior::MissingFileSize) {
             response.attrs.size = None;
+        }
+        if matches!(self.behavior, Behavior::OverstatedFileSize) {
+            response.attrs.size = response.attrs.size.map(|size| size + 1);
         }
         Ok(response)
     }
@@ -647,6 +725,9 @@ impl russh_sftp::server::Handler for Protocol {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if matches!(self.behavior, Behavior::TraceReads) {
+            self.reads.lock().unwrap().push((offset, len));
+        }
         if matches!(self.behavior, Behavior::SlowRead) {
             tokio::time::sleep(Duration::from_millis(125)).await;
         }
@@ -687,10 +768,31 @@ impl russh_sftp::server::Handler for Protocol {
         if matches!(self.behavior, Behavior::RejectWrite) {
             return Err(StatusCode::PermissionDenied);
         }
+        if matches!(
+            self.behavior,
+            Behavior::SlowWrite | Behavior::LostFirstWriteReply
+        ) {
+            tokio::time::sleep(Duration::from_millis(125)).await;
+        }
         let handle = self.handles.get(&handle).ok_or(StatusCode::Failure)?;
         let mut files = self.files.lock().unwrap();
         let contents = files.get_mut(&handle.path).ok_or(StatusCode::NoSuchFile)?;
         let offset = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
+        if matches!(self.behavior, Behavior::RejectUnalignedRepairWrite)
+            && self.next == 1
+            && offset == 5192 + 8192
+        {
+            return Err(StatusCode::Failure);
+        }
+        if matches!(self.behavior, Behavior::RejectSmallWrite) && self.next == 1 && offset == 3000 {
+            return Err(StatusCode::Failure);
+        }
+        if matches!(self.behavior, Behavior::RejectOnePipelinedWrite)
+            && offset == 2 * 1024 * 1024
+            && contents.len() == offset
+        {
+            return Err(StatusCode::Failure);
+        }
         if matches!(self.behavior, Behavior::AppendOnlyWrites) && offset != contents.len() {
             return Err(StatusCode::Failure);
         }
@@ -698,6 +800,10 @@ impl russh_sftp::server::Handler for Protocol {
             contents.resize(offset + data.len(), 0);
         }
         contents[offset..offset + data.len()].copy_from_slice(&data);
+        if matches!(self.behavior, Behavior::LostFirstWriteReply) && offset == 0 {
+            // Reply to an unknown ID so this WRITE stays unacknowledged while later replies arrive.
+            return Ok(success(0));
+        }
         Ok(success(id))
     }
 
