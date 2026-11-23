@@ -15,6 +15,11 @@ use crate::ssh::{ConnectionId, ConnectionLease, PendingChannel, SshError};
 mod download;
 use download::download_with_destination;
 
+mod download_checkpoint;
+pub use download_checkpoint::{
+    DownloadCheckpoint, DownloadOutcome, DownloadStart, download_resumable,
+};
+
 mod resumable;
 pub use resumable::{
     UploadStart, upload_resumable, verify_and_remove_partial,

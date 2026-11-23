@@ -60,12 +60,16 @@ pub enum Behavior {
     UnsupportedFstat,
     MissingFstatReply,
     OverstatedFileSize,
+    TraceReads,
 }
+
+type ReadTrace = Arc<Mutex<Vec<(u64, u32)>>>;
 
 type PtySizes = Arc<Mutex<BTreeMap<ChannelId, (u32, u32)>>>;
 
 pub struct TestServer {
     pub resizes: PtySizes,
+    pub reads: ReadTrace,
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub closed: mpsc::UnboundedReceiver<ChannelId>,
     pub open_started: Arc<Notify>,
@@ -128,7 +132,9 @@ impl TestServer {
         let allow_file_open = Arc::new(Notify::new());
         let password_attempts = Arc::new(AtomicUsize::new(0));
         let resizes = PtySizes::default();
+        let reads = ReadTrace::default();
         let handler = SshHandler {
+            reads: reads.clone(),
             resizes: resizes.clone(),
             password_attempts: password_attempts.clone(),
             root,
@@ -175,6 +181,7 @@ impl TestServer {
             }
         });
         Self {
+            reads,
             resizes,
             files,
             closed,
@@ -249,6 +256,7 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    reads: ReadTrace,
     resizes: PtySizes,
     password_attempts: Arc<AtomicUsize>,
     root: Option<PathBuf>,
@@ -269,6 +277,7 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            reads: self.reads.clone(),
             resizes: self.resizes.clone(),
             password_attempts: self.password_attempts.clone(),
             root: self.root.clone(),
@@ -381,6 +390,7 @@ impl server::Handler for SshHandler {
                         return Ok(());
                     }
                     let handler = Protocol {
+                        reads: self.reads.clone(),
                         files: self.files.clone(),
                         behavior: self.behavior,
                         handles: BTreeMap::new(),
@@ -469,6 +479,7 @@ struct OpenHandle {
 }
 
 struct Protocol {
+    reads: ReadTrace,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
     handles: BTreeMap<String, OpenHandle>,
@@ -714,6 +725,9 @@ impl russh_sftp::server::Handler for Protocol {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        if matches!(self.behavior, Behavior::TraceReads) {
+            self.reads.lock().unwrap().push((offset, len));
+        }
         if matches!(self.behavior, Behavior::SlowRead) {
             tokio::time::sleep(Duration::from_millis(125)).await;
         }

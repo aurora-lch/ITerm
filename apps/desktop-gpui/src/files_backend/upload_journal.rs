@@ -122,7 +122,7 @@ impl Record {
 
 // JSON encodes field boundaries unambiguously. Both keys contain only strings
 // and scalar values with infallible JSON representations.
-fn key(value: &impl Serialize) -> String {
+pub(super) fn key(value: &impl Serialize) -> String {
     let input = serde_json::to_vec(value).expect("serializable upload identity");
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(input) {
@@ -135,7 +135,7 @@ fn state_error(error: impl std::fmt::Display) -> String {
     operation_error("files-upload-journal-failed", error)
 }
 
-fn lock_options() -> OpenOptions {
+pub(super) fn lock_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(unix)]

@@ -25,20 +25,23 @@ fn drop_files(handle: AnyWindowHandle, paths: &[PathBuf], cx: &mut TestAppContex
 }
 
 fn wait_for_upload_open(server: &TestServer, runtime: &Runtime, cx: &mut TestAppContext) {
-    let until = Instant::now() + DEADLINE;
-    let first_open = server.file_open_started.notified();
-    tokio::pin!(first_open);
-    loop {
-        cx.run_until_parked();
-        if runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(2), first_open.as_mut())
+    wait_for_transfer_signal(&server.file_open_started, runtime, cx);
+}
+
+pub(crate) fn wait_for_transfer_signal(
+    signal: &tokio::sync::Notify,
+    runtime: &Runtime,
+    cx: &mut TestAppContext,
+) {
+    let notified = signal.notified();
+    tokio::pin!(notified);
+    wait_for_ui(runtime, cx, |_| {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(2), notified.as_mut())
                 .await
                 .is_ok()
-        }) {
-            break;
-        }
-        assert!(Instant::now() < until, "first upload never started");
-    }
+        })
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -391,10 +394,12 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn download_resumes_in_the_same_task_and_publishes_the_complete_file(cx: &mut TestAppContext) {
+fn paused_download_restores_on_a_new_connection_and_resumes_into_its_original_directory(
+    cx: &mut TestAppContext,
+) {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
-    let expected: Vec<u8> = (0..512 * 1024).map(|n| (n % 251) as u8).collect();
+    let (server, session, handle, view) = open(Behavior::SlowRead, &runtime, cx);
+    let expected: Vec<u8> = (0..256 * 1024).map(|n| (n % 251) as u8).collect();
     server
         .files
         .lock()
@@ -405,27 +410,254 @@ fn download_resumes_in_the_same_task_and_publishes_the_complete_file(cx: &mut Te
     click(handle, "/hello.bin", cx);
     click(handle, "files-download", cx);
     show_tasks(&view, cx);
-    runtime.block_on(async {
-        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-            .await
-            .unwrap();
+    wait_for_ui(&runtime, cx, |cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(("files-task-metrics", 0usize))
+                    .is_some_and(|el| {
+                        el.label()
+                            .is_some_and(|s| s.contains("/ 256.0 KiB") && !s.starts_with("0 B"))
+                    })
+            })
+            .unwrap()
     });
     click(handle, ("files-task-pause", 0usize), cx);
-    server.allow_file_open.notify_one();
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
-    let part = std::fs::read_dir(disk.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    assert_eq!(part.metadata().unwrap().len(), 0);
-    assert!(!disk.path().join("hello.bin").exists());
-    click(handle, ("files-task-resume", 0usize), cx);
     wait_for_directory("/", &view, &runtime, cx);
+    assert!(!disk.path().join("hello.bin").exists());
+    cx.update(|cx| view.update(cx, |view, _| view.cancel_pending()));
+    drop(session);
+
+    let (_session, backend) = runtime.block_on(start(&server));
+    let (reopened, new_view) = mount_panel(backend, cx);
+    wait_for_directory("/", &new_view, &runtime, cx);
+    // Re-selecting the remote file also discovers the saved job before the task page is opened.
+    click(reopened, "/hello.bin", cx);
+    click(reopened, "files-download", cx);
+    wait_for_ui(&runtime, cx, |cx| cx.pending_prompt().is_some());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    let different = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(different.path(), cx));
+    show_tasks(&new_view, cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        reopened
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(("files-task-resume-strict", 0usize))
+                    .is_some()
+            })
+            .unwrap()
+    });
+    click(reopened, ("files-task-resume-strict", 0usize), cx);
+    wait_for_directory("/", &new_view, &runtime, cx);
     assert_eq!(
         std::fs::read(disk.path().join("hello.bin")).unwrap(),
         expected
     );
+    assert_eq!(std::fs::read_dir(different.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_toolbar_download_can_save_another_copy_then_resume_the_original_through_a_directory_alias(
+    cx: &mut TestAppContext,
+) {
+    use crate::files_backend::DownloadAttempt;
+    use std::os::unix::fs::symlink;
+    use uuid::Uuid;
+
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let bytes = b"remote filename is reserved on Windows";
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/CON".into(), bytes.to_vec());
+    click(handle, "files-refresh", cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let folder = disk.path().join("Downloads");
+    let alias = disk.path().join("alias");
+    std::fs::create_dir(&folder).unwrap();
+    symlink(&folder, &alias).unwrap();
+    let backend = cx.update(|cx| view.read(cx).backend.clone());
+    let id = Uuid::new_v4();
+    let (_pause, paused) = tokio::sync::watch::channel(true);
+    assert!(
+        runtime
+            .block_on(backend.run_download(
+                DownloadAttempt::New(id),
+                "/CON".into(),
+                "CON".into(),
+                alias,
+                |_, _| {},
+                paused,
+            ))
+            .unwrap()
+            .is_none()
+    );
+
+    cx.update(|cx| crate::settings::set_test_download_directory(&folder, cx));
+    click(handle, "/CON", cx);
+    click(handle, "files-download", cx);
+    wait_for_ui(&runtime, cx, |cx| cx.pending_prompt().is_some());
+    cx.simulate_prompt_answer("Save another copy");
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(std::fs::read(folder.join("download")).unwrap(), bytes);
+    let jobs = runtime.block_on(backend.pending_downloads()).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, id);
+    click(handle, "files-download", cx);
+    wait_for_ui(&runtime, cx, |cx| cx.pending_prompt().is_some());
+    cx.simulate_prompt_answer("Resume");
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(std::fs::read(folder.join("download (1)")).unwrap(), bytes);
+    assert!(
+        runtime
+            .block_on(backend.pending_downloads())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[gpui_kit::test]
+fn downloading_again_after_a_source_change_keeps_the_failed_job_until_discarded(
+    cx: &mut TestAppContext,
+) {
+    use crate::files_backend::DownloadAttempt;
+    use uuid::Uuid;
+
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let backend = cx.update(|cx| view.read(cx).backend.clone());
+    let id = Uuid::new_v4();
+    let (pause, paused) = tokio::sync::watch::channel(false);
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/hello.bin".into(), vec![13; 128 * 1024]);
+    let stopped = runtime
+        .block_on(backend.run_download(
+            DownloadAttempt::New(id),
+            "/hello.bin".into(),
+            "hello.bin".into(),
+            disk.path().to_owned(),
+            move |done, _| {
+                if done > 0 {
+                    pause.send_replace(true);
+                }
+            },
+            paused,
+        ))
+        .unwrap();
+    assert!(stopped.is_none());
+    let replacement = b"replacement file";
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/hello.bin".into(), replacement.to_vec());
+    show_tasks(&view, cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("files-task-resume", 0usize)).is_some()
+            })
+            .unwrap()
+    });
+    click(handle, ("files-task-resume", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert!(!disk.path().join("hello.bin").exists());
+    click(handle, ("files-task-download-again", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(
+        std::fs::read(disk.path().join("hello.bin")).unwrap(),
+        replacement
+    );
+    let pending = runtime.block_on(backend.pending_downloads()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, id);
+    click(handle, ("files-task-discard", 0usize), cx);
+    cx.simulate_prompt_answer("Discard download");
+    wait_for_directory("/", &view, &runtime, cx);
+    assert!(
+        runtime
+            .block_on(backend.pending_downloads())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read(disk.path().join("hello.bin")).unwrap(),
+        replacement
+    );
+}
+
+#[gpui_kit::test]
+fn transport_loss_allows_an_acknowledged_transfers_local_publication_to_finish(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let part = disk.path().join("part");
+    let saved = disk.path().join("saved.bin");
+    std::fs::write(&part, b"acknowledged bytes").unwrap();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let destination = saved.clone();
+    let publication = runtime.spawn(async move {
+        gate.await.unwrap();
+        std::fs::rename(part, destination).map_err(|e| e.to_string())
+    });
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.run(
+                    publication,
+                    Operation::Transfer,
+                    |_, _, _, _| {},
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    server.break_transport();
+    wait_for_ui(&runtime, cx, |cx| {
+        cx.update(|cx| view.read(cx).status == tr("files-disconnected"))
+    });
+    assert!(
+        release.send(()).is_ok(),
+        "disconnect aborted local publication"
+    );
+    wait_for_ui(&runtime, cx, |_| saved.exists());
+    assert_eq!(std::fs::read(saved).unwrap(), b"acknowledged bytes");
+}
+
+fn wait_for_ui(
+    runtime: &Runtime,
+    cx: &mut TestAppContext,
+    mut predicate: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let until = Instant::now() + DEADLINE;
+    loop {
+        cx.run_until_parked();
+        if predicate(cx) {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "transfer UI did not reach the expected state"
+        );
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
 }
 
 #[gpui_kit::test]

@@ -22,18 +22,7 @@ pub(super) async fn download_with_destination(
     transfer(session, async {
         let mut source = session.open(remote_path).await?;
         let copied = async {
-            let original = match source.metadata().await {
-                Ok(attributes) => attributes,
-                Err(SftpError::Status(status))
-                    if matches!(
-                        status.status_code,
-                        StatusCode::OpUnsupported | StatusCode::PermissionDenied
-                    ) =>
-                {
-                    FileAttributes::empty()
-                }
-                Err(error) => return Err(io::Error::from(error)),
-            };
+            let original = initial_attributes(&source).await?;
             let total = original.size;
             let mut reader = DownloadReader {
                 source: &mut source,
@@ -74,6 +63,21 @@ pub(super) async fn download_with_destination(
         Ok(bytes)
     })
     .await
+}
+
+pub(super) async fn initial_attributes(source: &fs::File) -> io::Result<FileAttributes> {
+    match source.metadata().await {
+        Ok(attributes) => Ok(attributes),
+        Err(SftpError::Status(status))
+            if matches!(
+                status.status_code,
+                StatusCode::OpUnsupported | StatusCode::PermissionDenied
+            ) =>
+        {
+            Ok(FileAttributes::empty())
+        }
+        Err(error) => Err(io::Error::from(error)),
+    }
 }
 
 struct DownloadReader<'a> {
@@ -169,7 +173,7 @@ async fn read_chunk(
     Ok(count)
 }
 
-async fn verify_prefix(
+pub(super) async fn verify_prefix(
     source: &mut fs::File,
     buffer: &mut [u8],
     mut remaining: u64,
@@ -192,7 +196,7 @@ fn controller_closed(_: watch::error::RecvError) -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "download controller closed")
 }
 
-async fn check_metadata(source: &fs::File, original: &FileAttributes) -> io::Result<()> {
+pub(super) async fn check_metadata(source: &fs::File, original: &FileAttributes) -> io::Result<()> {
     if original.size.is_some() || original.mtime.is_some() {
         let current = source.metadata().await?;
         if (original.size.is_some() && original.size != current.size)
@@ -204,7 +208,7 @@ async fn check_metadata(source: &fs::File, original: &FileAttributes) -> io::Res
     Ok(())
 }
 
-fn source_changed() -> io::Error {
+pub(super) fn source_changed() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "download source changed during transfer",

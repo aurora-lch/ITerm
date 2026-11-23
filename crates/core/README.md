@@ -376,6 +376,16 @@ partial) to match.
 Both this helper and
 `download_to_file_with_progress` accept byte-progress callbacks.
 
+For a download that must survive reconnects, pass an exclusively owned local
+partial to `download_resumable`. Persist each `DownloadCheckpoint` together
+with the endpoint, remote path and partial identity. A new SSH connection can
+continue the same job with `DownloadStart::Resume`. The checkpoint callback
+receives synced bytes. The progress callback can include newer buffered writes.
+Only `DownloadOutcome::Complete` is ready for publication. Strict resume
+rechecks the full remote prefix. Fast resume checks up to 128 KiB when the
+size and modification time match, and falls back to full verification when
+either attribute is unavailable.
+
 Local files use Tokio's normal filesystem access. Browsing local files or
 uploading/downloading them does **not** require a local SFTP server.
 

@@ -542,12 +542,7 @@ fn window_close_checks_background_transfers(cx: &mut TestAppContext) {
         app.add(Area::Files, name, &server, cx);
         app.click_when_visible("/hello.bin", cx);
         app.click_when_visible("files-download", cx);
-        cx.run_until_parked();
-        app.runtime.block_on(async {
-            tokio::time::timeout(DEADLINE, server.read_started.notified())
-                .await
-                .unwrap();
-        });
+        crate::files_window::wait_for_transfer_signal(&server.read_started, &app.runtime, cx);
     }
     app.click_when_visible("ssh-view", cx);
     app.press("cmd-w", cx);
