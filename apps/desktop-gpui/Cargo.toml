@@ -22,6 +22,7 @@ gpui-kit = "=0.10.0"
 gpui-pre-platform = { version = "=0.3.12", default-features = false, features = ["test-support"] }
 image = { version = "0.25", default-features = false }
 iterm-core = { package = "core", path = "../../crates/core" }
+local-terminal = { path = "../../crates/local-terminal" }
 terminal-alacritty = { path = "../../crates/terminal-alacritty" }
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

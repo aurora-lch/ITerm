@@ -38,7 +38,14 @@ use crate::{
 
 actions!(
     desktop,
-    [Quit, CloseWindow, NewConnection, CheckForUpdates, ReportBug]
+    [
+        Quit,
+        CloseWindow,
+        NewConnection,
+        NewLocalTerminal,
+        CheckForUpdates,
+        ReportBug
+    ]
 );
 
 pub(crate) fn init_app(cx: &mut App) {
@@ -95,6 +102,7 @@ pub(crate) fn init_app(cx: &mut App) {
             name: "ITerm".into(),
             disabled: false,
             items: vec![
+                MenuItem::action(tr("local-terminal-new"), NewLocalTerminal),
                 MenuItem::action(tr("menu-new"), NewConnection),
                 MenuItem::action(tr("menu-close"), CloseWindow),
                 MenuItem::separator(),
@@ -378,44 +386,7 @@ impl Desktop {
         };
         let setup = match origin.area() {
             Area::Terminal => {
-                let term = cx.new(|cx| {
-                    TerminalView::new_shared(self.runtime.clone(), self.manager.clone(), cx)
-                });
-                let sub = cx.subscribe_in(&term, window, move |desktop, _, notice, window, cx| {
-                    match notice {
-                        Notice::ConfirmHostKey(prompt) => {
-                            desktop.prompt_key(id, prompt.clone(), cx)
-                        }
-                        Notice::Connected => {
-                            if let Some(Pending {
-                                origin,
-                                name,
-                                setup: Setup::Terminal(term, sub),
-                            }) = desktop.pending.remove(&id)
-                            {
-                                desktop.ready(
-                                    origin,
-                                    SessionTab {
-                                        id,
-                                        name,
-                                        view: TabView::Terminal(term),
-                                        _subscription: sub,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
-                        Notice::Failed(error) => desktop.failed(id, error.clone(), cx),
-                        Notice::Ended => {
-                            desktop.failed(id, tr("session-ended"), cx);
-                            cx.notify();
-                        }
-                        Notice::ShellExited => desktop.remove(Area::Terminal, id, window, cx),
-                        Notice::TitleChanged => desktop.update_title(window, cx),
-                    }
-                    cx.notify();
-                });
+                let (term, sub) = self.terminal_setup(id, window, cx);
                 term.update(cx, |term, cx| term.connect(request, window, cx));
                 Setup::Terminal(term, sub)
             }
@@ -467,6 +438,74 @@ impl Desktop {
                 setup,
             },
         );
+    }
+
+    fn terminal_setup(
+        &self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TerminalView>, Subscription) {
+        let term =
+            cx.new(|cx| TerminalView::new_shared(self.runtime.clone(), self.manager.clone(), cx));
+        let sub = cx.subscribe_in(&term, window, move |desktop, _, notice, window, cx| {
+            match notice {
+                Notice::ConfirmHostKey(prompt) => desktop.prompt_key(id, prompt.clone(), cx),
+                Notice::Connected => {
+                    if let Some(Pending {
+                        origin,
+                        name,
+                        setup: Setup::Terminal(term, sub),
+                    }) = desktop.pending.remove(&id)
+                    {
+                        desktop.ready(
+                            origin,
+                            SessionTab {
+                                id,
+                                name,
+                                view: TabView::Terminal(term),
+                                _subscription: sub,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Notice::Failed(error) => desktop.failed(id, error.clone(), cx),
+                Notice::Ended => {
+                    desktop.failed(id, tr("session-ended"), cx);
+                    cx.notify();
+                }
+                Notice::ShellExited => desktop.remove(Area::Terminal, id, window, cx),
+                Notice::TitleChanged => desktop.update_title(window, cx),
+            }
+            cx.notify();
+        });
+        (term, sub)
+    }
+
+    fn open_local_terminal(&mut self, pane: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.cancel_drag(window, cx);
+        self.area = Some(Area::Terminal);
+        self.showing_transfers = false;
+        let id = self.next_id;
+        self.next_id += 1;
+        let (term, sub) = self.terminal_setup(id, window, cx);
+        term.update(cx, |term, cx| term.open_local(window, cx));
+        let tab = SessionTab {
+            id,
+            name: tr("local-terminal-title"),
+            view: TabView::Terminal(term),
+            _subscription: sub,
+        };
+        self.groups[Area::Terminal as usize].active_pane = pane;
+        self.add_tab(Area::Terminal, pane, tab, true, cx);
+        self.focus_active(window, cx);
+        self.update_title(window, cx);
+        cx.notify();
     }
 
     fn prompt_key(&mut self, id: u64, prompt: HostKeyConfirmation, cx: &mut Context<Self>) {
@@ -523,13 +562,12 @@ impl Desktop {
     fn ready(
         &mut self,
         origin: Origin,
-        mut tab: SessionTab,
+        tab: SessionTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let area = origin.area();
         let group = &mut self.groups[area as usize];
-        group.split.end_resize(cx);
         let pane = match origin {
             Origin::Dialog => {
                 let pane = self
@@ -545,12 +583,28 @@ impl Desktop {
             }
             Origin::Picker(_, pane) => pane,
         };
-        let id = tab.id;
+        self.add_tab(area, pane, tab, origin == Origin::Dialog, cx);
+        let is_active_pane = self.groups[area as usize].active_pane == pane;
+        if is_active_pane && self.area == Some(area) && origin != Origin::Dialog {
+            self.focus_active(window, cx);
+        }
+        self.update_title(window, cx);
+        cx.notify();
+    }
+
+    fn add_tab(
+        &mut self,
+        area: Area,
+        pane: u64,
+        mut tab: SessionTab,
+        preserve_picker: bool,
+        cx: &mut Context<Self>,
+    ) {
         let group = &mut self.groups[area as usize];
-        group.split.add(id, pane);
-        let is_active_pane = pane == group.active_pane;
+        group.split.end_resize(cx);
+        group.split.add(tab.id, pane);
         // A menu connection can complete while the pane's picker is awaiting credentials.
-        if origin == Origin::Dialog
+        if preserve_picker
             && let Some(slot) = group.pickers.get_mut(&pane)
             && slot.view.read(cx).has_selection()
         {
@@ -567,11 +621,6 @@ impl Desktop {
             panel.update(cx, |panel, cx| panel.set_tasks_visible(true, cx));
         }
         group.tabs.push(tab);
-        if is_active_pane && self.area == Some(area) && origin != Origin::Dialog {
-            self.focus_active(window, cx);
-        }
-        self.update_title(window, cx);
-        cx.notify();
     }
 
     fn cancel(&mut self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {

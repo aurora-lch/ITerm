@@ -31,10 +31,10 @@ jobs:
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: Test core and terminal adapter
-        run: cargo +stable test --locked -p core -p terminal-alacritty
+        run: cargo +stable test --locked -p core -p terminal-alacritty -p local-terminal
       - name: Lint core and terminal adapter
-        run: cargo +stable clippy --locked -p core -p terminal-alacritty --all-targets -- -D warnings
+        run: cargo +stable clippy --locked -p core -p terminal-alacritty -p local-terminal --all-targets -- -D warnings
       - name: Build documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo +stable doc --locked -p core -p terminal-alacritty --no-deps
+        run: cargo +stable doc --locked -p core -p terminal-alacritty -p local-terminal --no-deps

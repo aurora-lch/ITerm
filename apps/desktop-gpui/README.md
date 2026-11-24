@@ -1,9 +1,9 @@
-# ITerm · SSH terminal
+# ITerm · Local and SSH terminal
 
-A native desktop SSH and SFTP client built with GPUI Kit 0.10.0. At startup,
+A native desktop terminal and SFTP client built with GPUI Kit 0.10.0. At startup,
 **Saved connections** lists local profiles. Select a profile to open a terminal,
 or switch to **SFTP Files** and select a profile to browse files. Each area
-supports multiple tabs. The Alacritty adapter parses remote terminal output.
+supports multiple tabs. The Alacritty adapter parses local and remote terminal output.
 
 ## Run on macOS
 
@@ -50,9 +50,18 @@ the client uses English. Restart the app after changing your language preference
 Translations for the connection dialog, terminal controls, and SFTP files panel
 are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH message, add its ID to the check in `tests/localization.rs`.
 
+## Open a local terminal
+
+Choose **New local terminal** in a terminal pane or from the ITerm menu. Each tab
+starts an independent interactive shell in your home directory. On macOS, ITerm
+uses `$SHELL`, then the shell configured for your account, with `/bin/sh` as
+the fallback. On Windows it uses ConPTY (Windows 10 version 1809 or later)
+and starts Windows PowerShell, falling back to `%ComSpec%` (usually Command
+Prompt). Type `exit` to close the shell and its tab.
+
 ## Remote files
 
-Use the sidebar to switch between **SSH Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. The **New tab** button in either area opens its saved connection list. Select a profile and, if prompted, enter its password. The new tab opens when the shell or SFTP subsystem is ready. Tabs with matching SSH settings and credentials share a transport. Each file tab keeps its own directory, selection and operations while you switch tabs or use the terminal.
+Use the sidebar to switch between **Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. The **New tab** button in either area opens its saved connection list. Select a profile and, if prompted, enter its password. The new tab opens when the shell or SFTP subsystem is ready. Tabs with matching SSH settings and credentials share a transport. Each file tab keeps its own directory, selection and operations while you switch tabs or use the terminal.
 
 Single-click an entry to select it, or move the selection with the Up and Down arrow keys. With a folder selected, press ⌘↓ on macOS or Enter on Windows to open it. Double-click a folder to open it or double-click `..` to go up one level. The **Up** button also opens the parent. To jump to a directory, enter an absolute or relative path and press Enter. The path field follows the displayed directory. A spinner marks a pending directory request. Refresh keeps the current rows visible and restores the selection if the same remote entry still exists. Long listings use a virtualized list with a draggable scrollbar. Each row shows the name, file size when applicable, local modification time and symbolic permissions (for example, `drwxr-xr-x`). Hover over a truncated name to see it in full.
 
@@ -116,7 +125,7 @@ browser. **Report a Bug…** opens a new GitHub issue for you to fill in.
 ## Interaction
 
 - Type directly into the terminal. Unicode text and native IME commits are
-  distinct from control keys, and input is sent only to the remote shell.
+  distinct from control keys, and input goes to the focused shell.
 - Enter, Tab, Backspace, Escape, arrows, Home/End, Insert/Delete, Page Up/Down,
   F1–F12 and Ctrl combinations (including Ctrl-C, Ctrl-D and Ctrl-L) are encoded
   for the terminal. Arrow keys honor application-cursor mode.

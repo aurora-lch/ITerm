@@ -1,5 +1,7 @@
 //! UI-owned, bounded bridge to the application-owned Tokio runtime.
 
+mod local;
+
 use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
@@ -15,6 +17,11 @@ use tokio::{runtime::Handle, task::JoinHandle};
 use crate::i18n::tr;
 use crate::terminal_output::{OUTPUT_CHUNK_SIZE, SharedTerminal, TerminalOutput};
 use crate::{connection::ConnectRequest, files_backend::FilesBackend};
+
+pub enum TerminalTarget {
+    Local,
+    Ssh(SessionManager, ConnectRequest),
+}
 
 pub enum Command {
     Write(Vec<u8>),
@@ -88,10 +95,20 @@ impl Session {
         Self::start_shared(runtime, SessionManager::new(), request, size, model)
     }
 
+    #[cfg(test)]
     pub fn start_shared(
         runtime: &Handle,
         manager: SessionManager,
         request: ConnectRequest,
+        size: TerminalSize,
+        model: SharedTerminal,
+    ) -> Self {
+        Self::open(runtime, TerminalTarget::Ssh(manager, request), size, model)
+    }
+
+    pub fn open(
+        runtime: &Handle,
+        target: TerminalTarget,
         size: TerminalSize,
         model: SharedTerminal,
     ) -> Self {
@@ -101,15 +118,13 @@ impl Session {
         let output = TerminalOutput::new(model, redraw_tx);
         let reply_tx = commands.clone();
         let task = runtime.spawn(async move {
-            let result = run(
-                &manager,
-                request,
-                size,
-                (command_rx, reply_tx),
-                &event_tx,
-                output,
-            )
-            .await;
+            let queues = (command_rx, reply_tx);
+            let result = match target {
+                TerminalTarget::Local => local::run(size, queues, &event_tx, output).await,
+                TerminalTarget::Ssh(manager, request) => {
+                    run(&manager, request, size, queues, &event_tx, output).await
+                }
+            };
             if let Err(error) = result {
                 let _ = event_tx.send(SessionEvent::Failed(error)).await;
             }
@@ -139,6 +154,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.task.abort();
+        self.commands.close();
         self.events.close();
     }
 }
@@ -251,75 +267,16 @@ async fn run(
 }
 
 async fn pump(
-    mut terminal: iterm_core::ssh::TerminalSession,
+    terminal: iterm_core::ssh::TerminalSession,
     commands: Receiver<Command>,
     replies: Sender<Command>,
     events: &Sender<SessionEvent>,
-    mut output: TerminalOutput,
+    output: TerminalOutput,
 ) -> Result<(), String> {
     let writer = terminal.writer();
     // Drain output while writes wait for SSH flow control, so neither side can
     // deadlock the other. Only this writer loop submits input and resize.
-    let read = async {
-        let result = async {
-            let mut budget = 0;
-            let mut packets = 0;
-            loop {
-                let deadline = output.deadline();
-                let event = tokio::select! {
-                    event = terminal.next_event() => event.map_err(|error| ssh_failure(error.kind(), &error.to_string()))?,
-                    _ = async {
-                        match deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        queue_replies(&replies, output.expire(std::time::Instant::now())).await;
-                        continue;
-                    }
-                };
-                let Some(event) = event else { break };
-                match event {
-                    TerminalEvent::Data(bytes)
-                    | TerminalEvent::ExtendedData { data: bytes, .. } => {
-                        for chunk in bytes.chunks(OUTPUT_CHUNK_SIZE) {
-                            queue_replies(&replies, output.feed_chunk(chunk)).await;
-                            budget += chunk.len();
-                            if budget >= OUTPUT_CHUNK_SIZE {
-                                budget = 0;
-                                tokio::task::yield_now().await;
-                            }
-                        }
-                    }
-                    event => {
-                        let closed = matches!(event, TerminalEvent::Closed);
-                        events.try_send(SessionEvent::Terminal(event)).map_err(
-                            |error| match error {
-                                async_channel::TrySendError::Closed(_) => tr("session-window-closed"),
-                                async_channel::TrySendError::Full(_) => {
-                                    tr("session-lifecycle-overflow")
-                                }
-                            },
-                        )?;
-                        if closed {
-                            break;
-                        }
-                    }
-                }
-                // Bound work for tiny/empty packets and non-data events too.
-                packets += 1;
-                if packets >= 64 {
-                    packets = 0;
-                    tokio::task::yield_now().await;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        // Preserve buffered synchronized-frame output even on EOF or failure.
-        queue_replies(&replies, output.finish()).await;
-        result
-    };
+    let read = pump_output(TerminalReader::Ssh(terminal), &replies, events, output);
     let write = async {
         while let Ok(command) = commands.recv().await {
             match command {
@@ -345,6 +302,88 @@ async fn pump(
             }
         }
     }
+}
+
+enum TerminalReader {
+    Ssh(iterm_core::ssh::TerminalSession),
+    Local(Receiver<Result<TerminalEvent, String>>),
+}
+
+impl TerminalReader {
+    async fn next_event(&mut self) -> Result<Option<TerminalEvent>, String> {
+        match self {
+            Self::Ssh(terminal) => terminal
+                .next_event()
+                .await
+                .map_err(|error| ssh_failure(error.kind(), &error.to_string())),
+            Self::Local(packets) => packets.recv().await.map_err(local::failure)?.map(Some),
+        }
+    }
+}
+
+async fn pump_output(
+    mut reader: TerminalReader,
+    replies: &Sender<Command>,
+    events: &Sender<SessionEvent>,
+    mut output: TerminalOutput,
+) -> Result<(), String> {
+    let result = async {
+        let mut budget = 0;
+        let mut packets = 0;
+        loop {
+            let deadline = output.deadline();
+            let event = tokio::select! {
+                event = reader.next_event() => event?,
+                _ = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    queue_replies(replies, output.expire(std::time::Instant::now())).await;
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
+            match event {
+                TerminalEvent::Data(bytes) | TerminalEvent::ExtendedData { data: bytes, .. } => {
+                    for chunk in bytes.chunks(OUTPUT_CHUNK_SIZE) {
+                        queue_replies(replies, output.feed_chunk(chunk)).await;
+                        budget += chunk.len();
+                        if budget >= OUTPUT_CHUNK_SIZE {
+                            budget = 0;
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+                event => {
+                    let closed = matches!(event, TerminalEvent::Closed);
+                    events.try_send(SessionEvent::Terminal(event)).map_err(
+                        |error| match error {
+                            async_channel::TrySendError::Closed(_) => tr("session-window-closed"),
+                            async_channel::TrySendError::Full(_) => {
+                                tr("session-lifecycle-overflow")
+                            }
+                        },
+                    )?;
+                    if closed {
+                        break;
+                    }
+                }
+            }
+            // Bound work for tiny/empty packets and non-data events too.
+            packets += 1;
+            if packets >= 64 {
+                packets = 0;
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    // Preserve buffered synchronized-frame output even on EOF or failure.
+    queue_replies(replies, output.finish()).await;
+    result
 }
 
 async fn queue_replies(commands: &Sender<Command>, mut replies: Vec<Vec<u8>>) {

@@ -44,3 +44,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Windows debug executable
         run: cargo +stable build --locked -p desktop-gpui
+      - name: Exercise the local shell through ConPTY
+        run: cargo +stable test --locked -p local-terminal
