@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::test::TestQueryExt;
 
 fn show_tasks(view: &Entity<FilesWindow>, cx: &mut TestAppContext) {
     cx.update(|cx| view.update(cx, |view, cx| view.set_tasks_visible(true, cx)));
@@ -726,4 +727,56 @@ fn removing_a_running_upload_also_removes_its_recovery_record(cx: &mut TestAppCo
     );
     assert!(!server.files.lock().unwrap().contains_key("/remove.bin"));
     assert_eq!(std::fs::read(source).unwrap(), b"keep source");
+}
+
+#[gpui_kit::test]
+fn completed_upload_and_download_records_can_be_removed_offline_without_deleting_files(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("sample.txt");
+    std::fs::write(&source, b"keep both copies").unwrap();
+    click(handle, "files-upload", cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    wait_for_directory("/", &view, &runtime, cx);
+    let downloads = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(downloads.path(), cx));
+    click(handle, "/sample.txt", cx);
+    click(handle, "files-download", cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    show_tasks(&view, cx);
+    server.break_transport();
+    wait_for_ui(&runtime, cx, |cx| {
+        cx.update(|cx| !view.read(cx).connected())
+    });
+    click(handle, ("files-task-remove", 0usize), cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find_by_label("Download · sample.txt · Completed")
+                    .visible()
+            );
+            assert!(window.try_find(("files-task", 1usize)).is_none());
+        })
+        .unwrap();
+    click(handle, ("files-task-remove", 0usize), cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("files-task", 0usize)).is_none());
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(source).unwrap(), b"keep both copies");
+    assert_eq!(
+        std::fs::read(downloads.path().join("sample.txt")).unwrap(),
+        b"keep both copies"
+    );
+    assert_eq!(
+        server.files.lock().unwrap()["/sample.txt"],
+        b"keep both copies"
+    );
 }

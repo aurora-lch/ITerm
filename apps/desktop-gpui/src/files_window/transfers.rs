@@ -8,6 +8,7 @@ mod downloads;
 mod view;
 use gpui_kit::{ExternalPaths, WeakEntity};
 use uuid::Uuid;
+pub(crate) use view::TransferList;
 
 use super::{transfer_progress::TransferProgress, *};
 use crate::files_backend::{
@@ -61,6 +62,7 @@ enum TransferState {
 }
 
 struct TransferTask {
+    id: Uuid,
     transfer: Transfer,
     state: TransferState,
     progress: Arc<Mutex<TransferProgress>>,
@@ -77,6 +79,7 @@ struct Reservation {
 impl TransferTask {
     fn new(transfer: Transfer, state: TransferState) -> Self {
         Self {
+            id: Uuid::new_v4(),
             transfer,
             state,
             progress: Arc::new(Mutex::new(TransferProgress::default())),
@@ -215,6 +218,7 @@ impl Transfers {
             let mut progress = TransferProgress::default();
             progress.report(record.completed, Some(record.total), Instant::now());
             self.rows.push(TransferTask {
+                id: record.id,
                 transfer,
                 state: TransferState::Paused,
                 progress: Arc::new(Mutex::new(progress)),

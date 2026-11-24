@@ -172,8 +172,17 @@ fn request(server: &TestServer) -> ConnectRequest {
 }
 
 #[gpui_kit::test]
-fn transfer_tasks_share_the_selected_sftp_tab(cx: &mut TestAppContext) {
+fn transfers_have_no_session_tabs_and_preserve_the_selected_sftp_session(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
+    app.click_when_visible("transfer-tasks", cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("files-transfers").visible());
+            assert!(window.try_find("connection-picker").is_none());
+            assert!(window.try_find("new-tab").is_none());
+        })
+        .unwrap();
     let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
     let file = app.add(Area::Files, "work", &server, cx);
     for (button, content) in [
@@ -186,6 +195,10 @@ fn transfer_tasks_share_the_selected_sftp_tab(cx: &mut TestAppContext) {
                 window.render_frame(cx);
                 assert_eq!(window.find(button).checked(), Some(true));
                 assert!(window.try_find(content).is_some());
+                assert_eq!(
+                    window.try_find("new-tab").is_some(),
+                    button == "remote-files"
+                );
                 assert_eq!(
                     app.desktop.read(cx).groups[Area::Files as usize].selected(),
                     Some(file)
@@ -241,31 +254,35 @@ fn external_file_drops_upload_to_the_tab_under_the_pointer(cx: &mut TestAppConte
             drop_files(&["one.txt", "inside.bin", "two.txt"], tab, window, cx);
         })
         .unwrap();
+    app.wait_for(cx, "uploads on both SFTP connections", |desktop, cx| {
+        desktop.groups[Area::Files as usize].tabs.iter().all(|tab| matches!(&tab.view, TabView::Files(panel) if panel.read(cx).busy_operation().is_none()))
+            && target.files.lock().unwrap().contains_key("/nested/two.txt")
+            && selected.files.lock().unwrap().contains_key("/list.txt")
+    });
     app.click_when_visible("transfer-tasks", cx);
     app.window
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            let tab = window
-                .within(("session-tabs", 0usize))
-                .find_by_label("target")
-                .bounds()
-                .center();
-            drop_files(&["three.txt"], tab, window, cx);
+            assert!(window.find_by_label("target").visible());
+            assert!(window.find_by_label("selected").visible());
+            assert!(window.try_find("new-tab").is_none());
+            assert!(
+                window
+                    .find_by_label("Upload · two.txt · Completed")
+                    .visible()
+            );
+            assert!(
+                window
+                    .find_by_label("Upload · list.txt · Completed")
+                    .visible()
+            );
         })
         .unwrap();
-    app.wait_for(cx, "uploads on both SFTP connections", |_, _| {
-        target
-            .files
-            .lock()
-            .unwrap()
-            .contains_key("/nested/three.txt")
-            && selected.files.lock().unwrap().contains_key("/list.txt")
-    });
     let files = target.files.lock().unwrap();
     assert_eq!(files["/nested/one.txt"], b"one.txt");
     assert_eq!(files["/nested/inside.bin"], b"inside");
     assert_eq!(files["/nested/two.txt"], b"two.txt");
-    assert_eq!(files["/nested/three.txt"], b"three.txt");
+
     assert!(!files.contains_key("/nested/list.txt"));
     drop(files);
     let files = selected.files.lock().unwrap();
