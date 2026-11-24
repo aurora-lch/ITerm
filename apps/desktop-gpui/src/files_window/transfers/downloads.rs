@@ -169,15 +169,15 @@ impl FilesWindow {
         );
     }
 
-    pub(super) fn pause_download(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pause_download(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if self.connected()
-            && let Some(ActiveControl::Download(signal)) = &self.transfers.control
+            && let Some(download) = self.transfers.downloads.get(&id)
             && let Some(row) = self
                 .transfers
                 .rows
                 .iter_mut()
-                .find(|row| !row.transfer.is_upload() && row.state == TransferState::Running)
-            && signal.send(true).is_ok()
+                .find(|row| row.checkpoint == Some(id) && row.state == TransferState::Running)
+            && download.pause.send(true).is_ok()
         {
             row.state = TransferState::Pausing;
             cx.notify();

@@ -394,6 +394,45 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn concurrent_toolbar_downloads_pause_and_resume_independently(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::SlowRead, &runtime, cx);
+    let first = vec![1; 256 * 1024];
+    let second = vec![2; 256 * 1024];
+    {
+        let mut files = server.files.lock().unwrap();
+        files.insert("/hello.bin".into(), first.clone());
+        files.insert("/empty".into(), second.clone());
+    }
+    let disk = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(disk.path(), cx));
+    click(handle, "/hello.bin", cx);
+    click(handle, "files-download", cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        cx.update(|cx| view.read(cx).transfers.active_download().is_some())
+    });
+    click(handle, "/empty", cx);
+    click(handle, "files-download", cx);
+    show_tasks(&view, cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("files-task-pause", 0usize)).is_some()
+                    && window.try_find(("files-task-pause", 1usize)).is_some()
+            })
+            .unwrap()
+    });
+    click(handle, ("files-task-pause", 1usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(std::fs::read(disk.path().join("hello.bin")).unwrap(), first);
+    assert!(!disk.path().join("empty").exists());
+    click(handle, ("files-task-resume", 1usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(std::fs::read(disk.path().join("empty")).unwrap(), second);
+}
+
+#[gpui_kit::test]
 fn paused_download_restores_on_a_new_connection_and_resumes_into_its_original_directory(
     cx: &mut TestAppContext,
 ) {

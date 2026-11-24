@@ -216,12 +216,14 @@ impl FilesWindow {
 
     fn download_controls(&self, index: usize, row: &TransferTask, cx: &Context<Self>) -> Div {
         let mut controls = div().flex().flex_wrap().gap_2().items_center();
-        if row.state == TransferState::Running {
+        if row.state == TransferState::Running
+            && let Some(id) = row.checkpoint
+        {
             return controls.child(
                 crate::ui::button(("files-task-pause", index), self.connected())
                     .small()
                     .label(tr("files-pause"))
-                    .on_click(cx.listener(|this, _, _, cx| this.pause_download(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.pause_download(id, cx))),
             );
         }
         if !matches!(row.state, TransferState::Failed(_) | TransferState::Paused) {
@@ -289,20 +291,21 @@ impl FilesWindow {
             controls = controls.child(
                 crate::ui::button(
                     ("files-task-remove", index),
-                    self.connected() && self.transfers.control.is_some(),
+                    self.connected() && self.transfers.upload_control.is_some(),
                 )
                 .small()
                 .ghost()
                 .label(tr("files-remove-upload"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(ActiveControl::Upload(remove)) = this.transfers.control.take() {
+                    if let Some(remove) = this.transfers.upload_control.take() {
                         let _ = remove.send(UploadCommand::Remove);
                         cx.notify();
                     }
                 })),
             );
         }
-        if row.state == TransferState::Running && started && self.transfers.control.is_some() {
+        if row.state == TransferState::Running && started && self.transfers.upload_control.is_some()
+        {
             controls = controls.child(
                 crate::ui::button(("files-task-pause", index), self.connected())
                     .small()

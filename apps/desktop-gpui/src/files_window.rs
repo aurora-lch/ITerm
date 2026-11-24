@@ -220,19 +220,25 @@ impl FilesWindow {
     }
 
     pub(crate) fn busy_operation(&self) -> Option<String> {
-        match self.operation {
-            Some(Operation::Changing(_) | Operation::Transfer(_)) => Some(self.status.clone()),
-            _ => self
-                .transfers
-                .next_queued()
-                .map(|upload| tr_args("files-task-upload", &[("name", &upload.name())])),
+        if matches!(
+            self.operation,
+            Some(Operation::Changing(_) | Operation::Transfer(_))
+        ) {
+            return Some(self.status.clone());
         }
+        if let Some(download) = self.transfers.active_download() {
+            return Some(tr_args("files-downloading", &[("name", &download.name())]));
+        }
+        self.transfers
+            .next_queued()
+            .map(|upload| tr_args("files-task-upload", &[("name", &upload.name())]))
     }
 
     pub(crate) fn cancel_pending(&mut self) {
         // A completed request can already have queued its UI callback. Prevent it
         // from starting a directory refresh after this tab has been closed.
         self.closing = true;
+        self.transfers.cancel_downloads();
         self.operation = None;
         self.transfers.release_queue();
     }
@@ -995,7 +1001,10 @@ mod tests {
         loop {
             cx.run_until_parked();
             if cx.update(|cx| {
-                view.read(cx).directory.as_deref() == Some(path) && view.read(cx).ready()
+                let panel = view.read(cx);
+                panel.directory.as_deref() == Some(path)
+                    && panel.ready()
+                    && panel.transfers.active_download().is_none()
             }) {
                 return;
             }

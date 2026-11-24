@@ -103,16 +103,23 @@ enum RemoveTransfer {
     ForgetLocalRecord,
 }
 
-enum ActiveControl {
-    Download(tokio::sync::watch::Sender<bool>),
-    Upload(tokio::sync::oneshot::Sender<UploadCommand>),
+struct ActiveDownload {
+    pause: tokio::sync::watch::Sender<bool>,
+    task: AbortHandle,
+}
+
+impl Drop for ActiveDownload {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Transfers {
     pub(super) visible: bool,
     rows: Vec<TransferTask>,
-    control: Option<ActiveControl>,
+    upload_control: Option<tokio::sync::oneshot::Sender<UploadCommand>>,
+    downloads: HashMap<Uuid, ActiveDownload>,
     refresh_directory: Option<String>,
     pub(super) saving_batches: usize,
     last_admission: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -123,6 +130,17 @@ pub(super) struct Transfers {
 }
 
 impl Transfers {
+    pub(super) fn active_download(&self) -> Option<&Transfer> {
+        self.rows
+            .iter()
+            .find(|row| !row.transfer.is_upload() && row.active())
+            .map(|row| &row.transfer)
+    }
+
+    pub(super) fn cancel_downloads(&mut self) {
+        self.downloads.clear();
+    }
+
     pub(super) fn next_queued(&self) -> Option<&Transfer> {
         self.rows
             .iter()
@@ -491,7 +509,7 @@ impl FilesWindow {
         };
         let backend = self.backend.clone();
         let upload = transfer.is_upload();
-        let (control, mut task) = match transfer {
+        let (download_id, mut task) = match transfer {
             Transfer::Upload {
                 local,
                 directory,
@@ -505,19 +523,21 @@ impl FilesWindow {
                         .await
                         .map(|result| result.map(|bytes| (bytes, uploaded)))
                 });
-                (ActiveControl::Upload(sender), task)
+                self.transfers.upload_control = Some(sender);
+                self.operation = Some(Operation::Transfer(task.abort_handle()));
+                (None, task)
             }
             Transfer::Download {
                 remote,
                 name,
                 directory,
             } => {
-                let attempt = match row.checkpoint {
-                    Some(id) => DownloadAttempt::Resume { id, strict },
+                let (id, attempt) = match row.checkpoint {
+                    Some(id) => (id, DownloadAttempt::Resume { id, strict }),
                     None => {
                         let id = Uuid::new_v4();
                         row.checkpoint = Some(id);
-                        DownloadAttempt::New(id)
+                        (id, DownloadAttempt::New(id))
                     }
                 };
                 let (sender, paused) = tokio::sync::watch::channel(false);
@@ -529,10 +549,16 @@ impl FilesWindow {
                             result.map(|(bytes, path)| (bytes, path.display().to_string()))
                         })
                 });
-                (ActiveControl::Download(sender), task)
+                self.transfers.downloads.insert(
+                    id,
+                    ActiveDownload {
+                        pause: sender,
+                        task: task.abort_handle(),
+                    },
+                );
+                (Some(id), task)
             }
         };
-        self.transfers.control = Some(control);
         self.transfers.pending_load = None;
         self.status = tr_args(
             if upload {
@@ -542,7 +568,6 @@ impl FilesWindow {
             },
             &[("name", &name)],
         );
-        self.operation = Some(Operation::Transfer(task.abort_handle()));
         cx.spawn_in(window, async move |this, cx| {
             let result = loop {
                 tokio::select! {
@@ -560,7 +585,7 @@ impl FilesWindow {
             };
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
-                    this.finish_transfer(result, window, cx);
+                    this.finish_transfer(download_id, result, window, cx);
                 })
             });
         })
@@ -570,19 +595,33 @@ impl FilesWindow {
 
     fn finish_transfer(
         &mut self,
+        download_id: Option<Uuid>,
         result: Result<Result<Option<(u64, String)>, String>, tokio::task::JoinError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.operation = None;
-        self.transfers.control = None;
+        if let Some(id) = download_id {
+            self.transfers.downloads.remove(&id);
+        } else {
+            self.operation = None;
+            self.transfers.upload_control = None;
+        }
         if self.closing {
             return;
         }
         let connected = self.connected();
-        let Some(row) = self.transfers.rows.iter_mut().find(|row| row.active()) else {
+        let Some(index) = self
+            .transfers
+            .rows
+            .iter()
+            .position(|row| match download_id {
+                Some(id) => row.checkpoint == Some(id) && !row.transfer.is_upload(),
+                None => row.transfer.is_upload() && row.active(),
+            })
+        else {
             return;
         };
+        let row = &mut self.transfers.rows[index];
         let name = row.transfer.name();
         let upload = row.transfer.is_upload();
         let result = result.unwrap_or_else(|error| {
@@ -606,7 +645,7 @@ impl FilesWindow {
             }
             Ok(None) => {
                 self.transfers.pending_load = None;
-                self.transfers.rows.retain(|row| !row.active());
+                self.transfers.rows.remove(index);
                 tr("files-upload-removed")
             }
             Ok(Some((bytes, destination))) => {
@@ -650,7 +689,9 @@ impl FilesWindow {
                 message
             }
         };
-        if connected {
+        if connected && !upload && self.operation.is_none() {
+            self.status = message;
+        } else if connected && upload {
             if self.start_next_upload(window, cx) {
                 return;
             }
@@ -660,6 +701,7 @@ impl FilesWindow {
                 self.status = message;
             }
         }
+
         if self.transfers.visible {
             self.load_pending_transfers(cx);
         }
@@ -674,7 +716,7 @@ impl FilesWindow {
             row.transfer.is_upload()
                 && row.state == TransferState::Running
                 && row.progress.lock().unwrap().started()
-        }) && let Some(ActiveControl::Upload(control)) = self.transfers.control.take()
+        }) && let Some(control) = self.transfers.upload_control.take()
             && control.send(UploadCommand::Pause).is_ok()
         {
             row.state = TransferState::Pausing;
