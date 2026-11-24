@@ -1221,19 +1221,23 @@ fn vertical_divider_commits_the_mouse_up_position(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn appearance_changes_restore_the_desktop_palette(cx: &mut TestAppContext) {
-    use gpui_kit::component::ThemeMode;
+    let assert_palette = |cx: &App, mode| {
+        let (background, primary) = match mode {
+            ThemeMode::Light => (0xf8f5fc, 0x6941a5),
+            ThemeMode::Dark => (0x211c2b, 0xc5a6f4),
+        };
+        let theme = cx.theme();
+        assert_eq!(theme.mode, mode);
+        assert_eq!(theme.background, gpui_kit::rgb(background).into());
+        assert_eq!(theme.primary, gpui_kit::rgb(primary).into());
+    };
 
     cx.update(init_app);
     cx.update(|cx| {
-        for (mode, background, primary) in [
-            (ThemeMode::Light, 0xf8f5fc, 0x6941a5),
-            (ThemeMode::Dark, 0x211c2b, 0xc5a6f4),
-            (ThemeMode::Light, 0xf8f5fc, 0x6941a5),
-        ] {
+        assert_palette(cx, cx.window_appearance().into());
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
             Theme::change(mode, None, cx);
-            let theme = cx.theme();
-            assert_eq!(theme.background, gpui_kit::rgb(background).into());
-            assert_eq!(theme.primary, gpui_kit::rgb(primary).into());
+            assert_palette(cx, mode);
         }
     });
 }
