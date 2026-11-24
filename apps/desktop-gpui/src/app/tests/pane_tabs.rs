@@ -303,7 +303,8 @@ fn sftp_tabs_split_and_keep_their_file_selection_across_views(cx: &mut TestAppCo
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("files-transfers").visible());
-            assert_eq!(window.find_by_label("Destination").selected(), Some(true));
+            assert!(window.try_find("new-tab").is_none());
+            assert!(window.try_find(("session-tabs", 0usize)).is_none());
             assert!(window.try_find("files-list-surface").is_none());
         })
         .unwrap();

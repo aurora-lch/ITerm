@@ -231,6 +231,7 @@ struct Desktop {
     dialog_pane: Option<u64>,
     area: Option<Area>,
     showing_transfers: bool,
+    transfers_focus: gpui_kit::FocusHandle,
     settings: Entity<SettingsPage>,
     pending: HashMap<u64, Pending>,
     next_id: u64,
@@ -285,6 +286,7 @@ impl Desktop {
             dialog_pane: None,
             area: Some(Area::Terminal),
             showing_transfers: false,
+            transfers_focus: cx.focus_handle(),
             settings: cx.new(SettingsPage::new),
             pending: HashMap::new(),
             next_id: 1,
@@ -559,6 +561,11 @@ impl Desktop {
             group.pickers.remove(&pane);
         }
         tab.name = group.unique_name(tab.name);
+        if self.showing_transfers
+            && let TabView::Files(panel) = &tab.view
+        {
+            panel.update(cx, |panel, cx| panel.set_tasks_visible(true, cx));
+        }
         group.tabs.push(tab);
         if is_active_pane && self.area == Some(area) && origin != Origin::Dialog {
             self.focus_active(window, cx);

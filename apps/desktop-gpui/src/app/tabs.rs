@@ -166,7 +166,7 @@ impl Desktop {
         self.cancel_drag(window, cx);
         self.showing_transfers = transfers;
         self.area = area;
-        if let Some(area) = area {
+        if let Some(area) = area.filter(|_| !transfers) {
             let group = &self.groups[area as usize];
             let pane = group.active_pane;
             if group.tabs.is_empty() && group.picker(pane).is_none() {
@@ -185,11 +185,11 @@ impl Desktop {
 
     pub(super) fn sync_transfer_views(&self, cx: &mut Context<Self>) {
         let group = &self.groups[Area::Files as usize];
-        let active = group.active().map(|tab| tab.id);
         for tab in &group.tabs {
             if let TabView::Files(panel) = &tab.view {
-                let visible = self.showing_transfers && active == Some(tab.id);
-                panel.update(cx, |panel, cx| panel.set_tasks_visible(visible, cx));
+                panel.update(cx, |panel, cx| {
+                    panel.set_tasks_visible(self.showing_transfers, cx)
+                });
             }
         }
     }
@@ -197,6 +197,10 @@ impl Desktop {
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_transfer_views(cx);
         if self.form.is_some() {
+            return;
+        }
+        if self.showing_transfers {
+            self.transfers_focus.focus(window, cx);
             return;
         }
         let Some(area) = self.area else {
@@ -216,6 +220,13 @@ impl Desktop {
     }
 
     pub(super) fn update_title(&self, window: &mut Window, cx: &App) {
+        if self.showing_transfers {
+            window.set_window_title(&tr_args(
+                "terminal-window-title",
+                &[("title", &tr("sidebar-transfers"))],
+            ));
+            return;
+        }
         let title = self
             .area
             .and_then(|area| self.groups[area as usize].active())
@@ -362,16 +373,6 @@ impl Desktop {
         false
     }
 
-    fn render_group(&self, area: Area, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let group = &self.groups[area as usize];
-        if self.showing_transfers {
-            let content = group.active().map(|tab| tab.view.element());
-            self.render_tab_group(area, group.active_pane, group.tabs.iter(), content, cx)
-        } else {
-            group.split.render(area, self, window, cx)
-        }
-    }
-
     pub(super) fn render_tab_group<'a>(
         &self,
         area: Area,
@@ -431,7 +432,7 @@ impl Desktop {
                         }
                         TabView::Terminal(_) => element,
                     })
-                    .when(!self.showing_transfers, |tab_element| {
+                    .map(|tab_element| {
                         let tab_element =
                             super::split::drop_on_tab(tab_element, area, pane, id, cx);
                         super::split::draggable_tab(tab_element, area, id, &tab.name, cx)
@@ -482,11 +483,7 @@ impl Desktop {
                         desktop.open_pane_picker(area, pane, window, cx)
                     })),
             );
-        let bar = if self.showing_transfers {
-            bar.into_any_element()
-        } else {
-            super::split::drop_tab_bar(bar, area, pane, cx)
-        };
+        let bar = super::split::drop_tab_bar(bar, area, pane, cx);
         let content = if group.showing_picker(pane) {
             group
                 .picker(pane)
@@ -585,7 +582,21 @@ impl Render for Desktop {
                 &ShowSettings,
             ));
         let content = match self.area {
-            Some(area) => self.render_group(area, window, cx),
+            _ if self.showing_transfers => {
+                let panels = self.groups[Area::Files as usize]
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| match &tab.view {
+                        TabView::Files(panel) => Some((tab.name.clone(), panel.clone())),
+                        TabView::Terminal(_) => None,
+                    })
+                    .collect();
+                crate::files_window::TransferList::new(panels, self.transfers_focus.clone())
+                    .into_any_element()
+            }
+            Some(area) => self.groups[area as usize]
+                .split
+                .render(area, self, window, cx),
             None => self.settings.clone().into_any_element(),
         };
         div()

@@ -8,6 +8,7 @@ mod transfers;
 pub(crate) use tests::transfer_tests::wait_for_transfer_signal;
 
 use remote_file::RemoteFile;
+pub(crate) use transfers::TransferList;
 use transfers::{Transfer, Transfers};
 
 use std::path::PathBuf;
@@ -608,7 +609,11 @@ impl Focusable for FilesWindow {
 impl Render for FilesWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.transfers.visible {
-            return self.render_transfers(cx).into_any_element();
+            return TransferList::new(
+                vec![(self.backend.host.clone(), cx.entity())],
+                self.list_focus.clone(),
+            )
+            .into_any_element();
         }
         container_query(cx.processor(|panel, size: Size<Pixels>, window, cx| {
             panel.render_browser(size.width / window.rem_size(), window, cx)
