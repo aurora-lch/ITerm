@@ -9,7 +9,7 @@ use std::{cell::Cell, collections::HashMap, time::Duration};
 use gpui_kit::{
     App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, PromptButton, PromptLevel,
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    component::{ActiveTheme, Theme, WindowExt},
+    component::{ActiveTheme, Theme, ThemeMode, ThemeSet, WindowExt},
     div,
     prelude::*,
     px, size,
@@ -48,6 +48,19 @@ actions!(
     ]
 );
 
+fn init_theme(cx: &mut App) {
+    let palettes: ThemeSet = serde_json::from_str(include_str!("../assets/themes/violet.json"))
+        .expect("bundled desktop themes must be valid");
+    let theme = Theme::global_mut(cx);
+    for palette in palettes.themes {
+        match palette.mode {
+            ThemeMode::Light => theme.light_theme = palette.into(),
+            ThemeMode::Dark => theme.dark_theme = palette.into(),
+        }
+    }
+    Theme::sync_system_appearance(None, cx);
+}
+
 pub(crate) fn init_app(cx: &mut App) {
     let locale = component_locale();
     gpui_kit::component::set_locale(locale);
@@ -55,6 +68,7 @@ pub(crate) fn init_app(cx: &mut App) {
     // Root layers paint in registration order, behind the kit's modal surfaces.
     crate::dialog_backdrop::init(cx);
     gpui_kit::init(cx);
+    init_theme(cx);
     FilesWindow::bind_keys(cx);
     let (terminal_key, files_key, settings_key) = if cx.platform_info().os == OperatingSystem::Mac {
         ("cmd-1", "cmd-2", "cmd-,")
