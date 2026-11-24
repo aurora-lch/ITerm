@@ -172,6 +172,35 @@ fn request(server: &TestServer) -> ConnectRequest {
 }
 
 #[gpui_kit::test]
+fn local_tabs_open_without_credentials_and_exit_independently(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    for count in 1..=2 {
+        app.click_when_visible("new-local-terminal", cx);
+        app.wait_for(cx, "local shell to start", |desktop, cx| {
+            let group = &desktop.groups[Area::Terminal as usize];
+            group.tabs.len() == count && group.tabs.iter().all(|tab| matches!(&tab.view, TabView::Terminal(view) if view.read(cx).is_connected()))
+        });
+    }
+    cx.update(|cx| {
+        let desktop = app.desktop.read(cx);
+        let tabs = &desktop.groups[Area::Terminal as usize].tabs;
+        assert_eq!(tabs[0].name, "Local terminal");
+        assert_eq!(tabs[1].name, "Local terminal (2)");
+        assert!(desktop.form.is_none());
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("exit".into()));
+    });
+    app.press("cmd-v", cx);
+    app.press("enter", cx);
+    app.wait_for(cx, "only the exited local tab to close", |desktop, cx| {
+        let group = &desktop.groups[Area::Terminal as usize];
+        group.tabs.len() == 1
+            && group.selected() == Some(group.tabs[0].id)
+            && group.tabs[0].name == "Local terminal"
+            && matches!(&group.tabs[0].view, TabView::Terminal(view) if view.read(cx).is_connected())
+    });
+}
+
+#[gpui_kit::test]
 fn transfers_have_no_session_tabs_and_preserve_the_selected_sftp_session(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     app.click_when_visible("transfer-tasks", cx);
@@ -773,7 +802,7 @@ fn windows_help_menu_opens_from_the_workspace(cx: &mut TestAppContext) {
             assert!(
                 window
                     .within("popup-menu")
-                    .find_by_label("SSH Terminal")
+                    .find_by_label("Terminal")
                     .visible()
             );
             window.press("right", cx);

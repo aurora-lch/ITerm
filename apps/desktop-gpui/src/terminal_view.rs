@@ -6,8 +6,8 @@ use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta,
-    Subscription, Task, UTF16Selection, Window,
+    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role,
+    ScrollDelta, Subscription, Task, UTF16Selection, Window,
     assets::IconName,
     component::{ActiveTheme, Theme, menu::PopupMenu},
     div, point,
@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 use crate::{
     connection::ConnectRequest,
     input,
-    session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent},
+    session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent, TerminalTarget},
     terminal_output::{SharedTerminal, TerminalModel},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
@@ -43,6 +43,7 @@ pub enum Notice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShellState {
     Disconnected,
+    Starting,
     Running,
     Closed,
     Signaled,
@@ -58,6 +59,7 @@ pub struct TerminalView {
     _reader: Option<Task<()>>,
     _redraw_reader: Option<Task<()>>,
     state: ShellState,
+    session_error: Option<String>,
     shell_title: Option<String>,
     redraw_paused: bool,
     redraw_pending: bool,
@@ -107,6 +109,7 @@ impl TerminalView {
             _reader: None,
             _redraw_reader: None,
             state: ShellState::Disconnected,
+            session_error: None,
             shell_title: None,
             redraw_paused: false,
             redraw_pending: false,
@@ -127,6 +130,10 @@ impl TerminalView {
 
     pub fn is_connected(&self) -> bool {
         self.state == ShellState::Running
+    }
+
+    pub(crate) fn is_starting(&self) -> bool {
+        self.state == ShellState::Starting
     }
 
     pub(crate) fn pause_redraw(&mut self) {
@@ -150,6 +157,18 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open(
+            TerminalTarget::Ssh(self.manager.clone(), request),
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(TerminalTarget::Local, window, cx);
+    }
+
+    fn open(&mut self, target: TerminalTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.disconnect(cx);
         self.scroll_pixels = 0.;
         let size = self.terminal.lock().size();
@@ -160,10 +179,11 @@ impl TerminalView {
             terminal.cell_height = self.metrics.height as u16;
         }
         self.shell_title = None;
-        let session = Session::start_shared(
+        self.state = ShellState::Starting;
+        self.session_error = None;
+        let session = Session::open(
             &self.runtime,
-            self.manager.clone(),
-            request,
+            target,
             self.remote_size(),
             self.terminal.clone(),
         );
@@ -194,7 +214,7 @@ impl TerminalView {
                     break;
                 }
                 // Only repaint notifications are throttled. The background
-                // parser keeps draining SSH, with one pending invalidation.
+                // parser keeps draining output, with one pending invalidation.
                 cx.background_executor()
                     .timer(Duration::from_millis(4))
                     .await;
@@ -229,7 +249,7 @@ impl TerminalView {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
             SessionEvent::Ready => {
                 self.state = ShellState::Running;
-                // A resize may have occurred while SSH was authenticating.
+                // Use the current grid if layout changed while the shell was starting.
                 self.send(Command::Resize(self.remote_size()), cx);
                 if self.is_connected() {
                     cx.emit(Notice::Connected);
@@ -243,6 +263,7 @@ impl TerminalView {
             }
             SessionEvent::Failed(error) => {
                 self.state = ShellState::Disconnected;
+                self.session_error = Some(error.clone());
                 cx.emit(Notice::Failed(error));
             }
             SessionEvent::Ended => {
@@ -273,8 +294,7 @@ impl TerminalView {
                 return;
             }
             self.session = None;
-            self.state = ShellState::Disconnected;
-            cx.emit(Notice::Failed(error.message()));
+            self.event(SessionEvent::Failed(error.message()), cx);
             cx.notify();
         }
     }
@@ -625,6 +645,23 @@ impl Render for TerminalView {
                         }
                     },
                 )))
+            })
+            .when_some(self.session_error.clone(), |view, error| {
+                view.child(
+                    div()
+                        .id("terminal-error")
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .p_2()
+                        .bg(cx.theme().background)
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
             })
             .children(ContextPopup::overlay(&mut self.context_menu, window, cx))
     }

@@ -391,7 +391,9 @@ impl Desktop {
         for tab in sessions {
             let id = tab.id;
             let online = tab.view.online(cx);
-            let label = if online {
+            let starting =
+                matches!(&tab.view, TabView::Terminal(view) if view.read(cx).is_starting());
+            let label = if online || starting {
                 tab.name.clone()
             } else {
                 tr_args("tab-disconnected", &[("name", &tab.name)])
@@ -411,7 +413,7 @@ impl Desktop {
                 .flex()
                 .gap_1()
                 .items_center()
-                .when(!online, |suffix| {
+                .when(!online && !starting, |suffix| {
                     suffix.child(
                         div()
                             .text_xs()
@@ -473,15 +475,31 @@ impl Desktop {
                 }
             }))
             .last_empty_space(
-                crate::ui::button("new-tab", true)
-                    .small()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .accessibility_label(tr("tab-new"))
-                    .tooltip(tr("tab-new"))
-                    .on_click(cx.listener(move |desktop, _, window, cx| {
-                        desktop.open_pane_picker(area, pane, window, cx)
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        crate::ui::button("new-tab", true)
+                            .small()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .accessibility_label(tr("tab-new"))
+                            .tooltip(tr("tab-new"))
+                            .on_click(cx.listener(move |desktop, _, window, cx| {
+                                desktop.open_pane_picker(area, pane, window, cx)
+                            })),
+                    )
+                    .when(area == Area::Terminal, |actions| {
+                        actions.child(
+                            crate::ui::button("new-local-terminal", true)
+                                .small()
+                                .ghost()
+                                .label(tr("local-terminal-new"))
+                                .on_click(cx.listener(move |desktop, _, window, cx| {
+                                    desktop.open_local_terminal(pane, window, cx);
+                                })),
+                        )
+                    }),
             );
         let bar = super::split::drop_tab_bar(bar, area, pane, cx);
         let content = if group.showing_picker(pane) {
@@ -616,6 +634,10 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &NewConnection, window, cx| this.open_connection(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &NewLocalTerminal, window, cx| {
+                let pane = this.groups[Area::Terminal as usize].active_pane;
+                this.open_local_terminal(pane, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ShowTerminal, window, cx| {
                 this.show(Some(Area::Terminal), window, cx)
             }))
