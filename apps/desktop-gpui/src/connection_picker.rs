@@ -1,8 +1,9 @@
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role, SharedString,
     Subscription, Task, TestSupportExt, Window,
+    assets::IconName,
     component::{
-        ActiveTheme, IndexPath,
+        ActiveTheme, Icon, IndexPath, Sizable, StyledExt,
         button::ButtonVariants,
         input::{Input, InputEvent, InputState},
         list::{List, ListDelegate, ListEvent, ListItem, ListState},
@@ -10,15 +11,20 @@ use gpui_kit::{
     },
     div,
     prelude::*,
+    rems,
 };
 
 use crate::{
+    app::NewConnection,
     connection::{ConnectRequest, known_hosts},
     connection_dialog::{DialogEvent, host_key_actions, host_key_details},
     i18n::tr,
     saved_connections::{ConnectionStore, SavedConnection},
     session::HostKeyConfirmation,
 };
+
+const CARD_HEIGHT_REM: f32 = 4.25;
+const CARD_GAP_REM: f32 = 0.5;
 
 #[derive(Default)]
 struct Profiles(Vec<SavedConnection>);
@@ -27,7 +33,7 @@ impl ListDelegate for Profiles {
     type Item = ListItem;
 
     fn items_count(&self, _: usize, _: &App) -> usize {
-        self.0.len()
+        self.0.len() + 1 // The final card creates a connection, even in an empty store.
     }
 
     fn set_selected_index(
@@ -42,24 +48,87 @@ impl ListDelegate for Profiles {
         &mut self,
         ix: IndexPath,
         _: &mut Window,
-        _: &mut Context<ListState<Self>>,
+        cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
-        let profile = self.0.get(ix.row)?;
-        let title = profile.list_title();
-        Some(
-            ListItem::new(SharedString::from(format!("profile-{}", profile.id)))
-                .accessibility_label(title.clone())
+        let theme = cx.theme();
+        let card = |id: SharedString, label: String| {
+            ListItem::new(id)
+                .accessibility_label(label)
                 .cursor_pointer()
-                .child(div().min_w_0().truncate().child(title)),
-        )
-    }
+                .h(rems(CARD_HEIGHT_REM))
+                .my(rems(CARD_GAP_REM / 2.))
+                .px_4()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+        };
+        if ix.row == self.0.len() {
+            let label = tr("connection-new");
+            return Some(
+                card("create-connection".into(), label.clone())
+                    .border_dashed()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::Plus).small())
+                            .child(div().font_medium().truncate().child(label)),
+                    ),
+            );
+        }
 
-    fn render_empty(
-        &mut self,
-        _: &mut Window,
-        _: &mut Context<ListState<Self>>,
-    ) -> impl IntoElement {
-        div()
+        let profile = self.0.get(ix.row)?;
+        let address = profile.address();
+        let name = profile.name.trim();
+        let named = !name.is_empty() && name != address;
+        let details = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .when(named, |details| {
+                details.child(div().font_semibold().truncate().child(name.to_owned()))
+            })
+            .child(
+                div()
+                    .truncate()
+                    .when(named, |address| {
+                        address.text_sm().text_color(theme.muted_foreground)
+                    })
+                    .child(address),
+            );
+        Some(
+            card(
+                format!("profile-{}", profile.id).into(),
+                profile.list_title(),
+            )
+            .bg(theme.group_box)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_9()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .child(Icon::new(IconName::Server).small()),
+                    )
+                    .child(details)
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
+                    ),
+            ),
+        )
     }
 }
 
@@ -93,9 +162,11 @@ impl ConnectionPicker {
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let list_events = cx.subscribe_in(&list, window, |this, list, event, window, cx| {
             if let ListEvent::Confirm(ix) = event {
-                let profile = list.read(cx).delegate().0.get(ix.row).cloned();
-                if let Some(profile) = profile {
-                    this.choose(profile, window, cx);
+                let profiles = &list.read(cx).delegate().0;
+                if ix.row == profiles.len() {
+                    this.focus.dispatch_action(&NewConnection, window, cx);
+                } else if let Some(profile) = profiles.get(ix.row) {
+                    this.choose(profile.clone(), window, cx);
                 }
             }
         });
@@ -136,6 +207,9 @@ impl ConnectionPicker {
             }
         };
         self.storage_error = None;
+        if self.list.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+        }
         self.loading = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -152,6 +226,9 @@ impl ConnectionPicker {
                     list.set_selected_index(None, window, cx);
                     cx.notify();
                 });
+                if this.focus.is_focused(window) {
+                    this.focus(window, cx);
+                }
                 cx.notify();
             });
         }));
@@ -266,7 +343,7 @@ impl ConnectionPicker {
 
 impl Focusable for ConnectionPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.busy || self.preparing.is_some() {
+        if self.busy || self.preparing.is_some() || self.loading.is_some() {
             self.focus.clone()
         } else if self.selected.is_some() {
             self.password.focus_handle(cx)
@@ -308,15 +385,12 @@ impl Render for ConnectionPicker {
                     picker.host_key.take()
                 }));
         }
-        let empty = self.list.read(cx).delegate().0.is_empty();
         let status = if self.busy {
             Some(tr("connection-connecting"))
         } else if preparing {
             Some(tr("connection-preparing"))
         } else if self.loading.is_some() {
             Some(tr("picker-loading"))
-        } else if empty && self.storage_error.is_none() {
-            Some(tr("picker-empty"))
         } else {
             None
         };
@@ -350,8 +424,26 @@ impl Render for ConnectionPicker {
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             );
         }
-        if !pending {
-            view = view.child(div().flex_1().min_h_0().child(List::new(&self.list)));
+        if !pending && self.loading.is_none() {
+            let rows = self.list.read(cx).delegate().items_count(0, cx) as f32;
+            view = view.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(rems(28.))
+                            .h(rems(rows * (CARD_HEIGHT_REM + CARD_GAP_REM)))
+                            .max_h_full()
+                            .min_h_0()
+                            .child(List::new(&self.list)),
+                    ),
+            );
         }
         if let Some(profile) = self.selected.as_ref().filter(|_| !pending) {
             let label = tr("connection-password");

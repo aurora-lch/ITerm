@@ -65,6 +65,41 @@ fn moving_through_profiles_only_connects_on_confirmation(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn cards_fit_a_narrow_picker_and_scroll_to_the_create_action(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
+    let mut first = String::new();
+    for index in 0..8 {
+        let mut profile = profile(false);
+        profile.host = format!("{index}.{}.example", "long-hostname".repeat(4));
+        store.save(&profile, None).unwrap();
+        if index == 0 {
+            first = format!("profile-{}", profile.id);
+        }
+    }
+    let (window, picker) = open(store, cx);
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(260.), gpui_kit::px(300.)),
+    );
+    window
+        .update(cx, |_, window, cx| {
+            picker.update(cx, |picker, cx| picker.focus(window, cx));
+            window.render_frame(cx);
+            let pane = window.find("connection-picker").bounds();
+            let card = window.find(first).bounds();
+            assert!(card.left() > pane.left() && card.right() < pane.right());
+            for _ in 0..9 {
+                window.press("down", cx);
+            }
+            let create = window.find("create-connection").bounds();
+            assert!(create.top() >= pane.top() && create.bottom() <= pane.bottom());
+            assert!(!picker.read(cx).has_selection());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn selecting_a_profile_without_a_saved_password_prompts_in_place(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let store = ConnectionStore::for_test(directory.path().join(".ITerm"));

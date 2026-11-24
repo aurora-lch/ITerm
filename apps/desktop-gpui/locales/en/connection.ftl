@@ -72,5 +72,4 @@ session-input-too-large = Input exceeds the 1 MiB limit. The session was closed.
 
 picker-title = Saved connections
 picker-loading = Loading saved connections…
-picker-empty = No saved connections yet. Choose New Connection… from the ITerm menu to save one.
 picker-reload = Reload connections

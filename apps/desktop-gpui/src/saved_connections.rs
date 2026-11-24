@@ -33,8 +33,12 @@ pub struct SavedConnection {
 }
 
 impl SavedConnection {
+    pub fn address(&self) -> String {
+        connection_address(&self.username, &self.host, self.port)
+    }
+
     pub fn list_title(&self) -> String {
-        let address = connection_address(&self.username, &self.host, self.port);
+        let address = self.address();
         let name = self.name.trim();
         if name.is_empty() || name == address {
             address

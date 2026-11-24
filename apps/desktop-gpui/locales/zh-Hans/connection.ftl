@@ -72,5 +72,4 @@ session-input-too-large = 输入超过 1 MiB 限制，会话已关闭。
 
 picker-title = 已保存的连接
 picker-loading = 正在读取已保存的连接…
-picker-empty = 暂无已保存的连接。可从 ITerm 菜单选择“新建连接…”来保存连接。
 picker-reload = 重新读取连接
