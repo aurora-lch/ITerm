@@ -1,5 +1,6 @@
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, SharedString, Subscription, Task, TestSupportExt, Window,
+    App, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Subscription, Task,
+    TestSupportExt, Window,
     component::{
         ActiveTheme, Disableable, IndexPath,
         button::ButtonVariants,
@@ -13,7 +14,7 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use iterm_core::ssh::{HostKeyDecision, SshConfig};
+use iterm_core::ssh::{Authentication, HostKeyDecision, SshConfig};
 use uuid::Uuid;
 
 use crate::{
@@ -63,7 +64,10 @@ pub struct ConnectionDialog {
     host: Entity<InputState>,
     port: Entity<InputState>,
     username: Entity<InputState>,
-    password: Entity<InputState>,
+    secret: Entity<InputState>,
+    private_key: Entity<InputState>,
+    use_private_key: bool,
+    choosing_key: Option<Task<()>>,
     fingerprint: Entity<InputState>,
     name: Entity<InputState>,
     picker: Entity<SelectState<Vec<ProfileChoice>>>,
@@ -95,11 +99,12 @@ impl ConnectionDialog {
         let port = cx.new(|cx| InputState::new(window, cx).default_value("22"));
         let username =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("connection-username")));
-        let password = cx.new(|cx| {
+        let secret = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder(tr("connection-password"))
         });
+        let private_key = cx.new(|cx| InputState::new(window, cx));
         let fingerprint = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("connection-fingerprint-placeholder"))
         });
@@ -113,16 +118,24 @@ impl ConnectionDialog {
                 cx,
             )
         });
-        let mut subscriptions: Vec<_> = [&host, &port, &username, &password, &fingerprint, &name]
-            .into_iter()
-            .map(|field| {
-                cx.subscribe_in(field, window, |this, _, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.submit(window, cx);
-                    }
-                })
+        let mut subscriptions: Vec<_> = [
+            &host,
+            &port,
+            &username,
+            &secret,
+            &private_key,
+            &fingerprint,
+            &name,
+        ]
+        .into_iter()
+        .map(|field| {
+            cx.subscribe_in(field, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
             })
-            .collect();
+        })
+        .collect();
         subscriptions.push(
             cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
                 let SelectEvent::Confirm(id) = event;
@@ -160,7 +173,10 @@ impl ConnectionDialog {
             host,
             port,
             username,
-            password,
+            secret,
+            private_key,
+            use_private_key: false,
+            choosing_key: None,
             fingerprint,
             name,
             picker,
@@ -188,17 +204,18 @@ impl ConnectionDialog {
         self.name.read(cx).value().trim().to_owned()
     }
 
-    fn clear_password(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_secret(&self, window: &mut Window, cx: &mut Context<Self>) {
         // set_value also clears the input's undo history.
-        self.password
+        self.secret
             .update(cx, |field, cx| field.set_value("", window, cx));
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loading_profiles = None;
+        self.choosing_key = None;
         self.preparing_connection = None;
         self.request = None;
-        self.clear_password(window, cx);
+        self.clear_secret(window, cx);
     }
 
     fn select_profile(&mut self, id: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
@@ -206,13 +223,15 @@ impl ConnectionDialog {
             return;
         }
 
+        self.choosing_key = None;
         self.preparing_connection = None;
-        self.clear_password(window, cx);
+        self.clear_secret(window, cx);
         self.selected = id;
         self.error = None;
         self.save_connection = self.selected_profile().is_some();
         let profile = self.selected_profile();
-        let remember_password = profile.is_some_and(|profile| profile.remember_password);
+        let remember_password = profile.is_some_and(SavedConnection::remembers_password);
+        let use_private_key = profile.is_some_and(|profile| profile.private_key.is_some());
         let fields = [
             (
                 &self.host,
@@ -228,15 +247,22 @@ impl ConnectionDialog {
                 profile.map_or("", |p| p.fingerprint.as_str()).to_owned(),
             ),
             (
+                &self.private_key,
+                profile
+                    .and_then(|p| p.private_key.clone())
+                    .unwrap_or_default(),
+            ),
+            (
                 &self.name,
                 profile.map_or("", |p| p.name.as_str()).to_owned(),
             ),
         ];
+        self.use_private_key = use_private_key;
         self.remember_password = remember_password;
         for (input, value) in fields {
             input.update(cx, |field, cx| field.set_value(value, window, cx));
         }
-        self.update_password_hint(window, cx);
+        self.update_secret_hint(window, cx);
         cx.notify();
     }
 
@@ -245,18 +271,66 @@ impl ConnectionDialog {
             .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
     }
 
-    fn update_password_hint(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholder = if self
+    fn update_secret_hint(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if self.use_private_key {
+            tr("connection-passphrase")
+        } else if self
             .selected_profile()
-            .is_some_and(|profile| profile.remember_password)
+            .is_some_and(SavedConnection::remembers_password)
         {
             tr("connection-saved-password-hint")
         } else {
             tr("connection-password")
         };
-        self.password.update(cx, |field, cx| {
+        self.secret.update(cx, |field, cx| {
             field.set_placeholder(placeholder, window, cx)
         });
+    }
+
+    fn set_use_private_key(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.use_private_key = enabled;
+        self.choosing_key = None;
+        self.error = None;
+        self.clear_secret(window, cx);
+        self.update_secret_hint(window, cx);
+        cx.notify();
+    }
+
+    fn choose_private_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("connection-choose-private-key").into()),
+        });
+        self.choosing_key = Some(cx.spawn_in(window, async move |this, cx| {
+            let selection = picker.await.unwrap_or_else(|error| Err(error.into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing_key = None;
+                match selection {
+                    Ok(paths) => {
+                        if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
+                            if let Some(path) = path.to_str() {
+                                this.private_key.update(cx, |input, cx| {
+                                    input.set_value(path.to_owned(), window, cx)
+                                });
+                                this.error = None;
+                            } else {
+                                this.error = Some(tr("connection-private-key-encoding"));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(tr_args(
+                            "connection-key-picker-error",
+                            &[("error", &error.to_string())],
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn update_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,21 +345,29 @@ impl ConnectionDialog {
         });
     }
 
+    fn pending(&self) -> bool {
+        self.busy || self.preparing_connection.is_some() || self.choosing_key.is_some()
+    }
+
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.preparing_connection.is_some() {
+        if self.pending() {
             return;
         }
         let form = ConnectionForm {
             host: self.host.read(cx).value().to_string(),
             port: self.port.read(cx).value().to_string(),
             username: self.username.read(cx).value().to_string(),
-            password: self.password.read(cx).value().to_string(),
+            secret: self.secret.read(cx).value().to_string(),
+            private_key: self
+                .use_private_key
+                .then(|| self.private_key.read(cx).value().to_string()),
             fingerprint: self.fingerprint.read(cx).value().to_string(),
         };
         let known_hosts = crate::connection::known_hosts();
         let selected = self.selected_profile();
-        let lookup_password =
-            form.password.is_empty() && selected.is_some_and(|profile| profile.remember_password);
+        let lookup_password = form.private_key.is_none()
+            && form.secret.is_empty()
+            && selected.is_some_and(SavedConnection::remembers_password);
         if !self.save_connection && !lookup_password {
             self.finish_submission(form.connect_request(known_hosts), window, cx);
             return;
@@ -301,7 +383,7 @@ impl ConnectionDialog {
         let fingerprint = form.fingerprint.trim();
         let same_target = selected.filter(|profile| match_target(profile, &config, fingerprint));
         let password_source = same_target.filter(|_| lookup_password).cloned();
-        if form.password.is_empty() && password_source.is_none() {
+        if form.private_key.is_none() && form.secret.is_empty() && password_source.is_none() {
             self.finish_submission(Err(tr("connection-enter-password")), window, cx);
             return;
         }
@@ -320,12 +402,13 @@ impl ConnectionDialog {
                 port: config.port,
                 username: config.username.clone(),
                 fingerprint: fingerprint.to_owned(),
-                remember_password: self.remember_password,
+                private_key: form.private_key.clone(),
+                remember_password: !self.use_private_key && self.remember_password,
             };
             // An unchanged profile needs a write only when the user supplied
             // a replacement for its remembered password.
             (same_target != Some(&profile)
-                || (profile.remember_password && !form.password.is_empty()))
+                || (profile.remember_password && !form.secret.is_empty()))
             .then_some(profile)
         } else {
             None
@@ -335,38 +418,32 @@ impl ConnectionDialog {
             return;
         };
         let previous = same_target.cloned();
-        let password_was_typed = !form.password.is_empty();
+        let password_was_typed = !form.secret.is_empty();
 
         self.error = None;
         self.preparing_connection = Some(cx.spawn_in(window, async move |this, cx| {
-            let prepared = async {
-                let mut password = form.password;
-                if let Some(source) = password_source {
-                    let store = store.clone();
-                    password = cx
-                        .background_executor()
-                        .spawn(async move { store.connection_password(&source) })
-                        .await?;
-                }
-                if password.is_empty() {
-                    return Err(tr("connection-enter-password"));
-                }
-                let (password, profile) = if let Some(profile) = profile_to_save {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let replacement = (profile.remember_password && password_was_typed)
-                                .then_some(password.as_str());
-                            store.save_edit(&profile, previous.as_ref(), replacement)?;
-                            Ok::<_, String>((password, Some(profile)))
-                        })
-                        .await?
-                } else {
-                    (password, None)
-                };
-                let request = ConnectRequest::with_password(config, password)?;
-                Ok((request, profile))
-            }
-            .await;
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let secret = match password_source {
+                        Some(source) => store.connection_password(&source)?,
+                        None => form.secret,
+                    };
+                    let request = ConnectRequest::new(config, form.private_key.as_deref(), secret)?;
+                    if let Some(profile) = &profile_to_save {
+                        let replacement = match &request.auth {
+                            Authentication::Password(password)
+                                if profile.remembers_password() && password_was_typed =>
+                            {
+                                Some(password.as_str())
+                            }
+                            _ => None,
+                        };
+                        store.save_edit(profile, previous.as_ref(), replacement)?;
+                    }
+                    Ok::<_, String>((request, profile_to_save))
+                })
+                .await;
 
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
@@ -374,6 +451,7 @@ impl ConnectionDialog {
                     let request = prepared.map(|(request, profile)| {
                         if let Some(profile) = profile {
                             this.selected = Some(profile.id);
+                            this.remember_password = profile.remembers_password();
                             if let Some(saved) = this
                                 .profiles
                                 .iter_mut()
@@ -385,7 +463,7 @@ impl ConnectionDialog {
                             }
                             this.storage_error = None;
                             this.update_picker(window, cx);
-                            this.update_password_hint(window, cx);
+                            this.update_secret_hint(window, cx);
                         }
                         request
                     });
@@ -404,7 +482,7 @@ impl ConnectionDialog {
     ) {
         match request {
             Ok(request) => {
-                self.clear_password(window, cx);
+                self.clear_secret(window, cx);
                 self.error = None;
                 self.busy = true;
                 self.request = Some(request);
@@ -420,10 +498,10 @@ impl ConnectionDialog {
         if dialog.host_key.is_some() {
             return div().child(host_key_actions(form, |form| form.host_key.take()));
         }
-        let busy = dialog.busy || dialog.preparing_connection.is_some();
+        let busy = dialog.pending();
         let connect_label = if dialog.busy {
             tr("connection-connecting")
-        } else if busy {
+        } else if dialog.preparing_connection.is_some() {
             tr("connection-preparing")
         } else {
             tr("connection-connect")
@@ -543,17 +621,64 @@ fn match_target(profile: &SavedConnection, config: &SshConfig, fingerprint: &str
 
 impl Render for ConnectionDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy || self.preparing_connection.is_some();
+        let busy = self.pending();
         if let Some(prompt) = &self.host_key {
             return host_key_details(prompt, cx);
         }
-        let field = |id: &'static str, input: &Entity<InputState>| {
-            let label = tr(id);
-            Field::new()
-                .label(label.clone())
-                .min_w_0()
-                .child(Input::new(input).id(id).aria_label(label).disabled(busy))
+        let input = |id: &'static str, state: &Entity<InputState>| {
+            Input::new(state).id(id).aria_label(tr(id)).disabled(busy)
         };
+        let field = |id: &'static str, state: &Entity<InputState>| {
+            Field::new().min_w_0().label(tr(id)).child(input(id, state))
+        };
+        let private_key_field = || {
+            let choose = crate::ui::button("connection-choose-private-key", !busy)
+                .label(tr("connection-choose-private-key"))
+                .on_click(cx.listener(|this, _, window, cx| this.choose_private_key(window, cx)));
+            let path = input("connection-private-key", &self.private_key);
+            Field::new()
+                .min_w_0()
+                .col_span(4)
+                .label(tr("connection-private-key"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().min_w_0().flex_1().child(path))
+                        .child(choose),
+                )
+        };
+        let secret_label = if self.use_private_key {
+            "connection-passphrase"
+        } else {
+            "connection-password"
+        };
+        let form = cx.entity();
+        let use_private_key = self.use_private_key;
+        let credential = field(secret_label, &self.secret)
+            .col_span(2)
+            .label_fn(move |_, _| {
+                let form = form.clone();
+                let toggle = Checkbox::new("connection-use-private-key")
+                    .gap_1()
+                    .label(tr("connection-use-private-key"))
+                    .checked(use_private_key)
+                    .cursor(crate::ui::action_cursor(!busy))
+                    .disabled(busy)
+                    .on_change(move |checked, window, cx| {
+                        form.update(cx, |form, cx| {
+                            form.set_use_private_key(*checked, window, cx)
+                        });
+                    });
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_x_1()
+                    .child(tr(secret_label))
+                    .child(toggle)
+            });
         let profile_enabled = !self.busy && !self.profiles.is_empty();
         let can_save = !busy && self.store.is_some() && self.loading_profiles.is_none();
         let can_remember = !busy && self.save_connection;
@@ -595,7 +720,8 @@ impl Render for ConnectionDialog {
                     .child(field("connection-host", &self.host).col_span(3))
                     .child(field("connection-port", &self.port))
                     .child(field("connection-username", &self.username).col_span(2))
-                    .child(field("connection-password", &self.password).col_span(2))
+                    .child(credential)
+                    .when(self.use_private_key, |form| form.child(private_key_field()))
                     .child(
                         field("connection-fingerprint", &self.fingerprint)
                             .col_span(4)
@@ -619,24 +745,30 @@ impl Render for ConnectionDialog {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Checkbox::new("remember-password")
-                            .label(tr("connection-remember-password"))
-                            .checked(self.save_connection && self.remember_password)
-                            .cursor(crate::ui::action_cursor(can_remember))
-                            .disabled(!can_remember)
-                            .on_change(cx.listener(|this, checked, _, cx| {
-                                this.remember_password = *checked;
-                                cx.notify();
-                            })),
-                    ),
+                    .when(!self.use_private_key, |view| {
+                        view.child(
+                            Checkbox::new("remember-password")
+                                .label(tr("connection-remember-password"))
+                                .checked(self.save_connection && self.remember_password)
+                                .cursor(crate::ui::action_cursor(can_remember))
+                                .disabled(!can_remember)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.remember_password = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .when(self.save_connection, |view| {
                 view.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(tr("connection-save-hint")),
+                        .child(tr(if self.use_private_key {
+                            "connection-save-key-hint"
+                        } else {
+                            "connection-save-hint"
+                        })),
                 )
             })
     }

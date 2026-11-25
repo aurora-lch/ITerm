@@ -51,6 +51,7 @@ fn test_profile(name: &str, host: &str, remember_password: bool) -> SavedConnect
         port: 2200,
         username: "alice".into(),
         fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
+        private_key: None,
         remember_password,
     }
 }
@@ -117,6 +118,7 @@ fn tab_follows_the_form_from_host_to_the_footer(cx: &mut TestAppContext) {
             for label in [
                 "Port",
                 "Username",
+                "Use public key",
                 "Password",
                 "SHA256 fingerprint",
                 "Save connection",
@@ -182,7 +184,7 @@ fn switching_profiles_populates_fields_and_clears_typed_password(cx: &mut TestAp
             let form = form.read(cx);
             assert!(form.host.read(cx).value().is_empty());
             assert!(form.selected.is_none());
-            form.password.clone().update(cx, |field, cx| {
+            form.secret.clone().update(cx, |field, cx| {
                 field.set_value("one-off secret", window, cx)
             });
             window.click("connection-profile", cx);
@@ -203,7 +205,7 @@ fn switching_profiles_populates_fields_and_clears_typed_password(cx: &mut TestAp
                 first.fingerprint
             );
             assert_eq!(form.name.read(cx).value().as_ref(), "Build server");
-            assert!(form.password.read(cx).value().is_empty());
+            assert!(form.secret.read(cx).value().is_empty());
             assert_eq!(window.find("save-connection").checked(), Some(true));
             assert_eq!(window.find("remember-password").checked(), Some(true));
             assert!(window.find("connect-ssh").visible());
@@ -216,7 +218,7 @@ fn switching_profiles_populates_fields_and_clears_typed_password(cx: &mut TestAp
         let form = form.read(cx);
         assert_eq!(form.host.read(cx).value().as_ref(), "staging.example");
         assert!(!form.remember_password);
-        assert!(form.password.read(cx).value().is_empty());
+        assert!(form.secret.read(cx).value().is_empty());
     });
 }
 
@@ -264,7 +266,7 @@ fn an_edited_target_requires_a_password_and_saves_under_a_new_id(cx: &mut TestAp
                 form.submit(window, cx);
                 assert_eq!(form.error.as_deref(), Some("Enter a password."));
                 assert!(form.request.is_none());
-                form.password
+                form.secret
                     .update(cx, |field, cx| field.set_value("new secret", window, cx));
                 form.submit(window, cx);
             });
@@ -309,7 +311,7 @@ fn missing_saved_password_can_be_replaced_manually(cx: &mut TestAppContext) {
             form.update(cx, |form, cx| {
                 assert!(form.error.as_deref().unwrap().contains("Enter a password"));
                 assert!(form.request.is_none());
-                form.password
+                form.secret
                     .update(cx, |field, cx| field.set_value("replacement", window, cx));
                 form.submit(window, cx);
             });
@@ -369,7 +371,7 @@ fn saving_can_be_retried_after_a_storage_error(cx: &mut TestAppContext) {
                 for (field, value) in [
                     (&form.host, "dev.example"),
                     (&form.username, "alice"),
-                    (&form.password, "typed secret"),
+                    (&form.secret, "typed secret"),
                     (
                         &form.fingerprint,
                         "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
@@ -423,7 +425,7 @@ fn unavailable_profile_storage_still_allows_one_off_connections(cx: &mut TestApp
                 for (field, value) in [
                     (&form.host, "build.example"),
                     (&form.username, "alice"),
-                    (&form.password, "typed secret"),
+                    (&form.secret, "typed secret"),
                     (
                         &form.fingerprint,
                         "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
@@ -442,6 +444,116 @@ fn unavailable_profile_storage_still_allows_one_off_connections(cx: &mut TestApp
         assert_eq!(request.config.host, "build.example");
         assert!(
             matches!(&request.auth, Authentication::Password(value) if value == "typed secret")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn switching_to_a_key_clears_credentials_and_saves_only_the_key_path(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let key_path = directory.path().join("build key");
+    std::fs::write(&key_path, "fake private key contents").unwrap();
+    let profiles_dir = directory.path().join(".ITerm");
+    let store = ConnectionStore::for_test(profiles_dir.clone());
+    let password_profile = test_profile("Build server", "build.example", true);
+    store
+        .save(&password_profile, Some("stored password"))
+        .unwrap();
+    let (handle, form) = open_dialog(Ok(store.clone()), cx);
+
+    handle
+        .update(cx, |_, window, cx| {
+            select(&form, password_profile.id, window, cx);
+            let input = form.read(cx).secret.clone();
+            input.update(cx, |field, cx| {
+                field.set_value("typed password", window, cx)
+            });
+            window.render_frame(cx);
+            window.click("connection-use-private-key", cx);
+            window.render_frame(cx);
+            assert!(form.read(cx).secret.read(cx).value().is_empty());
+            assert!(window.try_find("connection-password").is_none());
+            assert!(window.try_find("remember-password").is_none());
+            window.click("connection-choose-private-key", cx);
+        })
+        .unwrap();
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![key_path.clone()])
+    });
+    cx.run_until_parked();
+
+    handle
+        .update(cx, |_, window, cx| {
+            assert_eq!(
+                form.read(cx).private_key.read(cx).value().as_ref(),
+                key_path.to_str().unwrap()
+            );
+            let input = form.read(cx).secret.clone();
+            input.update(cx, |field, cx| {
+                field.set_value(" key passphrase ", window, cx)
+            });
+            window.render_frame(cx);
+            window.click("connect-ssh", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let form = form.read(cx);
+        assert!(matches!(&form.request.as_ref().unwrap().auth,
+            Authentication::PrivateKey { path, passphrase } if path == &key_path && passphrase.as_deref() == Some(" key passphrase ")));
+        assert!(form.secret.read(cx).value().is_empty());
+    });
+    let saved = store.list().unwrap();
+    assert_eq!(saved.len(), 1);
+    let key_profile = &saved[0];
+    assert_eq!(key_profile.id, password_profile.id);
+    assert_eq!(key_profile.private_key.as_deref(), key_path.to_str());
+    assert!(!key_profile.remember_password);
+    assert_eq!(store.password(&password_profile).unwrap(), None);
+    let json = std::fs::read_to_string(profiles_dir.join("connections.json")).unwrap();
+    assert!(!json.contains("key passphrase") && !json.contains("fake private key contents"));
+
+    let (handle, form) = open_dialog(Ok(store.clone()), cx);
+    handle
+        .update(cx, |_, window, cx| {
+            select(&form, key_profile.id, window, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("connection-use-private-key").checked(),
+                Some(true)
+            );
+            assert_eq!(
+                form.read(cx).private_key.read(cx).value().as_ref(),
+                key_path.to_str().unwrap()
+            );
+            assert!(form.read(cx).secret.read(cx).value().is_empty());
+            let input = form.read(cx).secret.clone();
+            input.update(cx, |field, cx| {
+                field.set_value("another passphrase", window, cx)
+            });
+            form.update(cx, |form, cx| {
+                form.set_use_private_key(false, window, cx);
+                form.submit(window, cx);
+                assert_eq!(form.error.as_deref(), Some("Enter a password."));
+                form.set_use_private_key(true, window, cx);
+                form.private_key.update(cx, |field, cx| {
+                    field.set_value("~/.ssh/rotated", window, cx)
+                });
+                form.submit(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut rotated = key_profile.clone();
+    rotated.private_key = Some("~/.ssh/rotated".into());
+    assert_eq!(store.list().unwrap(), [rotated]);
+    cx.update(|cx| {
+        let request = form.read(cx).request.as_ref().unwrap();
+        assert!(
+            matches!(&request.auth, Authentication::PrivateKey { path, passphrase: None }
+            if path == &std::env::home_dir().unwrap().join(".ssh/rotated"))
         );
     });
 }

@@ -29,6 +29,8 @@ pub struct SavedConnection {
     pub port: u16,
     pub username: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
     pub remember_password: bool,
 }
 
@@ -50,13 +52,18 @@ impl SavedConnection {
         }
     }
 
-    pub fn form(&self, password: String) -> ConnectionForm {
+    pub fn remembers_password(&self) -> bool {
+        self.private_key.is_none() && self.remember_password
+    }
+
+    pub fn form(&self, secret: String) -> ConnectionForm {
         ConnectionForm {
             host: self.host.clone(),
             port: self.port.to_string(),
             username: self.username.clone(),
             fingerprint: self.fingerprint.clone(),
-            password,
+            private_key: self.private_key.clone(),
+            secret,
         }
     }
 
@@ -115,7 +122,7 @@ impl ConnectionStore {
     }
 
     pub fn password(&self, profile: &SavedConnection) -> Result<Option<String>, String> {
-        if !profile.remember_password {
+        if !profile.remembers_password() {
             return Ok(None);
         }
         let _lock = self.lock()?;
@@ -123,7 +130,7 @@ impl ConnectionStore {
         if self
             .list()?
             .iter()
-            .any(|p| p.remember_password && p.account() == account)
+            .any(|p| p.remembers_password() && p.account() == account)
         {
             self.passwords.read(&account)
         } else {
@@ -154,8 +161,9 @@ impl ConnectionStore {
         if current != expected || current.is_some_and(|p| p.account() != account) {
             return Err(tr("connection-profile-changed"));
         }
-        let was_remembered = current.is_some_and(|p| p.remember_password);
-        if typed_password.is_some() && !profile.remember_password
+        let was_remembered = current.is_some_and(|p| p.remembers_password());
+        if profile.private_key.is_some() && profile.remember_password
+            || typed_password.is_some() && !profile.remembers_password()
             || profile.remember_password && !was_remembered && typed_password.is_none()
         {
             return Err(tr("connection-enter-saved-password"));

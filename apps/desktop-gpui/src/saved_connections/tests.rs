@@ -8,6 +8,7 @@ fn example() -> SavedConnection {
         port: 2222,
         username: "alice".into(),
         fingerprint: "SHA256:example".into(),
+        private_key: None,
         remember_password: true,
     }
 }
@@ -25,6 +26,7 @@ fn remembers_replaces_and_forgets_without_serializing_the_password() {
     let path = directory.join("connections.json");
     let json = std::fs::read_to_string(&path).unwrap();
     assert!(!json.contains(" secret 🔑 "));
+    assert!(!json.contains("private_key"));
     assert_eq!(
         ConnectionStore::new(directory.clone()).list().unwrap(),
         [profile.clone()]
@@ -63,19 +65,27 @@ fn editing_the_file_cannot_retarget_a_remembered_credential() {
     let store = ConnectionStore::for_test(directory.clone());
     let original = example();
     store.save(&original, Some("sensitive")).unwrap();
-    for field in ["host", "port", "username", "fingerprint"] {
+    for field in ["host", "port", "username", "fingerprint", "private_key"] {
         let mut edited = original.clone();
         match field {
             "host" => edited.host = "other.test".into(),
             "port" => edited.port = 22,
             "username" => edited.username = "bob".into(),
-            _ => edited.fingerprint = String::new(),
+            "fingerprint" => edited.fingerprint = String::new(),
+            _ => edited.private_key = Some("/keys/other".into()),
         }
         let json = serde_json::to_vec(&[&edited]).unwrap();
         std::fs::write(directory.join("connections.json"), json).unwrap();
         assert!(store.password(&original).unwrap().is_none());
         assert!(store.password(&edited).unwrap().is_none());
-        assert!(store.save(&original, Some("secret")).is_err());
+        assert!(
+            store
+                .save_edit(&original, Some(&original), Some("secret"))
+                .is_err()
+        );
+        if field != "private_key" {
+            assert!(store.save(&original, Some("secret")).is_err());
+        }
     }
 }
 
@@ -193,8 +203,9 @@ fn failed_publication_restores_the_old_keychain_value() {
     store.save(&original, Some("original")).unwrap();
     let mut updated = original.clone();
     updated.name = "New name".into();
-    for replacement in [None, Some("new")] {
+    for (replacement, key) in [(None, None), (Some("new"), None), (None, Some("build_key"))] {
         updated.remember_password = replacement.is_some();
+        updated.private_key = key.map(str::to_owned);
         fs::write(directory.join("interrupt"), "").unwrap();
         assert!(store.save(&updated, replacement).is_err());
         fs::rename(directory.with_extension("moved"), &directory).unwrap();
@@ -204,6 +215,8 @@ fn failed_publication_restores_the_old_keychain_value() {
             Some("original")
         );
     }
+    store.save(&updated, None).unwrap();
+    assert!(store.passwords.read(&original.account()).unwrap().is_none());
 }
 
 #[cfg(target_os = "macos")]

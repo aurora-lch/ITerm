@@ -115,6 +115,7 @@ impl Fixture {
             username: config.username,
             port: config.port,
             fingerprint,
+            private_key: None,
             remember_password: true,
         };
         self.store.save(&profile, Some("secret")).unwrap();
@@ -701,6 +702,7 @@ fn menu_connection_preserves_a_picker_waiting_for_credentials(cx: &mut TestAppCo
         username: config.username,
         port: config.port,
         fingerprint: String::new(),
+        private_key: None,
         remember_password: false,
     };
     app.store.save(&profile, None).unwrap();

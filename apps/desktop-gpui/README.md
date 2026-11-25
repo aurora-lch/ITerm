@@ -61,7 +61,7 @@ Prompt). Type `exit` to close the shell and its tab.
 
 ## Remote files
 
-Use the sidebar to switch between **Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. The **New tab** button in either area opens its saved connection list. Select a profile and, if prompted, enter its password. The new tab opens when the shell or SFTP subsystem is ready. Tabs with matching SSH settings and credentials share a transport. Each file tab keeps its own directory, selection and operations while you switch tabs or use the terminal.
+Use the sidebar to switch between **Terminal**, **SFTP Files** and **Transfer tasks**. The terminal and file browser shortcuts are ⌘1 and ⌘2 on macOS, or Alt+T and Alt+F on Windows. The **New tab** button in either area opens its saved connection list. Select a profile and supply its password or optional private key passphrase when prompted. The new tab opens when the shell or SFTP subsystem is ready. Tabs with matching SSH settings and credentials share a transport. Each file tab keeps its own directory, selection and operations while you switch tabs or use the terminal.
 
 Single-click an entry to select it, or move the selection with the Up and Down arrow keys. With a folder selected, press ⌘↓ on macOS or Enter on Windows to open it. Double-click a folder to open it or double-click `..` to go up one level. The **Up** button also opens the parent. To jump to a directory, enter an absolute or relative path and press Enter. The path field follows the displayed directory. A spinner marks a pending directory request. Refresh keeps the current rows visible and restores the selection if the same remote entry still exists. Long listings use a virtualized list with a draggable scrollbar. Each row shows the name, file size when applicable, local modification time and symbolic permissions (for example, `drwxr-xr-x`). Hover over a truncated name to see it in full.
 
@@ -95,7 +95,15 @@ On a new connection, fast resume compares the remote size and modification time,
 ## Connect to SSH
 
 Choose **New Connection…** from the ITerm menu to open a new terminal from
-any area. Enter a hostname/IP address, port (default 22), username and password.
+any area. Enter a hostname/IP address, port (default 22) and username.
+For password authentication, enter the account password. To use public key
+authentication, check **Use public key** and select the private key file or enter
+its path (for example, `~/.ssh/id_ed25519`). Relative key paths start in your
+home directory. The server must authorize the matching public key for this account.
+Enter the key's passphrase if it has
+one. A saved key profile remembers the path. ITerm reads the key locally when
+connecting and keeps the passphrase only in memory.
+
 For a one-time connection, leave **Save connection** unchecked.
 To reuse a connection, check **Save connection** and optionally give it a name.
 Clicking **Connect** saves the profile in `~/.ITerm/connections.json` before
@@ -104,17 +112,18 @@ opening the SSH session. The directory and file are private to your user account
 Select a saved connection to restore its settings. **Remember password** stores
 the password in the macOS Keychain. Leave the password field empty to use the
 remembered password, or type a new one to replace it. To forget a password,
-clear **Remember password** and submit the saved connection. Changing the host,
-port, username, or host fingerprint requires entering a password for the new
-target. Connection and authentication errors appear in the dialog for retry.
+clear **Remember password** and submit the saved connection. Switching that saved
+profile to public key authentication also removes its remembered password. For
+password profiles, changing the host, port, username, or host fingerprint
+requires entering a password for the new target. Connection and authentication
+errors appear in the dialog for retry.
 Cancel also cancels an in-flight SSH connection.
 
 Host keys are verified against `~/.ssh/known_hosts`. For a new host, the
 connection picker or dialog shows the server's fingerprint. Verify it independently, then choose **Accept
 once** for this connection or **Accept and save** to add it to the trust file.
 **Reject** stops the connection. A changed key is rejected. An explicitly
-configured fingerprint must match the server key. There is no SSH agent, private-key, or
-keyboard-interactive authentication UI in this first version.
+configured fingerprint must match the server key.
 
 ## Help menu
 

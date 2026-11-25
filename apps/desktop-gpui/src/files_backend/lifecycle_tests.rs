@@ -53,6 +53,82 @@ async fn echo(session: &Session, model: &SharedTerminal, input: &str) -> String 
 }
 
 #[tokio::test]
+async fn saved_private_key_opens_sftp_and_terminal_without_a_password_attempt() {
+    use crate::saved_connections::SavedConnection;
+    use russh::keys::{
+        PrivateKey,
+        ssh_key::{Algorithm, LineEnding},
+    };
+
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let server = TestServer::start_with_user_key(key.public_key().clone()).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let passphrase = " unlock this key ";
+    let encrypted = key.encrypt(&mut rand::rng(), passphrase).unwrap();
+    std::fs::write(
+        file.path(),
+        encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let config = server.config();
+    let HostKeyPolicy::Sha256Fingerprint(pin) = config.host_key else {
+        unreachable!()
+    };
+    let profile = SavedConnection {
+        id: uuid::Uuid::new_v4(),
+        name: String::new(),
+        host: config.host,
+        port: config.port,
+        username: config.username,
+        fingerprint: pin,
+        private_key: Some(file.path().to_str().unwrap().into()),
+        remember_password: false,
+    };
+    let request = |passphrase: &str| {
+        profile
+            .form(passphrase.into())
+            .connect_request(None)
+            .unwrap()
+    };
+    timeout(DEADLINE * 4, async {
+        let manager = SessionManager::new();
+        let wrong = "incorrect passphrase";
+        let rejected = FilesSession::start(&Handle::current(), manager.clone(), request(wrong));
+        let FilesSessionEvent::Failed(message) = rejected.events.recv().await.unwrap() else {
+            panic!("expected the encrypted key to reject an incorrect passphrase");
+        };
+        assert!(!message.contains(wrong));
+        let files = FilesSession::start(&Handle::current(), manager.clone(), request(passphrase));
+        let backend = match files.events.recv().await.unwrap() {
+            FilesSessionEvent::Ready(backend) => backend,
+            FilesSessionEvent::Failed(error) => panic!("{error}"),
+            _ => panic!("expected pinned host"),
+        };
+        assert_eq!(backend.list("/".into()).await.unwrap().0, "/");
+        let model = new_terminal(terminal_alacritty::TerminalSize {
+            columns: 80,
+            rows: 24,
+        });
+        let shell = Session::start_shared(
+            &Handle::current(),
+            manager,
+            request(passphrase),
+            TerminalSize::default(),
+            model.clone(),
+        );
+        assert!(matches!(
+            shell.events.recv().await.unwrap(),
+            SessionEvent::Ready
+        ));
+        echo(&shell, &model, "key-login").await;
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(server.password_attempts.load(Ordering::SeqCst), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn files_first_reuses_one_transport_until_the_last_idle_tab_closes() {
     timeout(DEADLINE, async {
         let server = TestServer::start(Behavior::Nested).await;
