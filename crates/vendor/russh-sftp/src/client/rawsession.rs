@@ -397,7 +397,7 @@ impl RawSftpSession {
         let request = self.send(Some(id), Close { id, handle }.into())?;
         if self
             .handles
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |h| h.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |h| h.checked_sub(1))
             .is_err()
         {
             warn!("attempt to close more handles than exist");
