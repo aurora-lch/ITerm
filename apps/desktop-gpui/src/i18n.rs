@@ -1,20 +1,35 @@
-use std::sync::LazyLock;
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 use unic_langid::LanguageIdentifier;
 
-const ENGLISH: &[&str] = &[
-    include_str!("../locales/en/main.ftl"),
-    include_str!("../locales/en/connection.ftl"),
-    include_str!("../locales/en/files.ftl"),
-    include_str!("../locales/en/transfers-backend.ftl"),
-];
-const SIMPLIFIED_CHINESE: &[&str] = &[
-    include_str!("../locales/zh-Hans/main.ftl"),
-    include_str!("../locales/zh-Hans/connection.ftl"),
-    include_str!("../locales/zh-Hans/files.ftl"),
-    include_str!("../locales/zh-Hans/transfers-backend.ftl"),
-];
+mod locale_files;
+
+fn packaged_locales(executable: &Path) -> PathBuf {
+    let dir = executable
+        .parent()
+        .expect("executable has a parent directory");
+    if cfg!(target_os = "macos") && dir.ends_with("Contents/MacOS") {
+        return dir.with_file_name("Resources").join("locales");
+    }
+    dir.join("locales")
+}
+
+fn locales_dir() -> PathBuf {
+    let packaged = packaged_locales(&env::current_exe().expect("locate ITerm executable"));
+    // For an unpackaged cargo run or cargo test, Cargo supplies the source directory.
+    if !packaged.is_dir()
+        && env::var("CARGO_PKG_NAME").as_deref() == Ok(env!("CARGO_PKG_NAME"))
+        && let Some(manifest) = env::var_os("CARGO_MANIFEST_DIR")
+    {
+        return PathBuf::from(manifest).join("locales");
+    }
+    packaged
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Language {
@@ -63,18 +78,27 @@ pub(crate) fn component_locale() -> &'static str {
 
 type Bundle = FluentBundle<FluentResource>;
 
-fn bundle(tag: &str, sources: &[&str]) -> Bundle {
+fn load_bundle(locales: &Path, tag: &str) -> Bundle {
     let mut bundle = Bundle::new_concurrent(vec![tag.parse().expect("valid bundled language tag")]);
     // Both UI languages are LTR. Keep interpolated paths, fingerprints and diagnostics verbatim.
     bundle.set_use_isolating(false);
-    for source in sources {
-        let resource =
-            FluentResource::try_new((*source).to_owned()).expect("valid Fluent resource");
-        bundle
-            .add_resource(resource)
-            .expect("unique Fluent message IDs");
+    let directory = locales.join(tag);
+    for name in locale_files::CATALOG_FILES {
+        let path = directory.join(name);
+        if let Err(error) = add_file(&mut bundle, &path) {
+            eprintln!("Could not load {}: {error}", path.display());
+        }
     }
     bundle
+}
+
+fn add_file(bundle: &mut Bundle, path: &Path) -> io::Result<()> {
+    let source = fs::read_to_string(path)?;
+    let resource = FluentResource::try_new(source)
+        .map_err(|(_, errors)| io::Error::new(io::ErrorKind::InvalidData, format!("{errors:?}")))?;
+    bundle
+        .add_resource(resource)
+        .map_err(|errors| io::Error::new(io::ErrorKind::InvalidData, format!("{errors:?}")))
 }
 
 struct Catalogs {
@@ -83,6 +107,14 @@ struct Catalogs {
 }
 
 impl Catalogs {
+    fn load(locales: &Path, language: Language) -> Self {
+        Self {
+            english: load_bundle(locales, "en"),
+            selected: (language == Language::SimplifiedChinese)
+                .then(|| load_bundle(locales, "zh-Hans")),
+        }
+    }
+
     fn format(&self, id: &str, args: Option<&FluentArgs<'_>>) -> String {
         self.selected
             .iter()
@@ -97,11 +129,7 @@ impl Catalogs {
     }
 }
 
-static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| Catalogs {
-    english: bundle("en", ENGLISH),
-    selected: (*LANGUAGE == Language::SimplifiedChinese)
-        .then(|| bundle("zh-Hans", SIMPLIFIED_CHINESE)),
-});
+static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| Catalogs::load(&locales_dir(), *LANGUAGE));
 
 pub(crate) fn tr(id: &str) -> String {
     CATALOGS.format(id, None)
@@ -149,10 +177,21 @@ mod tests {
 
     #[test]
     fn missing_translation_uses_english_with_original_arguments() {
-        let catalogs = Catalogs {
-            english: bundle("en", &["open = Open { $path }"]),
-            selected: Some(bundle("zh-Hans", &["close = 关闭"])),
+        let app = tempfile::tempdir().unwrap();
+        let (executable, locales) = if cfg!(target_os = "macos") {
+            (
+                app.path().join("ITerm.app/Contents/MacOS/desktop-gpui"),
+                app.path().join("ITerm.app/Contents/Resources/locales"),
+            )
+        } else {
+            (app.path().join("desktop-gpui"), app.path().join("locales"))
         };
+        for tag in ["en", "zh-Hans"] {
+            fs::create_dir_all(locales.join(tag)).unwrap();
+        }
+        fs::write(locales.join("en/files.ftl"), "open = Open { $path }").unwrap();
+        fs::write(locales.join("zh-Hans/main.ftl"), "close = 关闭").unwrap();
+        let catalogs = Catalogs::load(&packaged_locales(&executable), Language::SimplifiedChinese);
         let args = FluentArgs::from_iter([("path", "/资料/{a}.txt")]);
         assert_eq!(catalogs.format("open", Some(&args)), "Open /资料/{a}.txt");
         assert_eq!(catalogs.format("close", None), "关闭");
@@ -160,10 +199,8 @@ mod tests {
 
     #[test]
     fn upload_counts_and_filenames_are_formatted_in_the_selected_language() {
-        let english = Catalogs {
-            english: bundle("en", ENGLISH),
-            selected: None,
-        };
+        let locales = locales_dir();
+        let english = Catalogs::load(&locales, Language::English);
         let mut args = FluentArgs::new();
         args.set("name", "资料/{a}.bin");
         args.set("count", 1);
@@ -177,10 +214,7 @@ mod tests {
             "Uploaded 资料/{a}.bin (2 bytes)."
         );
 
-        let chinese = Catalogs {
-            selected: Some(bundle("zh-Hans", SIMPLIFIED_CHINESE)),
-            ..english
-        };
+        let chinese = Catalogs::load(&locales, Language::SimplifiedChinese);
         assert_eq!(
             chinese.format("files-uploaded", Some(&args)),
             "已上传 资料/{a}.bin（2 字节）。"

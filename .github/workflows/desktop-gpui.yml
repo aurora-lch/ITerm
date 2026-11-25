@@ -63,7 +63,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ITerm-windows-x64
-          path: target/release/desktop-gpui.exe
+          path: |
+            target/release/desktop-gpui.exe
+            target/release/locales/
           if-no-files-found: error
 
   macos-release:

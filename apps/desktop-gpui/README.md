@@ -37,14 +37,15 @@ From the repository root in PowerShell, run either build:
 ```
 
 The script loads the x64 developer environment and installs the stable x64 MSVC
-Rust toolchain if needed. Run the resulting executable directly, or open the
-Debug executable in Visual Studio to set breakpoints.
+Rust toolchain if needed. It copies the `locales` folder next to the executable.
+Keep the two together when distributing ITerm. Run the resulting executable
+directly, or open the Debug executable in Visual Studio to set breakpoints.
 Leave **Remember password** unchecked on Windows. **Save connection** stores
 profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
 trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
 The **Desktop GPUI** GitHub Actions workflow runs the same Release scripts on
-native runners. Download the Windows executable or zipped macOS app from the
+native runners. Download the Windows executable with its translations or the zipped macOS app from the
 workflow run's **Artifacts** section.
 
 ## Interface language
@@ -53,8 +54,11 @@ At startup the client picks the first supported language in the system's preferr
 language list. English and Simplified Chinese are available. If neither matches,
 the client uses English. Restart the app after changing your language preferences.
 
-Translations for the connection dialog, terminal controls, and SFTP files panel
-are embedded from `locales/en` and `locales/zh-Hans`. When adding a shared SSH message, add its ID to the check in `tests/localization.rs`.
+ITerm loads Fluent (`.ftl`) translations from `ITerm.app/Contents/Resources/locales/`
+on macOS and from `locales` next to the executable on Windows. During development,
+`cargo run` can read the package's `locales` directory directly. Restart ITerm to
+load updated translations. Missing messages in the selected language fall back to English.
+When adding a shared SSH message, add its ID to the check in `tests/localization.rs`.
 
 ## Open a local terminal
 

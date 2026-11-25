@@ -1,32 +1,32 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use fluent_syntax::ast::{Entry, Expression, InlineExpression, Pattern, PatternElement};
 
-const ENGLISH: &str = concat!(
-    include_str!("../locales/en/connection.ftl"),
-    "\n",
-    include_str!("../locales/en/files.ftl"),
-    "\n",
-    include_str!("../locales/en/transfers-backend.ftl"),
-    "\n",
-    include_str!("../locales/en/main.ftl")
-);
-const CHINESE: &str = concat!(
-    include_str!("../locales/zh-Hans/connection.ftl"),
-    "\n",
-    include_str!("../locales/zh-Hans/files.ftl"),
-    "\n",
-    include_str!("../locales/zh-Hans/transfers-backend.ftl"),
-    "\n",
-    include_str!("../locales/zh-Hans/main.ftl")
-);
+#[path = "../src/i18n/locale_files.rs"]
+mod locale_files;
 
-fn bundle(locale: &str, source: &'static str) -> FluentBundle<FluentResource> {
+fn source(locale: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("locales")
+        .join(locale);
+    locale_files::CATALOG_FILES
+        .map(|name| {
+            let path = dir.join(name);
+            fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        })
+        .join("\n")
+}
+
+fn bundle(locale: &str) -> FluentBundle<FluentResource> {
     let mut bundle = FluentBundle::new(vec![locale.parse().unwrap()]);
     bundle.set_use_isolating(false);
     bundle
-        .add_resource(FluentResource::try_new(source.to_owned()).unwrap())
+        .add_resource(FluentResource::try_new(source(locale)).unwrap())
         .unwrap();
     bundle
 }
@@ -97,19 +97,22 @@ fn message_arguments(source: &str) -> BTreeMap<&str, BTreeSet<&str>> {
 
 #[test]
 fn desktop_translations_preserve_all_message_ids_and_arguments() {
-    assert_eq!(message_arguments(ENGLISH), message_arguments(CHINESE));
+    assert_eq!(
+        message_arguments(&source("en")),
+        message_arguments(&source("zh-Hans"))
+    );
 }
 
 #[test]
 fn transfer_messages_preserve_filenames_and_format_byte_counts() {
     let name = "资料 {草稿}.txt";
-    for (locale, source, count, bytes) in [
-        ("en", ENGLISH, 1, "1 byte)"),
-        ("en", ENGLISH, 2, "2 bytes)"),
-        ("zh-Hans", CHINESE, 1, "1 字节"),
-        ("zh-Hans", CHINESE, 2, "2 字节"),
+    for (locale, count, bytes) in [
+        ("en", 1, "1 byte)"),
+        ("en", 2, "2 bytes)"),
+        ("zh-Hans", 1, "1 字节"),
+        ("zh-Hans", 2, "2 字节"),
     ] {
-        let messages = bundle(locale, source);
+        let messages = bundle(locale);
         let mut args = FluentArgs::new();
         args.set("name", name);
         args.set("count", count);
@@ -127,7 +130,7 @@ fn transfer_messages_preserve_filenames_and_format_byte_counts() {
 
 #[test]
 fn desktop_supports_the_shared_ssh_messages() {
-    let desktop = bundle("en", ENGLISH);
+    let desktop = bundle("en");
     for key in [
         "connection-connect",
         "connection-connecting",

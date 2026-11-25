@@ -26,8 +26,14 @@ if ($Release) {
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    rustup run --install stable-x86_64-pc-windows-msvc cargo build --locked -p desktop-gpui @profileArgs
+    $messages = rustup run --install stable-x86_64-pc-windows-msvc cargo build --locked -p desktop-gpui --message-format=json-render-diagnostics @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $executable = $messages | ConvertFrom-Json | Where-Object {
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'desktop-gpui' -and $_.executable
+    } | Select-Object -ExpandProperty executable
+    if (-not $executable) { throw 'Cargo did not report the desktop-gpui executable.' }
+
+    Copy-Item -LiteralPath 'apps/desktop-gpui/locales' -Destination (Split-Path -Parent $executable) -Recurse -Force
 } finally {
     Pop-Location
 }
