@@ -72,12 +72,26 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build macOS release app
+      - name: Build macOS release app and disk image
         run: ./scripts/build-macos-release.sh
+      - name: Verify the disk image and its bundled translations
+        run: |
+          image=target/release/bundle/dmg/ITerm.dmg
+          hdiutil verify "$image"
+          mount_dir=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          test -x "$mount_dir/ITerm.app/Contents/MacOS/desktop-gpui"
+          diff -r apps/desktop-gpui/locales "$mount_dir/ITerm.app/Contents/Resources/locales"
       - name: Archive the app with its executable permissions
         run: ditto -c -k --keepParent target/release/bundle/osx/ITerm.app ITerm-macOS.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ITerm-macOS
           path: ITerm-macOS.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ITerm-macOS-dmg
+          path: target/release/bundle/dmg/ITerm.dmg
           if-no-files-found: error
