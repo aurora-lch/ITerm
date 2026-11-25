@@ -7,6 +7,9 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".vsconfig"
+      - "scripts/build-*.ps1"
+      - "scripts/build-*.sh"
       - ".github/workflows/desktop-gpui.yml"
   push:
     branches: [main]
@@ -15,7 +18,11 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".vsconfig"
+      - "scripts/build-*.ps1"
+      - "scripts/build-*.sh"
       - ".github/workflows/desktop-gpui.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,6 +50,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build Windows debug executable
-        run: cargo +stable build --locked -p desktop-gpui
+        run: ./scripts/build-windows.ps1
       - name: Exercise the local shell through ConPTY
-        run: cargo +stable test --locked -p local-terminal
+        run: cargo +stable-x86_64-pc-windows-msvc test --locked -p local-terminal
+
+  windows-release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows release executable
+        run: ./scripts/build-windows.ps1 -Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ITerm-windows-x64
+          path: target/release/desktop-gpui.exe
+          if-no-files-found: error
+
+  macos-release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS release app
+        run: ./scripts/build-macos-release.sh
+      - name: Archive the app with its executable permissions
+        run: ditto -c -k --keepParent target/release/bundle/osx/ITerm.app ITerm-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ITerm-macOS
+          path: ITerm-macOS.zip
+          if-no-files-found: error

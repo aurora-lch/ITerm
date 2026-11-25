@@ -15,31 +15,37 @@ rustup update stable
 cargo run --locked -p desktop-gpui
 ```
 
-The running app displays the ITerm icon in the Dock. To build a Finder-launchable
-app with the same icon, run the following from the repository root:
+To build a Release app for the current Mac's architecture, run the following
+from the repository root. The script installs the pinned version of `cargo-bundle`.
 
 ```sh
-cargo install cargo-bundle --locked
-cd apps/desktop-gpui
-cargo bundle --release
-open ../../target/release/bundle/osx/ITerm.app
+./scripts/build-macos-release.sh
+open target/release/bundle/osx/ITerm.app
 ```
 
-## Debug on Windows (x64)
+## Build on Windows (x64)
 
-Install Rust and Visual Studio 2022 Build Tools with **Desktop development with C++**
-and the Windows SDK. From the repository root in Developer PowerShell, run:
+Install [rustup](https://rustup.rs/) and use Visual Studio Installer to import
+the repository's [`.vsconfig`](../../.vsconfig) into Visual Studio 2022 Build Tools
+or Visual Studio 2022. It selects the MSVC compiler and Windows SDK, including
+the resource compiler and the HLSL shader compiler used in Release builds.
+From the repository root in PowerShell, run either build:
 
 ```powershell
-rustup toolchain install stable-x86_64-pc-windows-msvc
-cargo +stable-x86_64-pc-windows-msvc run --locked -p desktop-gpui
+.\scripts\build-windows.ps1           # target\debug\desktop-gpui.exe
+.\scripts\build-windows.ps1 -Release  # target\release\desktop-gpui.exe
 ```
 
-For breakpoints, build with the same command using `build` in place of `run`,
-then open `target/debug/desktop-gpui.exe` in Visual Studio and start debugging.
+The script loads the x64 developer environment and installs the stable x64 MSVC
+Rust toolchain if needed. Run the resulting executable directly, or open the
+Debug executable in Visual Studio to set breakpoints.
 Leave **Remember password** unchecked on Windows. **Save connection** stores
 profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
 trust file is `%USERPROFILE%\.ssh\known_hosts`.
+
+The **Desktop GPUI** GitHub Actions workflow runs the same Release scripts on
+native runners. Download the Windows executable or zipped macOS app from the
+workflow run's **Artifacts** section.
 
 ## Interface language
 
