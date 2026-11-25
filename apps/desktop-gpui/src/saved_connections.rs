@@ -226,7 +226,7 @@ impl ConnectionStore {
     }
 
     fn lock_file(&self) -> io::Result<File> {
-        let mut directory = fs::DirBuilder::new();
+        let directory = fs::DirBuilder::new();
         let mut options = OpenOptions::new();
         #[cfg(unix)]
         {
