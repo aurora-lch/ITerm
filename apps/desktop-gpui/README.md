@@ -15,13 +15,16 @@ rustup update stable
 cargo run --locked -p desktop-gpui
 ```
 
-To build a Release app for the current Mac's architecture, run the following
-from the repository root. The script installs the pinned version of `cargo-bundle`.
+To build a Release app and disk image for the current Mac's architecture, run
+the following from the repository root. The script installs the pinned version of
+`cargo-bundle`.
 
 ```sh
 ./scripts/build-macos-release.sh
 open target/release/bundle/osx/ITerm.app
 ```
+
+The disk image is written to `target/release/bundle/dmg/ITerm.dmg`.
 
 ## Build on Windows (x64)
 
@@ -45,8 +48,9 @@ profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
 trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
 The **Desktop GPUI** GitHub Actions workflow runs the same Release scripts on
-native runners. Download the Windows executable with its translations or the zipped macOS app from the
-workflow run's **Artifacts** section.
+native runners. The workflow run's **Artifacts** section includes the Windows
+executable with its translations, the zipped macOS app (`ITerm-macOS`), and the
+disk image (`ITerm-macOS-dmg`).
 
 ## Interface language
 
