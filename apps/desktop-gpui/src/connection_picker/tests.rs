@@ -29,6 +29,7 @@ fn profile(remember_password: bool) -> SavedConnection {
         username: "alice".into(),
         fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
         name: " Build server ".into(),
+        private_key: None,
         remember_password,
     }
 }
@@ -118,7 +119,7 @@ fn selecting_a_profile_without_a_saved_password_prompts_in_place(cx: &mut TestAp
             window.render_frame(cx);
             assert!(window.find("picker-password").visible());
             assert!(picker.read(cx).request.is_none());
-            let password = picker.read(cx).password.clone();
+            let password = picker.read(cx).secret.clone();
             password.update(cx, |input, cx| input.set_value(" one-time ", window, cx));
             window.click("connect-profile", cx);
         })
@@ -129,9 +130,57 @@ fn selecting_a_profile_without_a_saved_password_prompts_in_place(cx: &mut TestAp
         assert!(
             matches!(&request.auth, Authentication::Password(secret) if secret == " one-time ")
         );
-        assert!(picker.password.read(cx).value().is_empty());
+        assert!(picker.secret.read(cx).value().is_empty());
     });
     assert_eq!(store.password(&profile).unwrap(), None);
+}
+
+#[gpui_kit::test]
+fn key_profile_picker_prompts_for_an_optional_one_time_passphrase(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
+    let mut profile = profile(false);
+    let key_path = directory.path().join("build_key");
+    profile.private_key = Some(key_path.to_str().unwrap().into());
+    store.save(&profile, None).unwrap();
+    let (window, picker) = open(store, cx);
+    for passphrase in ["", " key secret "] {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(format!("profile-{}", profile.id), cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("picker-passphrase").visible());
+                assert!(window.try_find("picker-password").is_none());
+                let input = picker.read(cx).secret.clone();
+                input.update(cx, |field, cx| field.set_value(passphrase, window, cx));
+                window.click("connect-profile", cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                let request = picker.read(cx).request.as_ref().unwrap();
+                let Authentication::PrivateKey {
+                    path,
+                    passphrase: value,
+                } = &request.auth
+                else {
+                    panic!("expected the saved private key");
+                };
+                assert_eq!(path, &key_path);
+                assert_eq!(
+                    value.as_deref(),
+                    (!passphrase.is_empty()).then_some(passphrase)
+                );
+                assert!(picker.read(cx).secret.read(cx).value().is_empty());
+                picker.update(cx, |picker, cx| picker.dismiss(window, cx));
+            })
+            .unwrap();
+    }
 }
 
 #[gpui_kit::test]

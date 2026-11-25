@@ -134,7 +134,7 @@ impl ListDelegate for Profiles {
 
 pub(crate) struct ConnectionPicker {
     list: Entity<ListState<Profiles>>,
-    password: Entity<InputState>,
+    secret: Entity<InputState>,
     store: Result<ConnectionStore, String>,
     selected: Option<SavedConnection>,
     loading: Option<Task<()>>,
@@ -159,7 +159,7 @@ impl ConnectionPicker {
         cx: &mut Context<Self>,
     ) -> Self {
         let list = cx.new(|cx| ListState::new(Profiles::default(), window, cx));
-        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let secret = cx.new(|cx| InputState::new(window, cx).masked(true));
         let list_events = cx.subscribe_in(&list, window, |this, list, event, window, cx| {
             if let ListEvent::Confirm(ix) = event {
                 let profiles = &list.read(cx).delegate().0;
@@ -170,14 +170,14 @@ impl ConnectionPicker {
                 }
             }
         });
-        let input_events = cx.subscribe_in(&password, window, |this, _, event, window, cx| {
+        let input_events = cx.subscribe_in(&secret, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_password(window, cx);
+                this.submit_secret(window, cx);
             }
         });
         let mut picker = Self {
             list,
-            password,
+            secret,
             store,
             selected: None,
             loading: None,
@@ -264,7 +264,7 @@ impl ConnectionPicker {
         self.busy = false;
         self.error = None;
         self.selected = None;
-        self.clear_password(window, cx);
+        self.clear_secret(window, cx);
         self.list.update(cx, |list, cx| {
             list.set_selected_index(None, window, cx);
             cx.notify();
@@ -272,8 +272,8 @@ impl ConnectionPicker {
         cx.notify();
     }
 
-    fn clear_password(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.password
+    fn clear_secret(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secret
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
@@ -281,10 +281,10 @@ impl ConnectionPicker {
         if self.busy || self.preparing.is_some() || self.loading.is_some() {
             return;
         }
-        self.clear_password(window, cx);
+        self.clear_secret(window, cx);
         self.selected = Some(profile.clone());
         self.error = None;
-        if profile.remember_password {
+        if profile.remembers_password() {
             let Ok(store) = self.store.clone() else {
                 return;
             };
@@ -292,8 +292,9 @@ impl ConnectionPicker {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let config = profile.form(String::new()).ssh_config(known_hosts())?;
-                        ConnectRequest::with_password(config, store.connection_password(&profile)?)
+                        profile
+                            .form(store.connection_password(&profile)?)
+                            .connect_request(known_hosts())
                     })
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -306,14 +307,14 @@ impl ConnectionPicker {
         cx.notify();
     }
 
-    fn submit_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.preparing.is_some() {
             return;
         }
         let Some(profile) = &self.selected else {
             return;
         };
-        let form = profile.form(self.password.read(cx).value().to_string());
+        let form = profile.form(self.secret.read(cx).value().to_string());
         self.finish(form.connect_request(known_hosts()), window, cx);
     }
 
@@ -328,7 +329,7 @@ impl ConnectionPicker {
                 self.busy = true;
                 self.error = None;
                 self.request = Some(request);
-                self.clear_password(window, cx);
+                self.clear_secret(window, cx);
                 cx.emit(DialogEvent::Submit);
             }
             Err(error) => self.error = Some(error),
@@ -346,7 +347,7 @@ impl Focusable for ConnectionPicker {
         if self.busy || self.preparing.is_some() || self.loading.is_some() {
             self.focus.clone()
         } else if self.selected.is_some() {
-            self.password.focus_handle(cx)
+            self.secret.focus_handle(cx)
         } else {
             self.list.focus_handle(cx)
         }
@@ -446,7 +447,11 @@ impl Render for ConnectionPicker {
             );
         }
         if let Some(profile) = self.selected.as_ref().filter(|_| !pending) {
-            let label = tr("connection-password");
+            let (id, label) = if profile.private_key.is_some() {
+                ("picker-passphrase", tr("connection-passphrase"))
+            } else {
+                ("picker-password", tr("connection-password"))
+            };
             view = view.child(
                 div()
                     .flex()
@@ -454,11 +459,7 @@ impl Render for ConnectionPicker {
                     .gap_1()
                     .child(profile.list_title())
                     .child(div().text_sm().child(label.clone()))
-                    .child(
-                        Input::new(&self.password)
-                            .id("picker-password")
-                            .aria_label(label),
-                    ),
+                    .child(Input::new(&self.secret).id(id).aria_label(label)),
             );
         }
         if can_cancel {
@@ -480,7 +481,7 @@ impl Render for ConnectionPicker {
                                 .primary()
                                 .label(tr("connection-connect"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_password(window, cx)
+                                    this.submit_secret(window, cx)
                                 })),
                         )
                     }),

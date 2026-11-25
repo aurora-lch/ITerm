@@ -16,7 +16,7 @@ use std::{
 use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig, SshSession, TerminalOptions};
 use russh::{
     Channel, ChannelId, Pty,
-    keys::{HashAlg, PrivateKey, ssh_key::Algorithm},
+    keys::{HashAlg, PrivateKey, PublicKey, ssh_key::Algorithm},
     server::{self, Auth, ChannelOpenHandle, Msg, Session},
 };
 use russh_sftp::protocol::{
@@ -88,7 +88,11 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start(behavior: Behavior) -> Self {
-        Self::start_with_root(behavior, None).await
+        Self::start_configured(behavior, None, None).await
+    }
+
+    pub async fn start_with_user_key(key: PublicKey) -> Self {
+        Self::start_configured(Behavior::Normal, None, Some(key)).await
     }
 
     pub async fn start_filesystem(root: &Path) -> Self {
@@ -96,10 +100,14 @@ impl TestServer {
     }
 
     pub async fn start_filesystem_with_behavior(root: &Path, behavior: Behavior) -> Self {
-        Self::start_with_root(behavior, Some(root.canonicalize().unwrap())).await
+        Self::start_configured(behavior, Some(root.canonicalize().unwrap()), None).await
     }
 
-    async fn start_with_root(behavior: Behavior, root: Option<PathBuf>) -> Self {
+    async fn start_configured(
+        behavior: Behavior,
+        root: Option<PathBuf>,
+        user_key: Option<PublicKey>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -134,6 +142,7 @@ impl TestServer {
         let resizes = PtySizes::default();
         let reads = ReadTrace::default();
         let handler = SshHandler {
+            user_key,
             reads: reads.clone(),
             resizes: resizes.clone(),
             password_attempts: password_attempts.clone(),
@@ -256,6 +265,7 @@ impl Drop for TestServer {
 }
 
 struct SshHandler {
+    user_key: Option<PublicKey>,
     reads: ReadTrace,
     resizes: PtySizes,
     password_attempts: Arc<AtomicUsize>,
@@ -277,6 +287,7 @@ struct SshHandler {
 impl SshHandler {
     fn fork(&self) -> Self {
         Self {
+            user_key: self.user_key.clone(),
             reads: self.reads.clone(),
             resizes: self.resizes.clone(),
             password_attempts: self.password_attempts.clone(),
@@ -310,11 +321,27 @@ impl server::Handler for SshHandler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.password_attempts.fetch_add(1, Ordering::SeqCst);
-        Ok(if user == "tester" && password == "secret" {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        Ok(
+            if self.user_key.is_none() && user == "tester" && password == "secret" {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(
+            if user == "tester" && self.user_key.as_ref() == Some(key.public_key) {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
     }
 
     async fn channel_open_session(

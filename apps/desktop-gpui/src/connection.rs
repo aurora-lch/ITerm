@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig};
 
@@ -8,7 +8,8 @@ pub struct ConnectionForm {
     pub host: String,
     pub port: String,
     pub username: String,
-    pub password: String,
+    pub private_key: Option<String>,
+    pub secret: String,
     pub fingerprint: String,
 }
 
@@ -31,9 +32,9 @@ pub(crate) fn connection_address(username: &str, host: &str, port: u16) -> Strin
 }
 
 impl ConnectionForm {
-    pub fn connect_request(&self, known_hosts: Option<PathBuf>) -> Result<ConnectRequest, String> {
+    pub fn connect_request(self, known_hosts: Option<PathBuf>) -> Result<ConnectRequest, String> {
         let config = self.ssh_config(known_hosts)?;
-        ConnectRequest::with_password(config, self.password.clone())
+        ConnectRequest::new(config, self.private_key.as_deref(), self.secret)
     }
 
     pub fn ssh_config(&self, known_hosts: Option<PathBuf>) -> Result<SshConfig, String> {
@@ -67,14 +68,33 @@ impl ConnectionForm {
 }
 
 impl ConnectRequest {
-    pub fn with_password(config: SshConfig, password: String) -> Result<Self, String> {
-        if password.is_empty() {
-            return Err(tr("connection-enter-password"));
-        }
-        Ok(Self {
-            config,
-            auth: Authentication::Password(password),
-        })
+    pub fn new(
+        config: SshConfig,
+        private_key: Option<&str>,
+        secret: String,
+    ) -> Result<Self, String> {
+        let auth = match private_key {
+            Some(value) => {
+                if value.trim().is_empty() || value.contains('\0') {
+                    return Err(tr("connection-enter-private-key"));
+                }
+                let path = Path::new(value);
+                let path = if path.is_relative() {
+                    std::env::home_dir()
+                        .ok_or_else(|| tr("connection-no-home"))?
+                        .join(path.strip_prefix("~").unwrap_or(path))
+                } else {
+                    path.to_owned()
+                };
+                Authentication::PrivateKey {
+                    path,
+                    passphrase: (!secret.is_empty()).then_some(secret),
+                }
+            }
+            None if secret.is_empty() => return Err(tr("connection-enter-password")),
+            None => Authentication::Password(secret),
+        };
+        Ok(Self { config, auth })
     }
 }
 
@@ -89,7 +109,8 @@ mod tests {
             host: " example.com ".into(),
             port: "22".into(),
             username: " alice ".into(),
-            password: " secret ".into(),
+            private_key: None,
+            secret: " secret ".into(),
             fingerprint: String::new(),
         }
     }
@@ -111,11 +132,44 @@ mod tests {
 
     #[test]
     fn rejects_empty_password_without_trimming_password_whitespace() {
-        let mut form = form();
-        form.password.clear();
-        assert!(form.connect_request(Some("/trust".into())).is_err());
-        form.password = " ".into();
-        assert!(form.connect_request(Some("/trust".into())).is_ok());
+        for (secret, expected) in [("", false), (" ", true)] {
+            let mut form = form();
+            form.secret = secret.into();
+            assert_eq!(
+                form.connect_request(Some("/trust".into())).is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn key_login_expands_home_and_accepts_an_empty_passphrase() {
+        for (entry, secret, expected) in [
+            ("~/.ssh/build key", "", None),
+            (".ssh/build key", " pass phrase ", Some(" pass phrase ")),
+        ] {
+            let mut form = form();
+            form.private_key = Some(entry.into());
+            form.secret = secret.into();
+            let request = form.connect_request(Some("/trust".into())).unwrap();
+            let Authentication::PrivateKey { path, passphrase } = request.auth else {
+                panic!("expected private key authentication");
+            };
+            assert_eq!(path, std::env::home_dir().unwrap().join(".ssh/build key"));
+            assert_eq!(passphrase.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn key_login_requires_a_path_even_when_a_secret_is_present() {
+        for path in ["", "  ", "a\0b"] {
+            let mut form = form();
+            form.private_key = Some(path.into());
+            assert_eq!(
+                form.connect_request(Some("/trust".into())).err(),
+                Some(tr("connection-enter-private-key"))
+            );
+        }
     }
 
     #[test]
@@ -138,8 +192,8 @@ mod tests {
 
     #[test]
     fn explicit_fingerprint_overrides_known_hosts_and_absent_trust_is_an_error() {
+        assert!(form().connect_request(None).is_err());
         let mut form = form();
-        assert!(form.connect_request(None).is_err());
         form.fingerprint = " SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG ".into();
         let request = form.connect_request(None).unwrap();
         assert_eq!(
