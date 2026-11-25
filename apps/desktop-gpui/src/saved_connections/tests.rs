@@ -185,7 +185,10 @@ fn failed_publication_restores_the_old_keychain_value() {
         fn write(&self, account: &str, value: Option<&str>) -> Result<(), String> {
             self.passwords.write(account, value)?;
             if fs::remove_file(self.directory.join("interrupt")).is_ok() {
-                fs::rename(&self.directory, self.directory.with_extension("moved")).unwrap();
+                // Block publication while leaving the open lock and staged file in place.
+                let target = self.directory.join("connections.json");
+                fs::rename(&target, target.with_extension("bak")).unwrap();
+                fs::create_dir(&target).unwrap();
             }
             Ok(())
         }
@@ -208,7 +211,9 @@ fn failed_publication_restores_the_old_keychain_value() {
         updated.private_key = key.map(str::to_owned);
         fs::write(directory.join("interrupt"), "").unwrap();
         assert!(store.save(&updated, replacement).is_err());
-        fs::rename(directory.with_extension("moved"), &directory).unwrap();
+        let target = directory.join("connections.json");
+        fs::remove_dir(&target).unwrap();
+        fs::rename(target.with_extension("bak"), target).unwrap();
         assert_eq!(store.list().unwrap(), std::slice::from_ref(&original));
         assert_eq!(
             store.password(&original).unwrap().as_deref(),
