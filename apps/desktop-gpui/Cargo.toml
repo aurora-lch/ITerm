@@ -7,6 +7,7 @@ edition = "2024"
 name = "ITerm"
 identifier = "com.aurora-lch.ITerm.desktop"
 icon = ["assets/app-icon/ITerm.icns"]
+resources = ["locales"]
 
 [build-dependencies]
 embed-resource = "3"
