@@ -45,6 +45,7 @@ connection-name-placeholder = Defaults to user@host:port
 connection-save = Save connection
 connection-remember-password = Remember password
 connection-save-hint = Connect saves the profile before dialing. Remembered passwords go in macOS Keychain.
+connection-save-hint-windows = Connect saves the profile before dialing. Remembered passwords go in Windows Credential Manager.
 connection-save-key-hint = Connect saves the profile and private key path before dialing. Your passphrase is used for this connection only.
 connection-saved-password-hint = Saved if details match
 connection-storage-unavailable = Saved connections are unavailable.
@@ -55,14 +56,15 @@ connection-read-error = Could not read saved connections: { $error }
 connection-invalid-json = Invalid connections.json at line { $line }, column { $column }.
 connection-profile-changed = The saved connection changed. Reopen the connection dialog.
 connection-enter-saved-password = Enter a password to remember for this connection.
-connection-keychain-rollback = { $error }. Also failed to restore the Keychain entry: { $rollback }
+connection-keychain-rollback = { $error }. Also failed to restore the saved password: { $rollback }
 connection-lock-error = Could not lock saved connections: { $error }
 connection-expected-directory = expected a directory at ~/.ITerm
 connection-save-error = Could not save connections.json: { $error }
-connection-invalid-keychain-password = The Keychain password is not valid UTF-8.
-connection-read-keychain = Could not read the Keychain password: { $error }
-connection-write-keychain = Could not update the Keychain password: { $error }
-connection-no-keychain = Password storage requires macOS Keychain.
+connection-invalid-keychain-password = The saved password is not valid UTF-8.
+connection-read-keychain = Could not read the saved password: { $error }
+connection-write-keychain = Could not update the saved password: { $error }
+connection-no-keychain = Password storage is unavailable on this platform.
+connection-windows-password-too-long = Windows Credential Manager accepts up to 2,560 UTF-8 bytes per password. Clear Save connection to use this password just once.
 
 ## Session errors
 

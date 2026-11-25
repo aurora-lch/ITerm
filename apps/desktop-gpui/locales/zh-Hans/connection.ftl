@@ -45,6 +45,7 @@ connection-name-placeholder = 默认为 用户名@主机:端口
 connection-save = 保存连接
 connection-remember-password = 记住密码
 connection-save-hint = 点击“连接”会先保存连接信息，再连接服务器。记住的密码将存入 macOS 钥匙串。
+connection-save-hint-windows = 点击“连接”会先保存连接信息，再连接服务器。记住的密码将存入 Windows 凭据管理器。
 connection-save-key-hint = 点击“连接”会先保存连接信息和私钥路径，再连接服务器。私钥口令仅用于本次连接。
 connection-saved-password-hint = 连接信息匹配时使用已存密码
 connection-storage-unavailable = 无法使用已保存的连接。
@@ -55,14 +56,15 @@ connection-read-error = 无法读取已保存的连接：{ $error }
 connection-invalid-json = connections.json 第 { $line } 行第 { $column } 列的格式有误。
 connection-profile-changed = 已保存的连接已更改。请重新打开连接对话框。
 connection-enter-saved-password = 请输入要为此连接记住的密码。
-connection-keychain-rollback = { $error }。恢复钥匙串条目时也发生了错误：{ $rollback }
+connection-keychain-rollback = { $error }。恢复已保存的密码时也发生了错误：{ $rollback }
 connection-lock-error = 无法锁定已保存的连接：{ $error }
 connection-expected-directory = ~/.ITerm 必须是目录
 connection-save-error = 无法保存 connections.json：{ $error }
-connection-invalid-keychain-password = 钥匙串中保存的密码不是有效的 UTF-8 文本。
-connection-read-keychain = 无法读取钥匙串中的密码：{ $error }
-connection-write-keychain = 无法更新钥匙串中的密码：{ $error }
-connection-no-keychain = 保存密码需要 macOS 钥匙串。
+connection-invalid-keychain-password = 已保存的密码不是有效的 UTF-8 文本。
+connection-read-keychain = 无法读取已保存的密码：{ $error }
+connection-write-keychain = 无法更新已保存的密码：{ $error }
+connection-no-keychain = 当前平台不支持保存密码。
+connection-windows-password-too-long = Windows 凭据管理器最多可保存 2,560 个 UTF-8 字节的密码。取消勾选“保存连接”即可仅在本次连接中使用该密码。
 
 ## Session errors
 

@@ -766,6 +766,8 @@ impl Render for ConnectionDialog {
                         .text_color(cx.theme().muted_foreground)
                         .child(tr(if self.use_private_key {
                             "connection-save-key-hint"
+                        } else if cfg!(windows) {
+                            "connection-save-hint-windows"
                         } else {
                             "connection-save-hint"
                         })),

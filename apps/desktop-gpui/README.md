@@ -40,9 +40,10 @@ The script loads the x64 developer environment and installs the stable x64 MSVC
 Rust toolchain if needed. It copies the `locales` folder next to the executable.
 Keep the two together when distributing ITerm. Run the resulting executable
 directly, or open the Debug executable in Visual Studio to set breakpoints.
-Leave **Remember password** unchecked on Windows. **Save connection** stores
-profiles in `%USERPROFILE%\.ITerm\connections.json`, and the default SSH
-trust file is `%USERPROFILE%\.ssh\known_hosts`.
+**Save connection** stores profiles in `%USERPROFILE%\.ITerm\connections.json`.
+**Remember password** saves the SSH password as a generic credential in Windows
+Credential Manager for the current user on this PC. A standard Windows account
+can use this feature. The default SSH trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
 The **Desktop GPUI** GitHub Actions workflow runs the same Release scripts on
 native runners. Download the Windows executable with its translations or the zipped macOS app from the
@@ -120,7 +121,7 @@ Clicking **Connect** saves the profile in `~/.ITerm/connections.json` before
 opening the SSH session. The directory and file are private to your user account.
 
 Select a saved connection to restore its settings. **Remember password** stores
-the password in the macOS Keychain. Leave the password field empty to use the
+the password in macOS Keychain or Windows Credential Manager. Leave the password field empty to use the
 remembered password, or type a new one to replace it. To forget a password,
 clear **Remember password** and submit the saved connection. Switching that saved
 profile to public key authentication also removes its remembered password. For
