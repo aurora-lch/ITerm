@@ -1,5 +1,3 @@
-use crate::i18n::tr;
-
 pub(super) trait Passwords: Send + Sync {
     fn read(&self, account: &str) -> Result<Option<String>, String>;
     fn write(&self, account: &str, password: Option<&str>) -> Result<(), String>;
@@ -10,7 +8,7 @@ pub(super) struct SystemKeychain;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use crate::i18n::tr_args;
+    use crate::i18n::{tr, tr_args};
     use security_framework::passwords::{
         PasswordOptions, delete_generic_password, generic_password, set_generic_password,
     };
@@ -47,14 +45,17 @@ mod macos {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Passwords for SystemKeychain {
     fn read(&self, _: &str) -> Result<Option<String>, String> {
-        Err(tr("connection-no-keychain"))
+        Err(crate::i18n::tr("connection-no-keychain"))
     }
 
     fn write(&self, _: &str, _: Option<&str>) -> Result<(), String> {
-        Err(tr("connection-no-keychain"))
+        Err(crate::i18n::tr("connection-no-keychain"))
     }
 }
 

@@ -185,7 +185,10 @@ fn failed_publication_restores_the_old_keychain_value() {
         fn write(&self, account: &str, value: Option<&str>) -> Result<(), String> {
             self.passwords.write(account, value)?;
             if fs::remove_file(self.directory.join("interrupt")).is_ok() {
-                fs::rename(&self.directory, self.directory.with_extension("moved")).unwrap();
+                // Block publication while leaving the open lock and staged file in place.
+                let target = self.directory.join("connections.json");
+                fs::rename(&target, target.with_extension("bak")).unwrap();
+                fs::create_dir(&target).unwrap();
             }
             Ok(())
         }
@@ -208,7 +211,9 @@ fn failed_publication_restores_the_old_keychain_value() {
         updated.private_key = key.map(str::to_owned);
         fs::write(directory.join("interrupt"), "").unwrap();
         assert!(store.save(&updated, replacement).is_err());
-        fs::rename(directory.with_extension("moved"), &directory).unwrap();
+        let target = directory.join("connections.json");
+        fs::remove_dir(&target).unwrap();
+        fs::rename(target.with_extension("bak"), target).unwrap();
         assert_eq!(store.list().unwrap(), std::slice::from_ref(&original));
         assert_eq!(
             store.password(&original).unwrap().as_deref(),
@@ -219,24 +224,65 @@ fn failed_publication_restores_the_old_keychain_value() {
     assert!(store.passwords.read(&original.account()).unwrap().is_none());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
+struct RemoveTestCredential(String);
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Drop for RemoveTestCredential {
+    fn drop(&mut self) {
+        let _ = SystemKeychain.write(&self.0, None);
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
-#[ignore = "creates a temporary SSH password in the current user's unlocked macOS Keychain"]
+#[ignore = "creates a temporary SSH password in the current user's credential store"]
 fn native_keychain_round_trip() {
     // Each run owns a unique account, even if a previous test was interrupted.
     let tmp = tempfile::tempdir().unwrap();
     let directory = tmp.path().join(".ITerm");
     let store = ConnectionStore::new(directory.clone());
     let mut profile = example();
-    let secret = format!("ITerm test {}", Uuid::new_v4());
+    let _cleanup = RemoveTestCredential(profile.account());
+    let secret = format!(" ITerm 测试 🔑 {} ", Uuid::new_v4());
     store.save_edit(&profile, None, Some(&secret)).unwrap();
 
     // Reopen the store to exercise retrieval across independent instances.
     let reopened = ConnectionStore::new(directory);
-    let from_keychain = reopened.password(&profile).unwrap();
+    assert_eq!(
+        reopened.password(&profile).unwrap().as_deref(),
+        Some(secret.as_str())
+    );
+    reopened
+        .save_edit(&profile, Some(&profile), Some("replacement"))
+        .unwrap();
+    assert_eq!(
+        store.password(&profile).unwrap().as_deref(),
+        Some("replacement")
+    );
     let original = profile.clone();
     profile.remember_password = false;
     reopened.save_edit(&profile, Some(&original), None).unwrap();
-    assert_eq!(from_keychain.as_deref(), Some(secret.as_str()));
+    assert!(SystemKeychain.read(&profile.account()).unwrap().is_none());
+    assert!(SystemKeychain.write(&profile.account(), None).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "creates a temporary Windows generic credential"]
+fn native_windows_password_limits_and_target_identity() {
+    let mut profile = example();
+    let account = profile.account();
+    let _cleanup = RemoveTestCredential(account.clone());
+    let limit = "🔑".repeat(640); // 2,560 UTF-8 bytes
+    SystemKeychain.write(&account, Some(&limit)).unwrap();
+    assert!(
+        SystemKeychain
+            .write(&account, Some(&(limit.clone() + "x")))
+            .is_err()
+    );
+    assert_eq!(SystemKeychain.read(&account).unwrap(), Some(limit));
+
+    profile.username = "Alice".into();
     assert!(SystemKeychain.read(&profile.account()).unwrap().is_none());
 }
