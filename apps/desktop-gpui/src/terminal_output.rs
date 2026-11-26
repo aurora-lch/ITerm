@@ -100,7 +100,10 @@ impl TerminalOutput {
     pub fn finish(&mut self) -> Vec<Vec<u8>> {
         let replies = {
             let mut model = self.model.lock();
-            model.finish_synchronized_update();
+            if let Some(deadline) = model.synchronized_update_deadline() {
+                // At EOF, flush the pending frame without waiting for its deadline.
+                model.expire_synchronized_update(deadline);
+            }
             Self::host_events(&mut model)
         };
         self.invalidate();
@@ -221,8 +224,10 @@ mod tests {
     #[test]
     fn closing_output_commits_the_last_synchronized_frame() {
         let (mut output, redraws) = output();
-        output.feed_chunk(b"\x1b[?2026hlast");
-        output.finish();
+        assert!(output.feed_chunk(b"\x1b[?2026hlast\x1b[6n").is_empty());
+        redraws.try_recv().unwrap();
+
+        assert_eq!(output.finish(), [b"\x1b[1;5R".to_vec()]);
         assert!(text(&output.model).contains("last"));
         assert!(output.deadline().is_none());
         assert_eq!(redraws.len(), 1);
