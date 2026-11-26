@@ -66,17 +66,15 @@ fn moving_through_profiles_only_connects_on_confirmation(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn cards_fit_a_narrow_picker_and_scroll_to_the_create_action(cx: &mut TestAppContext) {
+fn new_connection_stays_visible_while_browsing_a_narrow_picker(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
-    let mut first = String::new();
+    let mut cards = Vec::new();
     for index in 0..8 {
         let mut profile = profile(false);
         profile.host = format!("{index}.{}.example", "long-hostname".repeat(4));
         store.save(&profile, None).unwrap();
-        if index == 0 {
-            first = format!("profile-{}", profile.id);
-        }
+        cards.push(format!("profile-{}", profile.id));
     }
     let (window, picker) = open(store, cx);
     cx.simulate_window_resize(
@@ -88,16 +86,99 @@ fn cards_fit_a_narrow_picker_and_scroll_to_the_create_action(cx: &mut TestAppCon
             picker.update(cx, |picker, cx| picker.focus(window, cx));
             window.render_frame(cx);
             let pane = window.find("connection-picker").bounds();
-            let card = window.find(first).bounds();
+            let card = window.find(cards.first().unwrap().clone()).bounds();
             assert!(card.left() > pane.left() && card.right() < pane.right());
-            for _ in 0..9 {
+            let create = window.find("create-connection").bounds();
+            assert!(create.top() >= pane.top() && create.bottom() <= card.top());
+            for _ in 0..8 {
                 window.press("down", cx);
             }
-            let create = window.find("create-connection").bounds();
-            assert!(create.top() >= pane.top() && create.bottom() <= pane.bottom());
+            assert_eq!(window.find("create-connection").bounds(), create);
+            let last = window.find(cards.last().unwrap().clone()).bounds();
+            assert!(last.top() >= create.bottom() && last.bottom() <= pane.bottom());
             assert!(!picker.read(cx).has_selection());
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn filtering_profiles_confirms_the_visible_match(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
+    let first = profile(false);
+    let mut target = profile(false);
+    target.name = "部署".into();
+    target.username = "release".into();
+    target.host = "deploy.example".into();
+    store.save(&first, None).unwrap();
+    store.save(&target, None).unwrap();
+    let (window, picker) = open(store, cx);
+    window
+        .update(cx, |_, window, cx| {
+            picker.update(cx, |picker, cx| picker.focus(window, cx));
+            window.render_frame(cx);
+            window.input("DEPLOYx", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("picker-no-matches").visible());
+            window.press("backspace", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(format!("profile-{}", first.id)).is_none());
+            assert!(window.find(format!("profile-{}", target.id)).visible());
+            assert!(!picker.read(cx).has_selection());
+            window.press("enter", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(picker.read(cx).display_name(cx), target.name));
+}
+
+#[gpui_kit::test]
+fn empty_search_results_allow_refining_or_clearing_the_query(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
+    let first = profile(false);
+    let mut target = profile(false);
+    target.name = "部署".into();
+    target.username = "release".into();
+    store.save(&first, None).unwrap();
+    store.save(&target, None).unwrap();
+    let (window, picker) = open(store, cx);
+    let list = cx.update(|cx| picker.read(cx).list.clone());
+    for (query, matches_first, matches_target) in [
+        ("missing", false, false),
+        ("部署", false, true),
+        (" RELEASE ", false, true),
+        ("", true, true),
+    ] {
+        window
+            .update(cx, |_, window, cx| {
+                list.update(cx, |list, cx| list.set_query(query, window, cx));
+                window.render_frame(cx);
+                for (profile, matched) in [(&first, matches_first), (&target, matches_target)] {
+                    assert_eq!(
+                        window.try_find(format!("profile-{}", profile.id)).is_some(),
+                        matched
+                    );
+                }
+                assert_eq!(
+                    window.try_find("picker-no-matches").is_some(),
+                    !matches_first && !matches_target
+                );
+                assert!(window.find("create-connection").visible());
+                assert!(!picker.read(cx).has_selection());
+            })
+            .unwrap();
+    }
 }
 
 #[gpui_kit::test]

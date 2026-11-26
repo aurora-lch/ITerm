@@ -226,15 +226,16 @@ impl ConnectionStore {
     }
 
     fn lock_file(&self) -> io::Result<File> {
-        let directory = fs::DirBuilder::new();
         let mut options = OpenOptions::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            directory.mode(0o700);
             options.mode(0o600);
-        }
-        match directory.create(&self.directory) {
+            fs::DirBuilder::new().mode(0o700).create(&self.directory)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&self.directory);
+        match created {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 if !fs::symlink_metadata(&self.directory)?.is_dir() {

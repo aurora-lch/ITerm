@@ -81,5 +81,7 @@ session-input-too-large = 输入超过 1 MiB 限制，会话已关闭。
 ## Saved connection picker
 
 picker-title = 已保存的连接
+picker-search = 搜索名称、主机或用户名
+picker-no-matches = 没有找到匹配的连接。
 picker-loading = 正在读取已保存的连接…
 picker-reload = 重新读取连接

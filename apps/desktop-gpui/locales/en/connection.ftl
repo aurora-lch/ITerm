@@ -81,5 +81,7 @@ session-input-too-large = Input exceeds the 1 MiB limit. The session was closed.
 ## Saved connection picker
 
 picker-title = Saved connections
+picker-search = Search by name, host, or username
+picker-no-matches = No matching connections.
 picker-loading = Loading saved connections…
 picker-reload = Reload connections
