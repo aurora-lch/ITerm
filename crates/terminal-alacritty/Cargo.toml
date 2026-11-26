@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-alacritty_terminal = { version = "=0.26.0", default-features = false }
+alacritty_terminal.workspace = true

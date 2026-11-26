@@ -2,6 +2,9 @@
 resolver = "3"
 members = ["apps/desktop-gpui", "crates/core", "crates/local-terminal", "crates/terminal-alacritty"]
 
+[workspace.dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+
 [patch.crates-io]
 # russh-sftp 3.0.1 with pipelined transfer deadlines and bounded positional reads.
 russh-sftp = { path = "crates/vendor/russh-sftp" }
