@@ -574,7 +574,7 @@ fn shell_exit_and_transport_loss_have_independent_tab_lifetimes(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn create_card_opens_the_menu_dialog_from_either_picker(cx: &mut TestAppContext) {
+fn new_connection_opens_the_dialog_from_either_empty_picker(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     for section in ["ssh-view", "remote-files"] {
         app.click_when_visible(section, cx);
@@ -583,13 +583,17 @@ fn create_card_opens_the_menu_dialog_from_either_picker(cx: &mut TestAppContext)
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 let picker = window.find("connection-picker").bounds();
-                let card = window.find("create-connection").bounds();
-                assert!((picker.center().x - card.center().x).abs() <= px(1.));
+                let button = window.find("create-connection").bounds();
+                assert!((picker.center().x - button.center().x).abs() <= px(1.));
                 assert!(
-                    (picker.center().y - card.center().y).abs() <= px(1.),
-                    "{section}: {card:?} in {picker:?}"
+                    (picker.center().y - button.center().y).abs() <= px(1.),
+                    "{section}: {button:?} in {picker:?}"
                 );
-                window.click("create-connection", cx);
+                if section == "ssh-view" {
+                    window.press("enter", cx);
+                } else {
+                    window.click("create-connection", cx);
+                }
             })
             .unwrap();
         app.window
