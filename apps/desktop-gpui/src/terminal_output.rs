@@ -1,5 +1,6 @@
 //! Desktop-owned terminal model shared by the background parser and the UI.
 
+use alacritty_terminal::sync::FairMutex;
 use async_channel::Sender;
 use gpui_kit::component::ThemeMode;
 use std::{
@@ -7,7 +8,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use terminal_alacritty::{Event, FairMutex, Terminal, TerminalSize, WindowSize};
+use terminal_alacritty::{Event, Terminal, TerminalSize, WindowSize};
 
 use crate::terminal_palette::TerminalPalette;
 

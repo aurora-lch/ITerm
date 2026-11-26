@@ -13,6 +13,7 @@ resources = ["locales"]
 embed-resource = "3"
 
 [dependencies]
+alacritty_terminal.workspace = true
 chrono = "0.4"
 dirs = "5"
 fluent-bundle = "0.16"
