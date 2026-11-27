@@ -247,6 +247,10 @@ submission order as slots become available. Views sharing a connection share
 its queue. Each running upload opens its own SFTP channel. Cancelling a queued
 upload leaves both file paths untouched.
 
+Clients that journal partial files or publish through a temporary remote path
+can submit their worker with `manager.upload_scheduler(connection.id()).start(...)`.
+It uses the same upload slots and returns the same transfer handle as `start_upload`.
+
 `start_download` opens an independent SFTP channel immediately. Each running
 task reports `Running`, followed by `Completed { bytes }`, `Failed { error }` or
 `Cancelled`. The failure preserves the setup or transfer error for inspection.

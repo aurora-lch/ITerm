@@ -186,7 +186,7 @@ impl FilesSession {
                     FilesSessionEvent::ConfirmHostKey,
                 )
                 .await?;
-                FilesBackend::open(host, port, username, connection).await
+                FilesBackend::open(host, port, username, connection, &manager).await
             }
             .await;
             let event = match result {

@@ -180,7 +180,16 @@ async fn managed_uploads_share_two_slots_in_submission_order() {
             .unwrap()
     };
     let first = upload("/first");
-    let second = upload("/second");
+    let local = source.path().to_owned();
+    let second = manager
+        .upload_scheduler(connection.id())
+        .start(move |connection| async move {
+            let sftp = connection.open_sftp().await?;
+            let bytes =
+                iterm_core::sftp::upload_file(&sftp, local, "/second", Overwrite::Deny).await?;
+            Ok(Some(bytes))
+        })
+        .unwrap();
     let third = upload("/third");
     let cancelled = upload("/cancelled");
     let rejected = upload("/hello.bin"); // Already exists on the server.

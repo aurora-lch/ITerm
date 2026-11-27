@@ -306,6 +306,29 @@ impl Drop for ManagerInner {
     }
 }
 
+/// Connection-scoped entry point for custom uploads such as journaled desktop transfers.
+#[derive(Clone)]
+pub struct UploadScheduler {
+    owner: Weak<ManagerInner>,
+    connection_id: ConnectionId,
+}
+
+impl UploadScheduler {
+    /// Schedule an upload with application-specific progress, recovery or publication.
+    /// The worker starts after admission to the same queue as [`SessionManager::start_upload`].
+    /// Return the published byte count on success, or `Ok(None)` for a cooperative stop.
+    pub fn start<F>(
+        &self,
+        upload: impl FnOnce(SshConnection) -> F + Send + 'static,
+    ) -> Result<TransferHandle, SessionError>
+    where
+        F: Future<Output = Result<Option<u64>, TransferFailure>> + Send + 'static,
+    {
+        let inner = self.owner.upgrade().ok_or(SessionError::ShuttingDown)?;
+        SessionManager { inner }.start_transfer(self.connection_id, true, upload)
+    }
+}
+
 /// Cloneable application owner. The final manager drop cancels managed work and
 /// closes even externally retained managed connections. Prefer explicit shutdown
 /// while the runtime is alive to wait for transfer cancellation to finish.
@@ -579,14 +602,22 @@ impl SessionManager {
         remote_path: impl Into<String>,
         overwrite: Overwrite,
     ) -> Result<TransferHandle, SessionError> {
-        self.start_transfer(
+        let request = TransferRequest::Upload {
+            local: local_path.as_ref().into(),
+            remote: remote_path.into(),
+            overwrite,
+        };
+        self.start_transfer(connection_id, true, move |connection| {
+            request.run(connection)
+        })
+    }
+
+    /// Access the shared upload queue without retaining the manager or its transport.
+    pub fn upload_scheduler(&self, connection_id: ConnectionId) -> UploadScheduler {
+        UploadScheduler {
+            owner: Arc::downgrade(&self.inner),
             connection_id,
-            TransferRequest::Upload {
-                local: local_path.as_ref().into(),
-                remote: remote_path.into(),
-                overwrite,
-            },
-        )
+        }
     }
 
     pub fn start_download(
@@ -596,21 +627,25 @@ impl SessionManager {
         local_path: impl AsRef<Path>,
         overwrite: Overwrite,
     ) -> Result<TransferHandle, SessionError> {
-        self.start_transfer(
-            connection_id,
-            TransferRequest::Download {
-                local: local_path.as_ref().into(),
-                remote: remote_path.into(),
-                overwrite,
-            },
-        )
+        let request = TransferRequest::Download {
+            local: local_path.as_ref().into(),
+            remote: remote_path.into(),
+            overwrite,
+        };
+        self.start_transfer(connection_id, false, move |connection| {
+            request.run(connection)
+        })
     }
 
-    fn start_transfer(
+    fn start_transfer<F>(
         &self,
         connection_id: ConnectionId,
-        request: TransferRequest,
-    ) -> Result<TransferHandle, SessionError> {
+        upload: bool,
+        run: impl FnOnce(SshConnection) -> F + Send + 'static,
+    ) -> Result<TransferHandle, SessionError>
+    where
+        F: Future<Output = Result<Option<u64>, TransferFailure>> + Send + 'static,
+    {
         let runtime = Handle::try_current().map_err(|_| SessionError::RuntimeUnavailable)?;
         let mut registry = locked(&self.inner.registry);
         registry.ensure_running()?;
@@ -624,7 +659,6 @@ impl SessionManager {
             return Err(SshError::Closed.into());
         }
         let id = TransferId::next();
-        let upload = matches!(request, TransferRequest::Upload { .. });
         let wait = if upload {
             registry.uploads.entry(connection_id).or_default().admit(id)
         } else {
@@ -641,7 +675,7 @@ impl SessionManager {
                 wait.await.map_err(|_| SshError::Closed)?;
                 worker_state.send_replace(TransferState::Running);
             }
-            request.run(connection).await
+            run(connection).await
         });
         let handle = TransferHandle {
             id,
@@ -798,7 +832,7 @@ enum TransferRequest {
 }
 
 impl TransferRequest {
-    async fn run(self, connection: SshConnection) -> Result<u64, TransferFailure> {
+    async fn run(self, connection: SshConnection) -> Result<Option<u64>, TransferFailure> {
         let sftp = connection.open_sftp().await?;
         drop(connection);
         let result = match self {
@@ -814,7 +848,7 @@ impl TransferRequest {
             } => sftp::download_file(&sftp, remote, local, overwrite).await,
         };
         drop(sftp);
-        Ok(result?)
+        Ok(Some(result?))
     }
 }
 
@@ -827,9 +861,10 @@ struct TransferMonitor {
 }
 
 impl TransferMonitor {
-    fn finish(&self, result: Result<Result<u64, TransferFailure>, JoinError>) {
+    fn finish(&self, result: Result<Result<Option<u64>, TransferFailure>, JoinError>) {
         let state = match result {
-            Ok(Ok(bytes)) => TransferState::Completed { bytes },
+            Ok(Ok(Some(bytes))) => TransferState::Completed { bytes },
+            Ok(Ok(None)) => TransferState::Cancelled,
             Ok(Err(error)) => TransferState::Failed {
                 error: Arc::new(error),
             },

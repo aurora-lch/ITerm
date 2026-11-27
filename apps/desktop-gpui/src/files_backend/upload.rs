@@ -86,6 +86,27 @@ impl FilesBackend {
             .map(|size| size.expect("upload removal was not requested"))
     }
 
+    pub fn schedule_upload(
+        &self,
+        local: PathBuf,
+        directory: String,
+        relay_name: Option<String>,
+        progress: impl FnMut(u64, Option<u64>) + Send + 'static,
+        command: tokio::sync::oneshot::Receiver<UploadCommand>,
+        prepared: Option<UploadLease>,
+    ) -> Result<iterm_core::session::TransferHandle, String> {
+        let backend = self.clone();
+        let _entered = self.runtime.enter();
+        self.upload_scheduler
+            .start(move |_| async move {
+                backend
+                    .upload_task(local, directory, relay_name, progress, command, prepared)
+                    .await
+                    .map_err(iterm_core::session::TransferFailure::Task)
+            })
+            .map_err(|error| operation_error("files-upload-failed", error))
+    }
+
     pub async fn upload_task(
         &self,
         local: PathBuf,
