@@ -1346,9 +1346,14 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 let length = server.files.lock().unwrap()["/hello.bin"].len();
-                let expected = format!("0 B / {length} B (0%) · 0 B/s");
+                let expected = format!("0 B / {length} B (0%) · Download 0 B/s");
+                assert!(
+                    gpui_kit::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| text.visible() && text.text() == expected.as_str())
+                );
                 assert_eq!(
-                    window.find(("files-task-metrics", 0usize)).label(),
+                    window.find(("files-task-metrics", 0usize)).value(),
                     Some(expected.as_str())
                 );
                 assert!(window.try_find(("files-task-pause", 0usize)).is_some());

@@ -193,20 +193,26 @@ impl FilesWindow {
                 (u128::from(progress.bytes) * 100 / u128::from(total)).min(100) as u64
             }
         });
-        let mut metrics = file_size(progress.bytes);
-        if let (Some(total), Some(percent)) = (progress.total, percent) {
-            metrics = tr_args(
+        let done = file_size(progress.bytes);
+        let mut metrics = if let (Some(total), Some(percent)) = (progress.total, percent) {
+            tr_args(
                 "files-task-progress",
                 &[
-                    ("done", &metrics),
+                    ("done", &done),
                     ("total", &file_size(total)),
                     ("percent", &percent.to_string()),
                 ],
-            );
-        }
+            )
+        } else {
+            tr_args("files-task-progress-unknown", &[("done", &done)])
+        };
         if row.active() {
             metrics = tr_args(
-                "files-task-speed",
+                if row.transfer.is_upload() {
+                    "files-task-upload-speed"
+                } else {
+                    "files-task-download-speed"
+                },
                 &[
                     ("progress", &metrics),
                     ("speed", &file_size(progress.speed)),
@@ -222,12 +228,6 @@ impl FilesWindow {
             _ => paths,
         };
         let show_progress = row.active() || row.state == TransferState::Paused;
-        let status = match (&row.state, percent) {
-            (TransferState::Running, Some(percent)) if progress.started() => {
-                tr_args("files-task-percent", &[("percent", &percent.to_string())])
-            }
-            _ => state.clone(),
-        };
         div()
             .id(("files-task", index))
             .role(gpui_kit::Role::Group)
@@ -266,17 +266,17 @@ impl FilesWindow {
                     )
                     .child(
                         div()
-                            .id(("files-task-metrics", index))
-                            .test_support()
-                            .aria_label(metrics.clone())
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(metrics.clone()).build(window, cx)
-                            })
-                            .child(status),
+                            .child(state),
                     )
                     .child(self.transfer_controls(index, row, progress.started(), cx)),
+            )
+            .child(
+                Label::new(metrics)
+                    .id(("files-task-metrics", index))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
             )
             .when(show_progress, |el| {
                 el.child(
