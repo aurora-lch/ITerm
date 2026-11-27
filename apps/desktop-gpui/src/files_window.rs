@@ -48,12 +48,11 @@ enum Operation {
     Picker { _response: Task<()> },
     Listing { task: AbortHandle, refreshing: bool },
     Changing(AbortHandle),
-    Transfer(AbortHandle),
 }
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        if let Self::Listing { task, .. } | Self::Changing(task) | Self::Transfer(task) = self {
+        if let Self::Listing { task, .. } | Self::Changing(task) = self {
             task.abort();
         }
     }
@@ -108,9 +107,7 @@ impl FilesWindow {
             let _ = this.update(cx, |this, cx| {
                 // The transfer worker cancels its network I/O on disconnect. Let it finish
                 // reporting the outcome of local publication after a successful SFTP CLOSE.
-                if !matches!(this.operation, Some(Operation::Transfer(_))) {
-                    this.operation = None;
-                }
+                this.operation = None;
                 this.transfers.release_queue();
                 this.status = tr("files-disconnected");
                 cx.notify();
@@ -143,7 +140,10 @@ impl FilesWindow {
     }
 
     fn ready(&self) -> bool {
-        self.connected() && self.operation.is_none() && self.transfers.saving_batches == 0
+        self.connected()
+            && self.operation.is_none()
+            && self.transfers.saving_batches == 0
+            && !self.transfers.uploading()
     }
 
     fn parent_directory(&self) -> Option<&str> {
@@ -221,11 +221,11 @@ impl FilesWindow {
     }
 
     pub(crate) fn busy_operation(&self) -> Option<String> {
-        if matches!(
-            self.operation,
-            Some(Operation::Changing(_) | Operation::Transfer(_))
-        ) {
+        if matches!(self.operation, Some(Operation::Changing(_))) {
             return Some(self.status.clone());
+        }
+        if let Some(upload) = self.transfers.active_upload() {
+            return Some(tr_args("files-uploading", &[("name", &upload.name())]));
         }
         if let Some(download) = self.transfers.active_download() {
             return Some(tr_args("files-downloading", &[("name", &download.name())]));
@@ -239,7 +239,7 @@ impl FilesWindow {
         // A completed request can already have queued its UI callback. Prevent it
         // from starting a directory refresh after this tab has been closed.
         self.closing = true;
-        self.transfers.cancel_downloads();
+        self.transfers.cancel_transfers();
         self.operation = None;
         self.transfers.release_queue();
     }
@@ -308,15 +308,19 @@ impl FilesWindow {
                 let path = this.directory.clone().unwrap_or_default();
                 this.path_input
                     .update(cx, |field, cx| field.set_value(path, window, cx));
-                this.start_next_upload(window, cx);
+                this.dispatch_uploads(window, cx);
             },
             window,
             cx,
         );
     }
 
+    fn can_choose_upload(&self) -> bool {
+        self.connected() && self.directory.is_some() && self.operation.is_none()
+    }
+
     fn choose_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ready() {
+        if !self.can_choose_upload() {
             return;
         }
         let Some(directory) = self.directory.clone() else {
@@ -325,7 +329,7 @@ impl FilesWindow {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some(tr("files-picker-upload").into()),
         });
         let response = cx.spawn_in(window, async move |this, cx| {
@@ -335,27 +339,15 @@ impl FilesWindow {
                     this.operation = None;
                     if this.connected() {
                         match paths {
-                            Ok(paths) => {
-                                if let Some(local) =
-                                    paths.and_then(|paths| paths.into_iter().next())
-                                {
-                                    this.transfer(
-                                        Transfer::Upload {
-                                            local,
-                                            directory,
-                                            relay_name: None,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }
+                            Ok(Some(paths)) => this.enqueue_uploads(paths, directory, window, cx),
+                            Ok(None) => {}
                             Err(error) => {
                                 this.status =
                                     tr_args("files-picker-error", &[("error", &error.to_string())])
                             }
                         }
                     }
+                    this.dispatch_uploads(window, cx);
                     cx.notify();
                 })
             });
@@ -673,12 +665,8 @@ impl FilesWindow {
                 )),
             )
             .child(
-                icon_button(
-                    "files-upload",
-                    IconName::Upload,
-                    ready && self.directory.is_some(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
+                icon_button("files-upload", IconName::Upload, self.can_choose_upload())
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             )
             .child(
                 icon_button(
@@ -1281,7 +1269,7 @@ mod tests {
         wait_for_directory("/nested", &view, &runtime, cx);
         click(handle, "files-upload", cx);
         cx.simulate_path_prompt_response(|options| {
-            assert!(options.files && !options.directories && !options.multiple);
+            assert!(options.files && !options.directories && options.multiple);
             None
         });
         cx.run_until_parked();
@@ -1397,11 +1385,7 @@ mod tests {
         click(handle, "files-upload", cx);
         cx.simulate_path_prompt_response(|_| Some(vec![source]));
         cx.run_until_parked();
-        runtime.block_on(async {
-            tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-                .await
-                .unwrap();
-        });
+        wait_for_transfer_signal(&server.file_open_started, &runtime, cx);
         let backend = cx.update(|cx| {
             panel.update(cx, |view, _| {
                 assert_eq!(

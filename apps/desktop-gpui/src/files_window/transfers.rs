@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -7,6 +9,7 @@ use std::{
 mod downloads;
 mod view;
 use gpui_kit::{ExternalPaths, WeakEntity};
+use iterm_core::session::{TransferHandle, TransferState as CoreTransferState};
 use uuid::Uuid;
 pub(crate) use view::TransferList;
 
@@ -106,6 +109,19 @@ enum RemoveTransfer {
     ForgetLocalRecord,
 }
 
+type TransferResult = Result<Result<Option<(u64, String)>, String>, tokio::task::JoinError>;
+
+struct ActiveUpload {
+    handle: TransferHandle,
+    control: Option<tokio::sync::oneshot::Sender<UploadCommand>>,
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        self.handle.cancel();
+    }
+}
+
 struct ActiveDownload {
     pause: tokio::sync::watch::Sender<bool>,
     task: AbortHandle,
@@ -121,7 +137,7 @@ impl Drop for ActiveDownload {
 pub(super) struct Transfers {
     pub(super) visible: bool,
     rows: Vec<TransferTask>,
-    upload_control: Option<tokio::sync::oneshot::Sender<UploadCommand>>,
+    uploads: HashMap<Uuid, ActiveUpload>,
     downloads: HashMap<Uuid, ActiveDownload>,
     refresh_directory: Option<String>,
     pub(super) saving_batches: usize,
@@ -140,7 +156,28 @@ impl Transfers {
             .map(|row| &row.transfer)
     }
 
-    pub(super) fn cancel_downloads(&mut self) {
+    pub(super) fn active_upload(&self) -> Option<&Transfer> {
+        self.rows
+            .iter()
+            .find(|row| row.transfer.is_upload() && row.active())
+            .map(|row| &row.transfer)
+    }
+
+    pub(super) fn uploading(&self) -> bool {
+        !self.uploads.is_empty()
+    }
+
+    pub(super) fn track_download(
+        &mut self,
+        id: Uuid,
+        pause: tokio::sync::watch::Sender<bool>,
+        task: AbortHandle,
+    ) {
+        self.downloads.insert(id, ActiveDownload { pause, task });
+    }
+
+    pub(super) fn cancel_transfers(&mut self) {
+        self.uploads.clear();
         self.downloads.clear();
     }
 
@@ -153,6 +190,14 @@ impl Transfers {
 
     pub(super) fn release_queue(&mut self) {
         for row in &mut self.rows {
+            if self
+                .uploads
+                .get(&row.id)
+                .is_some_and(|upload| matches!(upload.handle.state(), CoreTransferState::Queued))
+            {
+                self.uploads.remove(&row.id);
+                row.state = TransferState::Paused;
+            }
             if row
                 .reservation
                 .as_ref()
@@ -194,7 +239,7 @@ impl Transfers {
             true
         });
         for row in &mut self.rows {
-            if row.transfer.is_upload() && row.state != TransferState::Queued {
+            if row.can_resume_upload() {
                 row.checkpoint = None;
             }
         }
@@ -257,7 +302,11 @@ impl FilesWindow {
             })
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().list_hover))
             .on_drop(move |paths: &ExternalPaths, window, cx| {
-                let _ = panel.update(cx, |view, cx| view.enqueue_uploads(paths, window, cx));
+                let _ = panel.update(cx, |view, cx| {
+                    if let Some(directory) = view.directory.clone() {
+                        view.enqueue_uploads(paths.paths().to_vec(), directory, window, cx);
+                    }
+                });
             })
     }
 
@@ -265,38 +314,47 @@ impl FilesWindow {
         self.connected()
             && self.directory.is_some()
             && match self.operation {
-                None | Some(Operation::Transfer(_)) => true,
+                None => true,
                 Some(Operation::Listing { refreshing, .. }) => refreshing,
                 _ => false,
             }
     }
 
-    fn enqueue_uploads(
+    pub(super) fn enqueue_uploads(
         &mut self,
-        paths: &ExternalPaths,
+        paths: Vec<PathBuf>,
+        directory: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(directory) = &self.directory else {
-            return;
-        };
-        let directory = directory.clone();
-        let paths = paths.paths().to_vec();
         let count = paths.len();
         if count == 0 {
             return;
         }
         let batch = Uuid::new_v4();
+        let mut submitted = Vec::with_capacity(count);
         for local in &paths {
             let transfer = Transfer::Upload {
                 local: local.clone(),
                 relay_name: None,
                 directory: directory.clone(),
             };
-            let mut row = TransferTask::new(transfer, TransferState::Queued);
+            // Selecting a paused or failed file again retries its existing task.
+            let mut row = match self
+                .transfers
+                .rows
+                .iter()
+                .rposition(|row| row.transfer == transfer && row.can_resume_upload())
+            {
+                Some(index) => self.transfers.rows.remove(index),
+                None => TransferTask::new(transfer, TransferState::Queued),
+            };
+            row.state = TransferState::Queued;
+            row.restored = false;
             row.reservation = Some(Reservation { batch, lease: None });
-            self.transfers.rows.push(row);
+            submitted.push(row);
         }
+        self.transfers.rows.extend(submitted);
         let backend = self.backend.clone();
         // Reserve successive drops in submission order when they target the same name.
         let (finished, after) = tokio::sync::oneshot::channel();
@@ -366,37 +424,34 @@ impl FilesWindow {
                 }
             }
         }
-        if connected
-            && self.operation.is_none()
-            && !self.start_next_upload(window, cx)
+        self.dispatch_uploads(window, cx);
+    }
+
+    pub(super) fn dispatch_uploads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() || self.operation.is_some() {
+            return;
+        }
+        for index in 0..self.transfers.rows.len() {
+            let row = &mut self.transfers.rows[index];
+            let Some(reservation) = &mut row.reservation else {
+                continue;
+            };
+            // Preserve submission order if a later batch finishes saving first.
+            let Some(lease) = reservation.lease.take() else {
+                break;
+            };
+            row.reservation = None;
+            self.start_transfer(index, Some(lease), false, window, cx);
+        }
+        self.refresh_after_uploads(window, cx);
+    }
+
+    fn refresh_after_uploads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ready()
             && let Some(path) = self.transfers.refresh_directory.take()
         {
             self.list(path, Some(self.status.clone()), window, cx);
         }
-    }
-
-    pub(super) fn start_next_upload(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(index) = self
-            .transfers
-            .rows
-            .iter()
-            .position(|row| row.state == TransferState::Queued)
-        else {
-            return false;
-        };
-        if let Some(lease) = self.transfers.rows[index]
-            .reservation
-            .as_mut()
-            .and_then(|job| job.lease.take())
-        {
-            self.transfers.rows[index].reservation = None;
-            self.start_transfer(index, Some(lease), false, window, cx);
-        }
-        true
     }
 
     pub(crate) fn set_tasks_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -463,7 +518,7 @@ impl FilesWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.ready() {
+        if !(self.ready() || transfer.is_upload() && self.can_choose_upload()) {
             return;
         }
         let index = self
@@ -512,7 +567,9 @@ impl FilesWindow {
         };
         let backend = self.backend.clone();
         let upload = transfer.is_upload();
-        let (download_id, mut task) = match transfer {
+        let row_id = row.id;
+        let mut admission = None;
+        let mut task: Pin<Box<dyn Future<Output = TransferResult>>> = match transfer {
             Transfer::Upload {
                 local,
                 directory,
@@ -520,15 +577,40 @@ impl FilesWindow {
             } => {
                 let uploaded = name.clone();
                 let (sender, removed) = tokio::sync::oneshot::channel();
-                let task = self.backend.runtime.spawn(async move {
-                    backend
-                        .upload_task(local, directory, relay_name, report, removed, prepared)
-                        .await
-                        .map(|result| result.map(|bytes| (bytes, uploaded)))
-                });
-                self.transfers.upload_control = Some(sender);
-                self.operation = Some(Operation::Transfer(task.abort_handle()));
-                (None, task)
+                let handle = match backend
+                    .schedule_upload(local, directory, relay_name, report, removed, prepared)
+                {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        row.state = TransferState::Failed(error.clone());
+                        self.status =
+                            tr_args("files-upload-error", &[("name", &name), ("error", &error)]);
+                        cx.notify();
+                        return;
+                    }
+                };
+                if matches!(handle.state(), CoreTransferState::Queued) {
+                    row.state = TransferState::Queued;
+                    admission = Some(handle.subscribe());
+                }
+                self.transfers.uploads.insert(
+                    row_id,
+                    ActiveUpload {
+                        handle: handle.clone(),
+                        control: Some(sender),
+                    },
+                );
+                Box::pin(async move {
+                    Ok(match handle.wait().await {
+                        CoreTransferState::Completed { bytes } => Ok(Some((bytes, uploaded))),
+                        CoreTransferState::Failed { error } => Err(match error.as_ref() {
+                            iterm_core::session::TransferFailure::Task(detail) => detail.clone(),
+                            other => other.to_string(),
+                        }),
+                        CoreTransferState::Cancelled => Ok(None),
+                        _ => unreachable!("wait returns a terminal transfer state"),
+                    })
+                })
             }
             Transfer::Download {
                 remote,
@@ -552,18 +634,13 @@ impl FilesWindow {
                             result.map(|(bytes, path)| (bytes, path.display().to_string()))
                         })
                 });
-                self.transfers.downloads.insert(
-                    id,
-                    ActiveDownload {
-                        pause: sender,
-                        task: task.abort_handle(),
-                    },
-                );
-                (Some(id), task)
+                self.transfers
+                    .track_download(id, sender, task.abort_handle());
+                Box::pin(task)
             }
         };
         self.transfers.pending_load = None;
-        self.status = tr_args(
+        let status = tr_args(
             if upload {
                 "files-uploading"
             } else {
@@ -571,7 +648,27 @@ impl FilesWindow {
             },
             &[("name", &name)],
         );
+        if admission.is_none() {
+            self.status = status.clone();
+        }
         cx.spawn_in(window, async move |this, cx| {
+            if let Some(mut state) = admission {
+                let _ = state
+                    .wait_for(|state| !matches!(state, CoreTransferState::Queued))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(row) = view.transfers.rows.iter_mut().find(|row| row.id == row_id)
+                        && row.state == TransferState::Queued
+                        && matches!(*state.borrow(), CoreTransferState::Running)
+                    {
+                        row.state = TransferState::Running;
+                        if view.operation.is_none() && view.connected() {
+                            view.status = status;
+                        }
+                        cx.notify();
+                    }
+                });
+            }
             let result = loop {
                 tokio::select! {
                     biased;
@@ -588,7 +685,7 @@ impl FilesWindow {
             };
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
-                    this.finish_transfer(download_id, result, window, cx);
+                    this.finish_transfer(row_id, result, window, cx);
                 })
             });
         })
@@ -598,33 +695,25 @@ impl FilesWindow {
 
     fn finish_transfer(
         &mut self,
-        download_id: Option<Uuid>,
-        result: Result<Result<Option<(u64, String)>, String>, tokio::task::JoinError>,
+        row_id: Uuid,
+        result: TransferResult,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = download_id {
-            self.transfers.downloads.remove(&id);
-        } else {
-            self.operation = None;
-            self.transfers.upload_control = None;
-        }
+        self.transfers.uploads.remove(&row_id);
         if self.closing {
             return;
         }
         let connected = self.connected();
-        let Some(index) = self
-            .transfers
-            .rows
-            .iter()
-            .position(|row| match download_id {
-                Some(id) => row.checkpoint == Some(id) && !row.transfer.is_upload(),
-                None => row.transfer.is_upload() && row.active(),
-            })
-        else {
+        let Some(index) = self.transfers.rows.iter().position(|row| row.id == row_id) else {
             return;
         };
         let row = &mut self.transfers.rows[index];
+        if !row.transfer.is_upload()
+            && let Some(id) = row.checkpoint
+        {
+            self.transfers.downloads.remove(&id);
+        }
         let name = row.transfer.name();
         let upload = row.transfer.is_upload();
         let result = result.unwrap_or_else(|error| {
@@ -635,7 +724,7 @@ impl FilesWindow {
             })
         });
         let message = match result {
-            Ok(None) if row.state == TransferState::Pausing => {
+            Ok(None) if row.state == TransferState::Pausing || !connected => {
                 row.state = TransferState::Paused;
                 tr_args(
                     if upload {
@@ -692,17 +781,11 @@ impl FilesWindow {
                 message
             }
         };
-        if connected && !upload && self.operation.is_none() {
+        if connected && self.operation.is_none() {
             self.status = message;
-        } else if connected && upload {
-            if self.start_next_upload(window, cx) {
-                return;
-            }
-            if let Some(path) = self.transfers.refresh_directory.take() {
-                self.list(path, Some(message), window, cx);
-            } else {
-                self.status = message;
-            }
+        }
+        if upload {
+            self.refresh_after_uploads(window, cx);
         }
 
         if self.transfers.visible {
@@ -711,18 +794,17 @@ impl FilesWindow {
         cx.notify();
     }
 
-    fn pause_upload(&mut self, cx: &mut Context<Self>) {
-        if !self.connected() {
-            return;
-        }
-        if let Some(row) = self.transfers.rows.iter_mut().find(|row| {
-            row.transfer.is_upload()
-                && row.state == TransferState::Running
-                && row.progress.lock().unwrap().started()
-        }) && let Some(control) = self.transfers.upload_control.take()
-            && control.send(UploadCommand::Pause).is_ok()
+    fn control_upload(&mut self, id: Uuid, command: UploadCommand, cx: &mut Context<Self>) {
+        if self.connected()
+            && let Some(upload) = self.transfers.uploads.get_mut(&id)
+            && let Some(control) = upload.control.take()
+            && control.send(command).is_ok()
         {
-            row.state = TransferState::Pausing;
+            if matches!(command, UploadCommand::Pause)
+                && let Some(row) = self.transfers.rows.iter_mut().find(|row| row.id == id)
+            {
+                row.state = TransferState::Pausing;
+            }
             cx.notify();
         }
     }

@@ -37,6 +37,7 @@ pub struct FilesBackend {
     pub host: String,
     pub runtime: Handle,
     pub closed: watch::Receiver<ConnectionState>,
+    upload_scheduler: iterm_core::session::UploadScheduler,
     connection: SshConnection,
     uploads: UploadJournal,
     downloads: DownloadJournal,
@@ -48,6 +49,7 @@ impl FilesBackend {
         port: u16,
         username: String,
         connection: SshConnection,
+        manager: &iterm_core::session::SessionManager,
     ) -> Result<Self, String> {
         let endpoint = Endpoint {
             host: host.clone(),
@@ -61,6 +63,7 @@ impl FilesBackend {
             host,
             runtime: Handle::current(),
             closed: connection.subscribe(),
+            upload_scheduler: manager.upload_scheduler(connection.id()),
             connection,
         };
         // Complete subsystem negotiation, including its version handshake, before

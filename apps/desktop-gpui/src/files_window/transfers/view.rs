@@ -420,24 +420,26 @@ impl FilesWindow {
         if !row.transfer.is_upload() {
             return self.download_controls(index, row, cx);
         }
+        let id = row.id;
+        let controllable = self
+            .transfers
+            .uploads
+            .get(&id)
+            .is_some_and(|upload| upload.control.is_some());
         if row.state == TransferState::Running {
             controls = controls.child(
                 task_button(
                     ("files-task-remove", index),
-                    self.connected() && self.transfers.upload_control.is_some(),
+                    self.connected() && controllable,
                     "files-remove-upload",
                     IconName::ListMinus,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(remove) = this.transfers.upload_control.take() {
-                        let _ = remove.send(UploadCommand::Remove);
-                        cx.notify();
-                    }
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.control_upload(id, UploadCommand::Remove, cx);
                 })),
             );
         }
-        if row.state == TransferState::Running && started && self.transfers.upload_control.is_some()
-        {
+        if row.state == TransferState::Running && started && controllable {
             controls = controls.child(
                 task_button(
                     ("files-task-pause", index),
@@ -445,15 +447,16 @@ impl FilesWindow {
                     "files-pause",
                     IconName::Pause,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.pause_upload(cx))),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.control_upload(id, UploadCommand::Pause, cx)
+                })),
             );
         } else if row.can_resume_upload() {
-            let transfer = row.transfer.clone();
             let resume = row.checkpoint.is_some() || row.state == TransferState::Paused;
             controls = controls.child(
                 task_button(
                     ("files-task-resume", index),
-                    ready,
+                    self.can_choose_upload(),
                     if resume {
                         "files-resume"
                     } else {
@@ -466,7 +469,15 @@ impl FilesWindow {
                     },
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.transfer(transfer.clone(), window, cx)
+                    if this.can_choose_upload()
+                        && let Some(index) = this
+                            .transfers
+                            .rows
+                            .iter()
+                            .position(|row| row.id == id && row.can_resume_upload())
+                    {
+                        this.start_transfer(index, None, false, window, cx);
+                    }
                 })),
             );
             if let Some(id) = row.checkpoint {

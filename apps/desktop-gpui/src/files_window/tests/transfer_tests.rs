@@ -45,6 +45,119 @@ pub(crate) fn wait_for_transfer_signal(
     });
 }
 
+#[gpui_kit::test]
+fn picker_batches_and_drops_share_slots_across_tabs(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::DelayedFileOpen, &runtime, cx);
+    let backend = cx.update(|cx| view.read(cx).backend.clone());
+    let (other, second_view) = mount_panel(backend, cx);
+    wait_for_directory("/", &second_view, &runtime, cx);
+    let local = tempfile::tempdir().unwrap();
+    let paths = ["a", "b", "c", "d", "e"].map(|name| {
+        let path = local.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path
+    });
+    click(handle, "files-upload", cx);
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.multiple);
+        Some(paths[..3].to_vec())
+    });
+    let partials = || {
+        server
+            .files
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|name| name.starts_with("/.iterm-upload-"))
+            .count()
+    };
+    wait_for_ui(&runtime, cx, |_| partials() == 2);
+    // A second toolbar selection can join the same tab while both slots are busy.
+    click(handle, "files-upload", cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![paths[3].clone()]));
+    show_tasks(&view, cx);
+    let row_label = |handle: AnyWindowHandle, index: usize, cx: &mut TestAppContext| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(("files-task", index))
+                    .and_then(|row| row.label().map(str::to_owned))
+            })
+            .unwrap()
+    };
+    wait_for_ui(&runtime, cx, |cx| {
+        row_label(handle, 3, cx).is_some_and(|label| label.contains("Queued"))
+    });
+    drop_files(other, &paths[4..], cx);
+    show_tasks(&second_view, cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        row_label(other, 0, cx).is_some_and(|label| label.contains("Queued"))
+    });
+    assert_eq!(partials(), 2);
+    // Removing b must release precisely its slot. c is ahead of d and e.
+    click(handle, ("files-task-remove", 1usize), cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        partials() == 3
+            && row_label(handle, 1, cx).is_some_and(|label| label == "Upload · c · Preparing…")
+    });
+    assert!(row_label(other, 0, cx).unwrap().contains("Queued"));
+    wait_for_ui(&runtime, cx, |_| {
+        server.allow_file_open.notify_waiters();
+        let files = server.files.lock().unwrap();
+        ["/a", "/c", "/d", "/e"]
+            .iter()
+            .all(|path| files.contains_key(*path))
+    });
+    wait_for_directory("/", &view, &runtime, cx);
+    wait_for_directory("/", &second_view, &runtime, cx);
+    let files = server.files.lock().unwrap();
+    for name in ["a", "c", "d", "e"] {
+        assert_eq!(files[&format!("/{name}")], name.as_bytes());
+    }
+    assert!(!files.contains_key("/b"));
+}
+
+#[gpui_kit::test]
+fn pausing_the_second_upload_admits_the_next_file_and_resumes_the_selected_row(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::SlowWrite, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let files =
+        [("first", 128 * 1024), ("second", 256 * 1024), ("third", 8)].map(|(name, size)| {
+            let path = disk.path().join(name);
+            std::fs::write(&path, vec![name.as_bytes()[0]; size]).unwrap();
+            path
+        });
+    drop_files(handle, &files, cx);
+    show_tasks(&view, cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("files-task-pause", 1usize)).is_some()
+            })
+            .unwrap()
+    });
+    click(handle, ("files-task-pause", 1usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    {
+        let files = server.files.lock().unwrap();
+        assert!(files.contains_key("/first") && files.contains_key("/third"));
+        assert!(!files.contains_key("/second"));
+    }
+    click(handle, ("files-task-resume", 1usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert_eq!(
+        server.files.lock().unwrap()["/second"],
+        vec![b's'; 256 * 1024]
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[gpui_kit::test]
 fn queued_batch_keeps_a_bounded_number_of_journal_descriptors(cx: &mut TestAppContext) {
@@ -86,7 +199,7 @@ fn queued_batch_keeps_a_bounded_number_of_journal_descriptors(cx: &mut TestAppCo
         .filter(|fd| fd.parent() == Some(endpoint))
         .count();
     assert!(
-        count <= 3,
+        count <= 4,
         "{count} journal descriptors for {} files",
         files.len()
     );
@@ -115,7 +228,7 @@ fn dropped_batch_survives_disconnect_during_its_first_upload(cx: &mut TestAppCon
                     .find(("files-task", 1usize))
                     .label()
                     .unwrap()
-                    .contains("Queued")
+                    .contains("Preparing")
             );
             assert!(
                 window
@@ -174,12 +287,10 @@ fn dropped_batch_survives_disconnect_during_its_first_upload(cx: &mut TestAppCon
         assert!(Instant::now() < until, "missing resumable task");
     }
     click(reopened, ("files-task-resume", 1usize), cx);
-    runtime.block_on(async {
-        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-            .await
-            .unwrap()
+    wait_for_ui(&runtime, cx, |_| {
+        server.allow_file_open.notify_waiters();
+        server.files.lock().unwrap().contains_key("/b.bin")
     });
-    server.allow_file_open.notify_waiters();
     wait_for_directory("/", &panel, &runtime, cx);
     assert_eq!(server.files.lock().unwrap()["/b.bin"], b"b.bin");
 }
@@ -213,11 +324,7 @@ fn open_task_page_withdraws_resume_while_a_sibling_upload_owns_the_record(cx: &m
     click(second, "files-upload", cx);
     cx.simulate_path_prompt_response(|_| Some(vec![path]));
     cx.run_until_parked();
-    runtime.block_on(async {
-        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-            .await
-            .unwrap()
-    });
+    wait_for_upload_open(&server, &runtime, cx);
 
     let until = Instant::now() + DEADLINE;
     while resume_visible(cx) {
@@ -291,11 +398,7 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
     click(handle, "files-upload", cx);
     cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
     show_tasks(&view, cx);
-    runtime.block_on(async {
-        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-            .await
-            .unwrap();
-    });
+    wait_for_upload_open(&server, &runtime, cx);
 
     handle
         .update(cx, |_, window, cx| {
@@ -303,7 +406,7 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
             assert!(window.try_find(("files-task-pause", 0usize)).is_none());
             assert!(
                 gpui_kit::base::test_support::texts(window).iter().any(
-                    |text| text.visible() && text.text() == "0 B / unknown size · Upload 0 B/s"
+                    |text| text.visible() && text.text() == "0 B / 2.0 MiB (0%) · Upload 0 B/s"
                 )
             );
         })
@@ -381,11 +484,7 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     click(reopened, ("files-task-resume", 0usize), cx);
-    runtime.block_on(async {
-        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-            .await
-            .unwrap();
-    });
+    wait_for_upload_open(&server, &runtime, cx);
     reopened
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
@@ -663,7 +762,7 @@ fn transport_loss_allows_an_acknowledged_transfers_local_publication_to_finish(
     cx: &mut TestAppContext,
 ) {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let (server, _session, _handle, view) = open(Behavior::Normal, &runtime, cx);
     let disk = tempfile::tempdir().unwrap();
     let part = disk.path().join("part");
     let saved = disk.path().join("saved.bin");
@@ -674,19 +773,13 @@ fn transport_loss_allows_an_acknowledged_transfers_local_publication_to_finish(
         gate.await.unwrap();
         std::fs::rename(part, destination).map_err(|e| e.to_string())
     });
-    handle
-        .update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.run(
-                    publication,
-                    Operation::Transfer,
-                    |_, _, _, _| {},
-                    window,
-                    cx,
-                );
-            });
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            let (pause, _) = tokio::sync::watch::channel(false);
+            view.transfers
+                .track_download(uuid::Uuid::new_v4(), pause, publication.abort_handle());
         })
-        .unwrap();
+    });
     server.break_transport();
     wait_for_ui(&runtime, cx, |cx| {
         cx.update(|cx| view.read(cx).status == tr("files-disconnected"))
@@ -728,11 +821,7 @@ fn removing_a_running_upload_also_removes_its_recovery_record(cx: &mut TestAppCo
     click(handle, "files-upload", cx);
     cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
     show_tasks(&view, cx);
-    runtime.block_on(async {
-        tokio::time::timeout(DEADLINE, server.file_open_started.notified())
-            .await
-            .unwrap();
-    });
+    wait_for_upload_open(&server, &runtime, cx);
     click(handle, ("files-task-remove", 0usize), cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert!(cx.update(|cx| view.read(cx).status.contains("Upload task removed")));
