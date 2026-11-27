@@ -16,7 +16,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum DownloadAttempt {
+pub enum DownloadAttempt {
     New(Uuid),
     Resume { id: Uuid, strict: bool },
 }
@@ -55,7 +55,7 @@ impl Drop for DownloadWriter<'_> {
 }
 
 impl FilesBackend {
-    pub(crate) async fn stage_remote_file(
+    pub async fn stage_remote_file(
         &self,
         source: &FilesBackend,
         entry: RemoteEntry,
@@ -107,17 +107,17 @@ impl FilesBackend {
         .await
     }
 
-    pub(crate) async fn pending_downloads(&self) -> Result<Vec<PendingDownload>, String> {
+    pub async fn pending_downloads(&self) -> Result<Vec<PendingDownload>, String> {
         let journal = self.downloads.clone();
         journal_task(move || journal.pending()).await
     }
 
-    pub(crate) async fn discard_download(&self, id: Uuid) -> Result<Option<PathBuf>, String> {
+    pub async fn discard_download(&self, id: Uuid) -> Result<Option<PathBuf>, String> {
         let journal = self.downloads.clone();
         journal_task(move || journal.discard(id)).await
     }
 
-    pub(crate) async fn run_download(
+    pub async fn run_download(
         &self,
         attempt: DownloadAttempt,
         remote: String,

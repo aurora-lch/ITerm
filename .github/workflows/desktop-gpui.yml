@@ -54,7 +54,8 @@ jobs:
       - name: Exercise the local shell through ConPTY
         run: cargo +stable-x86_64-pc-windows-msvc test --locked -p local-terminal
       - name: Verify saved connections and Windows Credential Manager storage
-        run: cargo +stable-x86_64-pc-windows-msvc test --locked -p desktop-gpui --bin desktop-gpui saved_connections::tests:: -- --include-ignored
+        run: |
+          cargo +stable-x86_64-pc-windows-msvc test --locked -p desktop-gpui --bin desktop-gpui saved_connections::tests:: -- --include-ignored
 
   windows-release:
     runs-on: windows-2022

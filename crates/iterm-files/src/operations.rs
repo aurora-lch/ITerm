@@ -7,7 +7,7 @@ use super::{FilesBackend, RemoteEntry, child_path, operation_error, valid_direct
 use crate::i18n::{tr, tr_args};
 
 impl FilesBackend {
-    pub(crate) fn validate_name(directory: &str, name: &str) -> Result<(), String> {
+    pub fn validate_name(directory: &str, name: &str) -> Result<(), String> {
         mutation_path(directory, name).map(drop)
     }
 
