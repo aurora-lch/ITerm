@@ -301,6 +301,11 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find(("files-task-pause", 0usize)).is_none());
+            assert!(
+                gpui_kit::base::test_support::texts(window).iter().any(
+                    |text| text.visible() && text.text() == "0 B / unknown size · Upload 0 B/s"
+                )
+            );
         })
         .unwrap();
     server.allow_file_open.notify_one();
@@ -312,12 +317,14 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         if handle
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                let metrics = window
-                    .find(("files-task-metrics", 0usize))
-                    .label()
-                    .unwrap()
-                    .to_owned();
-                metrics.contains(" / 2.0 MiB") && !metrics.starts_with("0 B")
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| {
+                        text.visible()
+                            && text.text().contains(" / 2.0 MiB")
+                            && text.text().contains(" · Upload ")
+                            && !text.text().starts_with("0 B")
+                    })
             })
             .unwrap()
         {
@@ -349,17 +356,18 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         assert!(Instant::now() < until, "missing saved upload");
         runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
     }
-    reopened
+    let saved_metrics = reopened
         .update(cx, |_, window, _| {
             let metrics = window
                 .find(("files-task-metrics", 0usize))
-                .label()
+                .value()
                 .unwrap()
                 .to_owned();
             assert!(
                 metrics.contains(" / 2.0 MiB") && !metrics.starts_with("0 B"),
                 "{metrics}"
             );
+            metrics
         })
         .unwrap();
     click(reopened, ("files-task-discard", 0usize), cx);
@@ -378,6 +386,16 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
             .await
             .unwrap();
     });
+    reopened
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let expected = format!("{saved_metrics} · Upload 0 B/s");
+            assert_eq!(
+                window.find(("files-task-metrics", 0usize)).value(),
+                Some(expected.as_str())
+            );
+        })
+        .unwrap();
     server.allow_file_open.notify_one();
     wait_for_directory("/", &fresh_view, &runtime, cx);
     assert_eq!(&server.files.lock().unwrap()["/resume.bin"], &contents);
@@ -385,7 +403,7 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
-                window.find(("files-task-metrics", 0usize)).label(),
+                window.find(("files-task-metrics", 0usize)).value(),
                 Some("2.0 MiB / 2.0 MiB (100%)")
             );
             assert!(window.try_find(("files-task-resume", 0usize)).is_none());
@@ -457,7 +475,7 @@ fn paused_download_restores_on_a_new_connection_and_resumes_into_its_original_di
                 window
                     .try_find(("files-task-metrics", 0usize))
                     .is_some_and(|el| {
-                        el.label()
+                        el.value()
                             .is_some_and(|s| s.contains("/ 256.0 KiB") && !s.starts_with("0 B"))
                     })
             })

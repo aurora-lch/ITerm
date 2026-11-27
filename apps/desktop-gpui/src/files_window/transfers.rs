@@ -492,19 +492,18 @@ impl FilesWindow {
         let transfer = row.transfer.clone();
         let name = transfer.name();
         let mut initial = TransferProgress::default();
-        if !transfer.is_upload() && row.checkpoint.is_some() {
+        if row.checkpoint.is_some() {
+            // Show the saved offset during setup. The first new report starts the speed sample.
             let saved = row.progress.lock().unwrap();
             initial.bytes = saved.bytes;
             initial.total = saved.total;
         }
         let progress = Arc::new(Mutex::new(initial));
-        // Keep the latest counters at network speed and repaint at a fixed rate.
-        // Seeding the rate meter here also preserves the very first offset when
-        // several chunks arrive between frames.
         row.state = TransferState::Running;
         row.progress = progress.clone();
         row.restored = false;
         let counters = progress.clone();
+        // Keep the latest counters at network speed and repaint at a fixed rate.
         let report = move |bytes, total| {
             counters
                 .lock()
