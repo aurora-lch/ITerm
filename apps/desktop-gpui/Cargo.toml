@@ -13,6 +13,7 @@ resources = ["locales"]
 embed-resource = "3"
 
 [dependencies]
+iterm-files = { path = "../../crates/iterm-files" }
 alacritty_terminal.workspace = true
 chrono = "0.4"
 dirs = "5"
@@ -34,11 +35,7 @@ sha2 = "=0.11.1"
 tempfile = "3"
 uuid = { version = "1", features = ["serde", "v4"] }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
-
 [target.'cfg(windows)'.dependencies]
-winapi-util = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -25,6 +25,7 @@ pub const DEADLINE: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 pub enum Mode {
     Password,
+    SignaledShell,
     Key,
     Interactive,
     EmptyPrompts,
@@ -180,7 +181,10 @@ impl server::Handler for Handler {
         Ok(
             if user == "tester"
                 && password == "secret"
-                && matches!(self.mode, Mode::Password | Mode::PasswordAndInteractive)
+                && matches!(
+                    self.mode,
+                    Mode::Password | Mode::PasswordAndInteractive | Mode::SignaledShell
+                )
             {
                 self.factor_result(matches!(self.mode, Mode::PasswordAndInteractive))
             } else if matches!(self.mode, Mode::Password) {
@@ -366,6 +370,11 @@ impl server::Handler for Handler {
         bytes: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if matches!(self.mode, Mode::SignaledShell) {
+            session.exit_signal_request(channel, russh::Sig::TERM, false, "", "")?;
+            session.data(channel, bytes.to_vec())?;
+            return session.close(channel);
+        }
         session.data(channel, bytes.to_vec())
     }
     async fn channel_close(

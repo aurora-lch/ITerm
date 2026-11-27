@@ -186,7 +186,15 @@ impl FilesSession {
                     FilesSessionEvent::ConfirmHostKey,
                 )
                 .await?;
-                FilesBackend::open(host, port, username, connection, &manager).await
+                let backend =
+                    FilesBackend::open(host, port, username, connection, &manager).await?;
+                #[cfg(test)]
+                let backend = {
+                    static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+                        std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+                    backend.with_journal_root(ROOT.path())
+                };
+                Ok::<_, String>(backend)
             }
             .await;
             let event = match result {

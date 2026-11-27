@@ -36,7 +36,7 @@ pub(super) struct UploadJournal {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PendingUpload {
+pub struct PendingUpload {
     pub id: Uuid,
     pub local: PathBuf,
     pub directory: String,
@@ -459,7 +459,7 @@ enum LeaseLock {
     Running { _lock: File },
 }
 
-pub(crate) struct UploadLease {
+pub struct UploadLease {
     pub(super) record: Record,
     journal: UploadJournal,
     lock: LeaseLock,
@@ -489,7 +489,7 @@ impl UploadLease {
         Ok(self)
     }
 
-    pub(crate) fn pending(&self) -> PendingUpload {
+    pub fn pending(&self) -> PendingUpload {
         self.record.pending()
     }
 
@@ -515,7 +515,7 @@ impl UploadLease {
 impl FilesBackend {
     // Both paths run on the blocking pool. A batch holds a single descriptor while its
     // records are queued, then dispatch promotes only the active job to its own lock.
-    pub(crate) fn reserve_batch(
+    pub fn reserve_batch(
         &self,
         paths: Vec<PathBuf>,
         directory: &str,
@@ -530,7 +530,7 @@ impl FilesBackend {
             .collect()
     }
 
-    pub(crate) fn reserve_upload(
+    pub fn reserve_upload(
         &self,
         local: PathBuf,
         directory: &str,
@@ -562,7 +562,15 @@ impl FilesBackend {
             .reserve(local, parent.to_owned(), name, relay_name.is_some(), owner)
     }
 
-    pub(crate) async fn pending_uploads(&self) -> Result<Vec<PendingUpload>, String> {
+    /// Claim only the selected saved job, even when another client has since
+    /// started a new upload with the same destination name.
+    pub fn claim_upload(&self, id: Uuid) -> Result<UploadLease, String> {
+        self.uploads
+            .find(id)?
+            .ok_or_else(|| tr("files-upload-invalid-record"))
+    }
+
+    pub async fn pending_uploads(&self) -> Result<Vec<PendingUpload>, String> {
         let journal = self.uploads.clone();
         tokio::task::spawn_blocking(move || {
             let _catalog = journal.catalog()?;
@@ -593,7 +601,7 @@ impl FilesBackend {
         .map_err(state_error)?
     }
 
-    pub(crate) async fn forget_upload(&self, id: Uuid) -> Result<(), String> {
+    pub async fn forget_upload(&self, id: Uuid) -> Result<(), String> {
         let journal = self.uploads.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(lease) = journal.find(id)? {

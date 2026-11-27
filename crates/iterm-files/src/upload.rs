@@ -15,7 +15,7 @@ use super::{
 use crate::i18n::{tr, tr_args};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum UploadCommand {
+pub enum UploadCommand {
     Pause,
     Remove,
 }
@@ -33,7 +33,7 @@ async fn exists(channel: &SftpSession, path: &str) -> Result<bool, String> {
 }
 
 impl FilesBackend {
-    pub(crate) async fn discard_upload(&self, id: uuid::Uuid) -> Result<(), String> {
+    pub async fn discard_upload(&self, id: uuid::Uuid) -> Result<(), String> {
         self.while_connected(self.discard_partial(id)).await
     }
 

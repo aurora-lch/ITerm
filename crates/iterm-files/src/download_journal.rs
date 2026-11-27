@@ -28,12 +28,12 @@ use local::{Directory, Entry, Identity, create_directories, sync_path};
 
 #[derive(Clone)]
 pub(super) struct DownloadJournal {
-    directory: Option<PathBuf>,
+    pub(super) directory: Option<PathBuf>,
     endpoint: Endpoint,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PendingDownload {
+pub struct PendingDownload {
     pub id: Uuid,
     pub remote: String,
     pub name: String,

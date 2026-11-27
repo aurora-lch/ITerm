@@ -22,6 +22,7 @@ mod windows_menu;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    iterm_files::set_file_localizer(i18n::tr_args);
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         eprintln!("{}", i18n::tr("desktop-platform-required"));
         return ExitCode::FAILURE;
