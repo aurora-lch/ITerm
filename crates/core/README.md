@@ -240,10 +240,16 @@ disconnecting it ends the entire connection, including its SFTP channels**.
 
 ## Background transfers
 
-`start_upload` and `start_download` register a core-owned task immediately and open
-an independent SFTP channel in that task. Call them from the host Tokio runtime.
-Each task reports `Running`, `Completed { bytes }`, `Failed { error }` or
-`Cancelled`; the failure preserves the setup or transfer error for inspection.
+Call `SessionManager::start_upload` once per selected file from the host Tokio
+runtime. Each call immediately returns a handle. A connection runs up to two
+managed uploads at a time. Further uploads report `Queued` and start in
+submission order as slots become available. Views sharing a connection share
+its queue. Each running upload opens its own SFTP channel. Cancelling a queued
+upload leaves both file paths untouched.
+
+`start_download` opens an independent SFTP channel immediately. Each running
+task reports `Running`, followed by `Completed { bytes }`, `Failed { error }` or
+`Cancelled`. The failure preserves the setup or transfer error for inspection.
 
 ```no_run
 use iterm_core::{
@@ -270,7 +276,7 @@ async fn upload(config: SshConfig, auth: Authentication) -> Result<(), Box<dyn s
 }
 ```
 
-Dropping a transfer handle does not cancel its task. Retrieve active handles with
+Dropping a transfer handle does not cancel its task. Retrieve queued and running handles with
 `transfers()`; completed entries leave the registry, while retained handles keep
 their final state. Call `cancel()` to request cancellation and `wait().await` to
 observe resource cleanup. Completion can race a cancellation request. Cancellation

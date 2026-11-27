@@ -168,6 +168,118 @@ async fn managed_upload_and_download_outlive_terminal_and_transfer_handles() {
 }
 
 #[tokio::test]
+async fn managed_uploads_share_two_slots_in_submission_order() {
+    let server = TestServer::start(Behavior::DelayedFileOpen).await;
+    let manager = SessionManager::new();
+    let connection = manager.connect(server.config(), password()).await.unwrap();
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), b"data").unwrap();
+    let upload = |remote| {
+        manager
+            .start_upload(connection.id(), source.path(), remote, Overwrite::Deny)
+            .unwrap()
+    };
+    let first = upload("/first");
+    let second = upload("/second");
+    let third = upload("/third");
+    let cancelled = upload("/cancelled");
+    let rejected = upload("/hello.bin"); // Already exists on the server.
+    let last = upload("/last");
+
+    assert!(matches!(first.state(), TransferState::Running));
+    assert!(matches!(second.state(), TransferState::Running));
+    assert!(matches!(third.state(), TransferState::Queued));
+    assert!(!third.state().is_finished());
+    assert_eq!(manager.transfers().len(), 6);
+
+    async fn wait_for_open(server: &TestServer, path: &str) {
+        timeout(DEADLINE, async {
+            while !server.files.lock().unwrap().contains_key(path) {
+                server.file_open_started.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    wait_for_open(&server, "/first").await;
+    wait_for_open(&server, "/second").await;
+    cancelled.cancel();
+    assert!(matches!(
+        timeout(DEADLINE, cancelled.wait()).await.unwrap(),
+        TransferState::Cancelled
+    ));
+    // Releasing one OPEN admits only the next file. Cancelling an active
+    // upload then admits the conflicting destination, whose failure frees a slot.
+    server.allow_file_open.notify_one();
+    wait_for_open(&server, "/third").await;
+    assert!(matches!(last.state(), TransferState::Queued));
+    third.cancel();
+    assert!(matches!(
+        timeout(DEADLINE, third.wait()).await.unwrap(),
+        TransferState::Cancelled
+    ));
+    assert!(matches!(
+        timeout(DEADLINE, rejected.wait()).await.unwrap(),
+        TransferState::Failed { .. }
+    ));
+    wait_for_open(&server, "/last").await;
+    server.allow_file_open.notify_waiters();
+    for completed in [first, second, last] {
+        assert!(matches!(
+            timeout(DEADLINE, completed.wait()).await.unwrap(),
+            TransferState::Completed { bytes: 4 }
+        ));
+    }
+    let files = server.files.lock().unwrap();
+    assert!(!files.contains_key("/cancelled"));
+    assert_eq!(files["/last"], b"data");
+}
+
+#[tokio::test]
+async fn upload_slots_are_connection_local_and_shutdown_cancels_waiters() {
+    let server = TestServer::start(Behavior::DelayedFileOpen).await;
+    let manager = SessionManager::new();
+    let connection = manager.connect(server.config(), password()).await.unwrap();
+    let other = manager
+        .connect_with_reuse(server.config(), password(), ConnectionReuse::Independent)
+        .await
+        .unwrap();
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let upload = |connection_id, remote| {
+        manager
+            .start_upload(connection_id, source.path(), remote, Overwrite::Deny)
+            .unwrap()
+    };
+    let opened = || timeout(DEADLINE, server.file_open_started.notified());
+    let first = upload(connection.id(), "/one");
+    opened().await.unwrap();
+    let second = upload(connection.id(), "/two");
+    opened().await.unwrap();
+    let queued = upload(connection.id(), "/waiting");
+
+    let independent = upload(other.id(), "/independent");
+    opened().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let download = manager
+        .start_download(
+            connection.id(),
+            "/hello.bin",
+            directory.path().join("copy"),
+            Overwrite::Deny,
+        )
+        .unwrap();
+    opened().await.unwrap();
+    assert!(matches!(queued.state(), TransferState::Queued));
+
+    timeout(DEADLINE, manager.shutdown()).await.unwrap();
+    for task in [first, second, queued, independent, download] {
+        assert!(matches!(task.state(), TransferState::Cancelled));
+    }
+    assert!(manager.transfers().is_empty());
+    assert!(!server.files.lock().unwrap().contains_key("/waiting"));
+}
+
+#[tokio::test]
 async fn cancelling_a_blocked_transfer_preserves_sibling_channels_and_partial_output() {
     let server = TestServer::start(Behavior::SilentRead).await;
     let manager = SessionManager::new();
