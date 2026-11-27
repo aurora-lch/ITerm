@@ -15,7 +15,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -93,15 +93,21 @@ pub enum TransferFailure {
 
 #[derive(Clone, Debug)]
 pub enum TransferState {
+    /// Waiting for an upload slot on this connection.
+    Queued,
     Running,
-    Completed { bytes: u64 },
-    Failed { error: Arc<TransferFailure> },
+    Completed {
+        bytes: u64,
+    },
+    Failed {
+        error: Arc<TransferFailure>,
+    },
     Cancelled,
 }
 
 impl TransferState {
     pub fn is_finished(&self) -> bool {
-        !matches!(self, Self::Running)
+        !matches!(self, Self::Queued | Self::Running)
     }
 }
 
@@ -209,6 +215,40 @@ struct ReuseSlot {
     gate: Weak<AsyncMutex<()>>,
 }
 
+const UPLOADS_PER_CONNECTION: usize = 2;
+
+#[derive(Default)]
+struct UploadQueue {
+    running: usize,
+    // IDs are assigned under the registry lock, in submission order.
+    waiting: BTreeMap<TransferId, oneshot::Sender<()>>,
+}
+
+impl UploadQueue {
+    fn admit(&mut self, id: TransferId) -> Option<oneshot::Receiver<()>> {
+        if self.running < UPLOADS_PER_CONNECTION {
+            self.running += 1;
+            return None;
+        }
+        let (start, wait) = oneshot::channel();
+        self.waiting.insert(id, start);
+        Some(wait)
+    }
+
+    fn finish(&mut self, id: TransferId, shutting_down: bool) {
+        if self.waiting.remove(&id).is_some() {
+            return;
+        }
+        if !shutting_down && let Some((_, start)) = self.waiting.pop_first() {
+            // The slot now belongs to this worker. Even if it was just aborted,
+            // its monitor will release the slot under the same registry lock.
+            let _ = start.send(());
+        } else {
+            self.running -= 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     closed: bool,
@@ -216,6 +256,7 @@ struct Registry {
     reuse: HashMap<ReuseKey, ReuseSlot>,
     terminals: HashMap<TerminalId, Weak<TerminalControl>>,
     transfers: HashMap<TransferId, TransferHandle>,
+    uploads: HashMap<ConnectionId, UploadQueue>,
     setups: HashMap<Id, SetupHandle>,
 }
 
@@ -529,6 +570,8 @@ impl SessionManager {
         Ok(sftp)
     }
 
+    /// Submit a file to this connection's FIFO queue. Up to two managed
+    /// uploads run concurrently, each on its own SFTP channel.
     pub fn start_upload(
         &self,
         connection_id: ConnectionId,
@@ -571,7 +614,6 @@ impl SessionManager {
         let runtime = Handle::try_current().map_err(|_| SessionError::RuntimeUnavailable)?;
         let mut registry = locked(&self.inner.registry);
         registry.ensure_running()?;
-        registry.prune();
         let connection = registry
             .connections
             .get(&connection_id)
@@ -582,8 +624,25 @@ impl SessionManager {
             return Err(SshError::Closed.into());
         }
         let id = TransferId::next();
-        let (state, receiver) = watch::channel(TransferState::Running);
-        let worker = runtime.spawn(request.run(connection));
+        let upload = matches!(request, TransferRequest::Upload { .. });
+        let wait = if upload {
+            registry.uploads.entry(connection_id).or_default().admit(id)
+        } else {
+            None
+        };
+        let (state, receiver) = watch::channel(if wait.is_some() {
+            TransferState::Queued
+        } else {
+            TransferState::Running
+        });
+        let worker_state = state.clone();
+        let worker = runtime.spawn(async move {
+            if let Some(wait) = wait {
+                wait.await.map_err(|_| SshError::Closed)?;
+                worker_state.send_replace(TransferState::Running);
+            }
+            request.run(connection).await
+        });
         let handle = TransferHandle {
             id,
             connection_id,
@@ -594,6 +653,7 @@ impl SessionManager {
         // worker has dropped its channel, including on abort or panic.
         let monitor = TransferMonitor {
             id,
+            upload_connection: upload.then_some(connection_id),
             owner: Arc::downgrade(&self.inner),
             task: worker.abort_handle(),
             state,
@@ -606,7 +666,7 @@ impl SessionManager {
         Ok(handle)
     }
 
-    /// Active transfers only. Completed states remain on retained handles.
+    /// Queued and running transfers. Completed states remain on retained handles.
     pub fn transfers(&self) -> Vec<TransferHandle> {
         let mut registry = locked(&self.inner.registry);
         registry.prune();
@@ -760,6 +820,7 @@ impl TransferRequest {
 
 struct TransferMonitor {
     id: TransferId,
+    upload_connection: Option<ConnectionId>,
     owner: Weak<ManagerInner>,
     task: AbortHandle,
     state: watch::Sender<TransferState>,
@@ -793,7 +854,17 @@ impl Drop for TransferMonitor {
             }
         });
         if let Some(owner) = self.owner.upgrade() {
-            locked(&owner.registry).transfers.remove(&self.id);
+            let mut registry = locked(&owner.registry);
+            registry.transfers.remove(&self.id);
+            let closed = registry.closed;
+            if let Some(connection) = self.upload_connection
+                && let Some(queue) = registry.uploads.get_mut(&connection)
+            {
+                queue.finish(self.id, closed);
+                if queue.running == 0 && queue.waiting.is_empty() {
+                    registry.uploads.remove(&connection);
+                }
+            }
         }
     }
 }
