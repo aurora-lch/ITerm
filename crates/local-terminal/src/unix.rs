@@ -31,13 +31,13 @@ pub(super) fn start(cols: u16, rows: u16) -> io::Result<(Session, Reader, Writer
     let pair = native_pty_system()
         .openpty(size(cols, rows))
         .map_err(io::Error::other)?;
-    let (reader, writer, shutdown) = open_io(&*pair.master)?;
+    let (reader, writer, shutdown) = open_io(&*pair.master)
+        .map_err(|err| io::Error::new(err.kind(), format!("setting up terminal I/O: {err}")))?;
     let mut command = CommandBuilder::new_default_prog();
     command.env("TERM", "xterm-256color");
-    let child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(io::Error::other)?;
+    let child = pair.slave.spawn_command(command).map_err(|err| {
+        io::Error::other(format!("starting the login shell on the terminal: {err:#}"))
+    })?;
     Ok((
         Session {
             master: pair.master,
