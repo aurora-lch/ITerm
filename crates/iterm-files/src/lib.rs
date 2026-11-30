@@ -167,6 +167,23 @@ fn operation_error(action_id: &str, error: impl Display) -> String {
     }
 }
 
+/// Extract the remote path from a shell's OSC 7 file URI. The SSH transport
+/// supplies the endpoint independently, so shell hostnames may be aliases.
+pub fn osc7_directory(report: &str) -> Option<String> {
+    let uri = fluent_uri::Uri::parse(report).ok()?;
+    let authority = uri.authority()?;
+    if !uri.scheme()?.as_str().eq_ignore_ascii_case("file")
+        || authority.userinfo().is_some()
+        || authority.port().is_some()
+        || uri.query().is_some()
+        || uri.fragment().is_some()
+    {
+        return None;
+    }
+    let path = uri.path().as_estr().decode().into_string().ok()?;
+    (valid_directory(&path) && !path.chars().any(char::is_control)).then(|| path.into_owned())
+}
+
 fn valid_directory(directory: &str) -> bool {
     directory.starts_with('/')
         && !directory.contains('\0')
@@ -553,3 +570,38 @@ mod transfer_tests {
 mod operations_tests;
 #[cfg(test)]
 mod upload_tests;
+
+#[cfg(test)]
+mod osc7_tests {
+    #[test]
+    fn osc7_directory_extracts_only_an_absolute_remote_path() {
+        for (uri, path) in [
+            (
+                "file://server.internal/logs/%E6%97%A5%20%E5%BF%97",
+                "/logs/日 志",
+            ),
+            ("file://[::1]/foo%2520bar%23a", "/foo%20bar#a"),
+            ("file:///", "/"),
+        ] {
+            assert_eq!(super::osc7_directory(uri).as_deref(), Some(path));
+        }
+        for invalid in [
+            "",
+            "notes",
+            "file:relative",
+            "file://server",
+            "sftp://other/dir",
+            "file://me@other/path",
+            "file://other:22/logs",
+            "file://other/log?x",
+            "file:///log#fragment",
+            "file:///bad%GG",
+            "file:///bad%FF",
+            "file:///bad%00path",
+            "file:///bad%1Bpath",
+            "file:///var/%2e%2e/etc",
+        ] {
+            assert_eq!(super::osc7_directory(invalid), None, "{invalid:?}");
+        }
+    }
+}

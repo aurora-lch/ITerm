@@ -72,7 +72,7 @@ pub(super) async fn run(
         Ok::<_, io::Error>(())
     });
     events
-        .send(SessionEvent::Ready)
+        .send(SessionEvent::Ready(None))
         .await
         .map_err(|_| tr("session-window-closed"))?;
     let read = pump_output(TerminalReader::Local(packets), &replies, events, output);
@@ -112,7 +112,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session
                 .send(Command::Resize(TerminalSize {

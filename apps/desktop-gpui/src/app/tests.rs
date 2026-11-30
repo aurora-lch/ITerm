@@ -182,6 +182,22 @@ fn local_tabs_open_without_credentials_and_exit_independently(cx: &mut TestAppCo
             group.tabs.len() == count && group.tabs.iter().all(|tab| matches!(&tab.view, TabView::Terminal(view) if view.read(cx).is_connected()))
         });
     }
+    let local = cx.update(|cx| {
+        app.desktop.read(cx).groups[Area::Terminal as usize]
+            .selected()
+            .unwrap()
+    });
+    right_click_terminal(&app, local, cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert!(menu.find("terminal-copy").visible());
+            assert!(menu.try_find("terminal-open-files-here").is_none());
+            window.press("escape", cx);
+        })
+        .unwrap();
+    app.click_when_visible("ssh-view", cx);
     cx.update(|cx| {
         let desktop = app.desktop.read(cx);
         let tabs = &desktop.groups[Area::Terminal as usize].tabs;
@@ -1246,4 +1262,75 @@ fn appearance_changes_restore_the_desktop_palette(cx: &mut TestAppContext) {
             assert_palette(cx, mode);
         }
     });
+}
+
+fn right_click_terminal(app: &Fixture, tab: u64, cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, test::TestEventExt};
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let position = window.find(pane_id(tab)).bounds().center();
+            window.pointer_move(position, None, cx);
+            window.pointer_down(position, MouseButton::Right, cx);
+            window.pointer_up(position, MouseButton::Right, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn ssh_context_menu_opens_files_on_the_authenticated_transport(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Nested));
+    let tab = app.add(Area::Terminal, "unsaved", &server, cx);
+    for (count, report, expected_file) in [
+        (1, "", "/hello.bin"),
+        (
+            2,
+            "\x1b]7;file://shell-internal-name/nested\x07",
+            "/nested/inside.bin",
+        ),
+        (3, "\x1b]7;file:///missing\x07", "/hello.bin"),
+    ] {
+        app.click_when_visible("ssh-view", cx);
+        let title = format!("report {count}");
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                // The loopback SSH shell echoes these bytes through the real output parser.
+                window.click(pane_id(tab), cx);
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(format!(
+                    "{report}\x1b]2;{title}\x07"
+                )));
+            })
+            .unwrap();
+        app.press("cmd-v", cx);
+        app.wait_for(cx, &title, |desktop, cx| {
+            matches!(&desktop.groups[Area::Terminal as usize].tabs[0].view,
+                TabView::Terminal(view) if view.read(cx).shell_title() == Some(&title))
+        });
+        right_click_terminal(&app, tab, cx);
+        app.click_when_visible("terminal-open-files-here", cx);
+        app.wait_for(cx, "sibling SFTP tab", |desktop, _| {
+            desktop.area == Some(Area::Files)
+                && desktop.groups[Area::Files as usize].tabs.len() == count
+        });
+        app.click_when_visible(expected_file, cx);
+        if count == 3 {
+            app.window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!(
+                        window
+                            .find("files-status")
+                            .label()
+                            .unwrap()
+                            .contains("/missing")
+                    );
+                })
+                .unwrap();
+        }
+    }
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(server.password_attempts.load(Ordering::SeqCst), 1);
 }

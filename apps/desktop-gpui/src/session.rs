@@ -8,8 +8,8 @@ use async_channel::{Receiver, Sender};
 use iterm_core::{
     session::{ConnectOptions, SessionManager},
     ssh::{
-        ConnectionHandler, HostKeyDecision, HostKeyPrompt, InteractionFuture, SshConnection,
-        SshErrorKind, TerminalEvent, TerminalOptions, TerminalSize,
+        ConnectionHandler, ConnectionId, HostKeyDecision, HostKeyPrompt, InteractionFuture,
+        SshConnection, SshErrorKind, TerminalEvent, TerminalOptions, TerminalSize,
     },
 };
 use tokio::{runtime::Handle, task::JoinHandle};
@@ -52,9 +52,19 @@ impl<E: Send + 'static> ConnectionHandler for DesktopHandler<E> {
     }
 }
 
+/// Endpoint identity comes from the user's SSH request and the authenticated
+/// manager entry. Keeping its ID here does not prolong a finished transport.
+#[derive(Clone)]
+pub struct RemoteShell {
+    id: ConnectionId,
+    host: String,
+    port: u16,
+    username: String,
+}
+
 pub enum SessionEvent {
     ConfirmHostKey(HostKeyConfirmation),
-    Ready,
+    Ready(Option<RemoteShell>),
     Terminal(TerminalEvent),
     Failed(String),
     Ended,
@@ -171,23 +181,45 @@ pub struct FilesSession {
     task: JoinHandle<()>,
 }
 
+pub enum FilesTarget {
+    Connect(ConnectRequest),
+    Shell(RemoteShell),
+}
+
 impl FilesSession {
     pub fn start(runtime: &Handle, manager: SessionManager, request: ConnectRequest) -> Self {
+        Self::open(runtime, manager, FilesTarget::Connect(request))
+    }
+
+    pub fn open(runtime: &Handle, manager: SessionManager, target: FilesTarget) -> Self {
         let (sender, events) = async_channel::bounded(2);
         let task = runtime.spawn(async move {
-            let host = request.config.host.clone();
-            let port = request.config.port;
-            let username = request.config.username.clone();
             let result = async {
-                let connection = connect(
+                let (connection, shell) = match target {
+                    FilesTarget::Connect(request) => {
+                        connect(
+                            &manager,
+                            request,
+                            &sender,
+                            FilesSessionEvent::ConfirmHostKey,
+                        )
+                        .await?
+                    }
+                    FilesTarget::Shell(shell) => {
+                        let connection = manager
+                            .connection(shell.id)
+                            .map_err(|err| err.to_string())?;
+                        (connection, shell)
+                    }
+                };
+                let backend = FilesBackend::open(
+                    shell.host,
+                    shell.port,
+                    shell.username,
+                    connection,
                     &manager,
-                    request,
-                    &sender,
-                    FilesSessionEvent::ConfirmHostKey,
                 )
                 .await?;
-                let backend =
-                    FilesBackend::open(host, port, username, connection, &manager).await?;
                 #[cfg(test)]
                 let backend = {
                     static ROOT: std::sync::LazyLock<tempfile::TempDir> =
@@ -231,8 +263,11 @@ async fn connect<E: Send + 'static>(
     request: ConnectRequest,
     events: &Sender<E>,
     prompt_event: fn(HostKeyConfirmation) -> E,
-) -> Result<SshConnection, String> {
-    manager
+) -> Result<(SshConnection, RemoteShell), String> {
+    let host = request.config.host.clone();
+    let port = request.config.port;
+    let username = request.config.username.clone();
+    let connection = manager
         .connect_with_options(
             request.config,
             request.auth,
@@ -245,7 +280,14 @@ async fn connect<E: Send + 'static>(
             },
         )
         .await
-        .map_err(|error| ssh_failure(error.kind(), &error.to_string()))
+        .map_err(|error| ssh_failure(error.kind(), &error.to_string()))?;
+    let shell = RemoteShell {
+        id: connection.id(),
+        host,
+        port,
+        username,
+    };
+    Ok((connection, shell))
 }
 
 async fn run(
@@ -256,7 +298,8 @@ async fn run(
     events: &Sender<SessionEvent>,
     output: TerminalOutput,
 ) -> Result<(), String> {
-    let connection = connect(manager, request, events, SessionEvent::ConfirmHostKey).await?;
+    let (connection, shell) =
+        connect(manager, request, events, SessionEvent::ConfirmHostKey).await?;
     let terminal = manager
         .open_terminal(
             connection.id(),
@@ -268,7 +311,7 @@ async fn run(
         .await
         .map_err(|error| ssh_failure(error.kind(), &error.to_string()))?;
     events
-        .send(SessionEvent::Ready)
+        .send(SessionEvent::Ready(Some(shell)))
         .await
         .map_err(|_| tr("session-window-closed"))?;
     pump(terminal, commands, replies, events, output).await
@@ -649,7 +692,7 @@ pub(crate) mod tests {
                     assert!(message.contains(&tr("error-host-key-help")));
                     assert!(message.contains(&expected));
                 } else {
-                    assert!(matches!(event, SessionEvent::Ready));
+                    assert!(matches!(event, SessionEvent::Ready(_)));
                 }
                 assert_eq!(path.exists(), decision == HostKeyDecision::AcceptAndStore);
             })
@@ -712,7 +755,7 @@ pub(crate) mod tests {
         timeout(DEADLINE, async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session.send(Command::Write(b"burst\r".to_vec())).unwrap();
             // No GPUI event loop or redraw receiver runs during this transfer.
@@ -744,7 +787,7 @@ pub(crate) mod tests {
         timeout(DEADLINE, async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session.send(Command::Write(b"query\r".to_vec())).unwrap();
             assert_eq!(observed.recv().await.unwrap(), b"query\r");
@@ -814,7 +857,7 @@ pub(crate) mod tests {
         timeout(DEADLINE, async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session.send(Command::Write(b"queries\r".to_vec())).unwrap();
             assert_eq!(observed.recv().await.unwrap(), b"queries\r");
@@ -849,7 +892,7 @@ pub(crate) mod tests {
         timeout(Duration::from_secs(2), async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             session
                 .send(Command::Write(b"statuses\r".to_vec()))
@@ -962,7 +1005,7 @@ pub(crate) mod tests {
             model.clone(),
         );
         timeout(DEADLINE, async {
-            let SessionEvent::Ready = session.events.recv().await.unwrap() else {
+            let SessionEvent::Ready(_) = session.events.recv().await.unwrap() else {
                 panic!("expected an authenticated connection")
             };
             session
@@ -1009,7 +1052,7 @@ pub(crate) mod tests {
     async fn dropping_session_closes_live_transport() {
         let (session, _, server) = start().await;
         timeout(DEADLINE, async {
-            let SessionEvent::Ready = session.events.recv().await.unwrap() else {
+            let SessionEvent::Ready(_) = session.events.recv().await.unwrap() else {
                 panic!("expected an authenticated connection")
             };
             drop(session);

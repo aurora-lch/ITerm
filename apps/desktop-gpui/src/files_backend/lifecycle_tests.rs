@@ -29,7 +29,7 @@ async fn shell(server: &TestServer, manager: &SessionManager) -> (Session, Share
     );
     assert!(matches!(
         session.events.recv().await.unwrap(),
-        SessionEvent::Ready
+        SessionEvent::Ready(_)
     ));
     (session, model)
 }
@@ -118,7 +118,7 @@ async fn saved_private_key_opens_sftp_and_terminal_without_a_password_attempt() 
         );
         assert!(matches!(
             shell.events.recv().await.unwrap(),
-            SessionEvent::Ready
+            SessionEvent::Ready(_)
         ));
         echo(&shell, &model, "key-login").await;
         assert_eq!(server.connections.load(Ordering::SeqCst), 2);
