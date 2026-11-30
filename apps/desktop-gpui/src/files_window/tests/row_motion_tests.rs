@@ -53,6 +53,8 @@ fn hover_and_selection_transition_independently_on_virtual_rows(cx: &mut TestApp
                             && quad.bounds.size.height == bounds.size.height
                             && quad.bounds.left() >= bounds.left()
                             && quad.bounds.right() <= bounds.right()
+                            // GPUI paints the interior and rounded edges with separate masks.
+                            && quad.content_mask.bounds.contains(&quad.bounds.origin)
                     })
                     .and_then(|quad| {
                         let color = quad.background.as_solid()?;

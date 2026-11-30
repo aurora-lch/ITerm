@@ -1,6 +1,6 @@
 # ITerm · Local and SSH terminal
 
-A native desktop terminal and SFTP client built with GPUI Kit 0.10.0. At startup,
+A native desktop terminal and SFTP client built with GPUI Kit 0.11.0. At startup,
 **Saved connections** lists local profiles. Select a profile to open a terminal,
 or switch to **SFTP Files** and select a profile to browse files. Each area
 supports multiple tabs. The Alacritty adapter parses local and remote terminal output.

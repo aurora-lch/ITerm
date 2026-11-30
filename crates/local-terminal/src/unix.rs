@@ -103,8 +103,8 @@ fn open_io(master: &dyn MasterPty) -> io::Result<(Reader, Writer, Shutdown)> {
         .ok_or_else(|| io::Error::other("missing PTY descriptor"))?;
     // The master owns this fd for the whole call. Our streams own duplicates.
     let file = File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
-    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
-    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
+    fcntl(&file, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     let (wakeup, cancel) = UnixStream::pair()?;
     let closed = Arc::new(AtomicBool::new(false));
     let reader = PtyStream {

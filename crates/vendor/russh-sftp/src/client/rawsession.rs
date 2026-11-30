@@ -1,11 +1,10 @@
-// ITerm patch: account for queued file requests when timing pipelined transfers.
 use bytes::Bytes;
 use dashmap::DashMap as HashMap;
 use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     task::{ready, Context, Poll},
@@ -16,32 +15,92 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-use super::{error::Error, runtime, Handler};
+use super::{error::Error, runtime, Handler, Outgoing};
 use crate::{
-    client::{run_with_config, Config},
+    client::{run_outgoing, Config},
     de,
     extensions::{
-        self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension, Statvfs,
-        StatvfsExtension,
+        self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension,
+        PosixRenameExtension, Statvfs, StatvfsExtension,
     },
     protocol::{
         Attrs, Close, Data, Extended, ExtendedReply, FSetStat, FileAttributes, Fstat, Handle, Init,
         Lstat, MkDir, Name, Open, OpenDir, OpenFlags, Packet, Read, ReadDir, ReadLink, RealPath,
-        Remove, Rename, RmDir, SetStat, Stat, Status, StatusCode, Symlink, Version, Write,
-        WriteRef,
+        Remove, Rename, RmDir, SetStat, SftpHandle, SftpString, Stat, Status, StatusCode, Symlink,
+        Version, Write, WriteRef,
     },
 };
 
 pub type SftpResult<T> = Result<T, Error>;
 type SharedRequests = HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>;
+type Timeout = Pin<Box<dyn Future<Output = SftpResult<()>> + Send + Sync>>;
 
-type RequestTimer = Pin<Box<dyn Future<Output = SftpResult<()>> + Send + Sync>>;
+#[derive(Default)]
+pub(super) enum ResponseTiming {
+    #[default]
+    OnWrite,
+    // File polls pipelined writes in submission order.
+    OnPoll,
+    // Discarded prefetched reads can still be ahead of READ, FSTAT and CLOSE.
+    AfterEarlierReads(u32, watch::Receiver<u32>),
+}
+
+impl ResponseTiming {
+    fn deadline(self, duration: Duration) -> Timeout {
+        let timer = move || runtime::timeout(duration, std::future::pending::<()>());
+        match self {
+            Self::OnWrite => Box::pin(timer()),
+            Self::OnPoll => Box::pin(async move { timer().await }),
+            Self::AfterEarlierReads(id, mut replies) => Box::pin(async move {
+                let deadline = timer();
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        result = &mut deadline => return result,
+                        changed = replies.changed() => {
+                            changed.map_err(|_| Error::UnexpectedBehavior("session closed".into()))?;
+                            // Later replies must not mask a lost request.
+                            if id.wrapping_sub(*replies.borrow_and_update()) as i32 > 0 {
+                                deadline.set(timer());
+                            }
+                        }
+                    }
+                }
+            }),
+        }
+    }
+}
+
+/// Once the packet is written, its request can start waiting for a reply.
+/// The time spent in the transport's write queue is tracked separately.
+#[derive(Default)]
+struct Queued {
+    bytes: Bytes,
+    timeout: Duration,
+    timing: ResponseTiming,
+    written: Arc<AtomicUsize>,
+    deadline: Option<oneshot::Sender<Timeout>>,
+}
+
+impl Outgoing for Queued {
+    fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    fn written(self) {
+        self.written.fetch_add(1, Ordering::Relaxed);
+
+        if let Some(deadline) = self.deadline {
+            let _ = deadline.send(self.timing.deadline(self.timeout));
+        }
+    }
+}
 
 pub(crate) struct Request {
     id: Option<u32>,
     requests: Arc<SharedRequests>,
     response: oneshot::Receiver<SftpResult<Packet>>,
-    timeout: RequestTimer,
+    timeout: Timeout,
     completed: bool,
 }
 
@@ -72,15 +131,15 @@ impl Drop for Request {
 }
 
 pub(crate) struct SessionInner {
-    read_replies: watch::Sender<u32>,
     version: Option<u32>,
+    read_replies: watch::Sender<u32>,
     requests: Arc<SharedRequests>,
+    closed: Arc<AtomicBool>,
 }
 
 impl SessionInner {
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
-        // A short read or seek may discard a prefetched request locally while
-        // its reply still takes time on the wire, ahead of another READ, FSTAT or CLOSE.
+        // A short read or seek may discard the request before its reply arrives.
         if let Some(id) = id {
             if matches!(&packet, Packet::Data(_))
                 || matches!(&packet, Packet::Status(status) if status.status_code == StatusCode::Eof)
@@ -118,7 +177,8 @@ impl SessionInner {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        // Wake pending requests when the transport stops.
+        // Wake pending requests when the transport stops and refuse new ones.
+        self.closed.store(true, Ordering::SeqCst);
         self.requests.clear();
     }
 }
@@ -182,12 +242,14 @@ impl From<LimitsExtension> for Limits {
 /// then the packet is returned as Ok in other error cases
 /// the packet is stored as Err.
 pub struct RawSftpSession {
+    tx: mpsc::UnboundedSender<Queued>,
     read_replies: watch::Receiver<u32>,
-    tx: mpsc::UnboundedSender<Bytes>,
+    written: Arc<AtomicUsize>,
     requests: Arc<SharedRequests>,
+    closed: Arc<AtomicBool>,
     next_req_id: AtomicU32,
-    handles: AtomicU64,
-    timeout: AtomicU64,
+    handles: AtomicU32,
+    timeout: AtomicU32,
     limits: Limits,
 }
 
@@ -211,6 +273,20 @@ macro_rules! into_status {
     };
 }
 
+/// Pending acknowledgement of a write sent by [`RawSftpSession::write_nowait`].
+/// Resolves in the same way as [`RawSftpSession::write`].
+/// If dropped before completion the server's reply is discarded
+pub struct PendingWrite(Request);
+
+impl Future for PendingWrite {
+    type Output = SftpResult<Status>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = ready!(Pin::new(&mut self.0).poll(cx))?;
+        Poll::Ready(into_status!(result))
+    }
+}
+
 impl RawSftpSession {
     pub fn new<S>(stream: S) -> Self
     where
@@ -224,20 +300,24 @@ impl RawSftpSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let req_map = Arc::new(HashMap::new());
+        let closed = Arc::new(AtomicBool::new(false));
         let (read_tx, read_replies) = watch::channel(0);
         let inner = SessionInner {
-            read_replies: read_tx,
             version: None,
+            read_replies: read_tx,
             requests: req_map.clone(),
+            closed: closed.clone(),
         };
-        let timeout = AtomicU64::new(cfg.request_timeout_secs);
+        let timeout = AtomicU32::new(u32::try_from(cfg.request_timeout_secs).unwrap_or(u32::MAX));
 
         Self {
-            tx: run_with_config(stream, inner, cfg),
+            tx: run_outgoing(stream, inner, cfg),
             read_replies,
+            written: Arc::default(),
             requests: req_map,
+            closed,
             next_req_id: AtomicU32::new(1),
-            handles: AtomicU64::new(0),
+            handles: AtomicU32::new(0),
             timeout,
             limits: Limits::default(),
         }
@@ -246,7 +326,8 @@ impl RawSftpSession {
     /// Set the maximum response time in seconds.
     /// Default: 10 seconds
     pub fn set_timeout(&self, secs: u64) {
-        self.timeout.store(secs, Ordering::Relaxed);
+        self.timeout
+            .store(u32::try_from(secs).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
 
     /// Setting limits. For the `limits@openssh.com` extension
@@ -254,52 +335,23 @@ impl RawSftpSession {
         self.limits = limits;
     }
 
-    fn response_timer(&self, after_reads: Option<u32>) -> RequestTimer {
-        let duration = Duration::from_secs(self.timeout.load(Ordering::Relaxed));
-        let deadline = move || runtime::timeout(duration, std::future::pending::<()>());
-        let Some(id) = after_reads else {
-            return Box::pin(deadline());
-        };
-
-        let mut replies = self.read_replies.clone();
-        replies.mark_unchanged();
-        Box::pin(async move {
-            // File reads are prefetched but awaited in order. Start timing when
-            // the consumer needs this reply. Earlier READs can still be draining
-            // after a short read. Later replies must not mask a lost request.
-            let timer = deadline();
-            tokio::pin!(timer);
-            loop {
-                tokio::select! {
-                    result = &mut timer => return result,
-                    changed = replies.changed() => {
-                        changed.map_err(|_| Error::UnexpectedBehavior("session closed".into()))?;
-                        if id.wrapping_sub(*replies.borrow_and_update()) as i32 > 0 {
-                            timer.set(deadline());
-                        }
-                    }
-                }
-            }
-        })
-    }
-
     fn send(&self, id: Option<u32>, packet: Packet) -> SftpResult<Request> {
-        let after_reads = match packet {
-            Packet::Read(_) | Packet::Fstat(_) | Packet::Close(_) => id,
-            _ => None,
+        let timing = match (&packet, id) {
+            (Packet::Read(_) | Packet::Fstat(_) | Packet::Close(_), Some(id)) => {
+                let mut replies = self.read_replies.clone();
+                replies.mark_unchanged();
+                ResponseTiming::AfterEarlierReads(id, replies)
+            }
+            _ => ResponseTiming::OnWrite,
         };
-        self.send_bytes(
-            id,
-            Bytes::try_from(packet)?,
-            self.response_timer(after_reads),
-        )
+        self.send_bytes(id, Bytes::try_from(packet)?, timing)
     }
 
     fn send_bytes(
         &self,
         id: Option<u32>,
         bytes: Bytes,
-        timeout: RequestTimer,
+        timing: ResponseTiming,
     ) -> SftpResult<Request> {
         if self.tx.is_closed() {
             return Err(Error::UnexpectedBehavior("session closed".into()));
@@ -312,15 +364,44 @@ impl RawSftpSession {
         }
 
         let (tx, rx) = oneshot::channel();
+        let (deadline_tx, mut deadline_rx) = oneshot::channel();
+        let timeout = Duration::from_secs(self.timeout.load(Ordering::Relaxed).into());
+        let written = self.written.clone();
         let request = Request {
             id,
             requests: self.requests.clone(),
             response: rx,
-            timeout,
+            // Until the packet is written, the timer restarts while the queue is moving
+            timeout: Box::pin(async move {
+                loop {
+                    let seen = written.load(Ordering::Relaxed);
+                    match runtime::timeout(timeout, &mut deadline_rx).await {
+                        Ok(Ok(deadline)) => return deadline.await,
+                        // A stopped write half closes the session, that wakes the request
+                        Ok(Err(_)) => break,
+                        Err(_) if written.load(Ordering::Relaxed) != seen => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                runtime::timeout(timeout, std::future::pending()).await
+            }),
             completed: false,
         };
         self.requests.insert(id, tx);
-        self.tx.send(bytes)?;
+
+        // The write half may outlive the read half. Checked after the insert,
+        // so a stop that comes later wakes the request instead.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::UnexpectedBehavior("session closed".into()));
+        }
+
+        self.tx.send(Queued {
+            bytes,
+            timeout,
+            timing,
+            written: self.written.clone(),
+            deadline: Some(deadline_tx),
+        })?;
 
         Ok(request)
     }
@@ -339,7 +420,7 @@ impl RawSftpSession {
             return Ok(());
         }
 
-        Ok(self.tx.send(Bytes::new())?)
+        Ok(self.tx.send(Queued::default())?)
     }
 
     pub async fn init(&self) -> SftpResult<Version> {
@@ -351,7 +432,7 @@ impl RawSftpSession {
         }
     }
 
-    pub async fn open<T: Into<String>>(
+    pub async fn open<T: Into<SftpString>>(
         &self,
         filename: T,
         flags: OpenFlags,
@@ -360,7 +441,7 @@ impl RawSftpSession {
         if self
             .limits
             .open_handles
-            .is_some_and(|h| self.handles.load(Ordering::SeqCst) >= h)
+            .is_some_and(|h| u64::from(self.handles.load(Ordering::SeqCst)) >= h)
         {
             return Err(Error::Limited("handle limit reached".to_owned()));
         }
@@ -386,26 +467,38 @@ impl RawSftpSession {
         into_with_status!(result, Handle)
     }
 
-    pub async fn close<H: Into<String>>(&self, handle: H) -> SftpResult<Status> {
+    pub async fn close<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Status> {
         let result = self.close_nowait(handle.into())?.await?;
         into_status!(result)
     }
 
     /// Sends a close packet without awaiting the server's acknowledgement.
-    pub(crate) fn close_nowait(&self, handle: String) -> SftpResult<Request> {
+    pub(crate) fn close_nowait(&self, handle: SftpHandle) -> SftpResult<Request> {
         let id = self.use_next_id();
         let request = self.send(Some(id), Close { id, handle }.into())?;
-        if self
-            .handles
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |h| h.checked_sub(1))
-            .is_err()
-        {
-            warn!("attempt to close more handles than exist");
+
+        let mut handles = self.handles.load(Ordering::SeqCst);
+        loop {
+            let Some(new) = handles.checked_sub(1) else {
+                warn!("attempt to close more handles than exist");
+                break;
+            };
+
+            match self.handles.compare_exchange_weak(
+                handles,
+                new,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(current) => handles = current,
+            }
         }
+
         Ok(request)
     }
 
-    pub async fn read<H: Into<String>>(
+    pub async fn read<H: Into<SftpHandle>>(
         &self,
         handle: H,
         offset: u64,
@@ -432,7 +525,7 @@ impl RawSftpSession {
         into_with_status!(result, Data)
     }
 
-    pub async fn write<H: Into<String>>(
+    pub async fn write<H: Into<SftpHandle>>(
         &self,
         handle: H,
         offset: u64,
@@ -460,11 +553,24 @@ impl RawSftpSession {
     }
 
     /// Sends a borrowed write without awaiting the server's acknowledgement.
-    pub(crate) fn write_nowait_from_slice(
+    /// Allows writes to be pipelined without copying the data into an owned buffer
+    pub fn write_nowait<H: AsRef<[u8]>>(
         &self,
-        handle: &str,
+        handle: H,
         offset: u64,
         data: &[u8],
+    ) -> SftpResult<PendingWrite> {
+        self.write_nowait_from_slice(handle.as_ref(), offset, data, ResponseTiming::OnWrite)
+            .map(PendingWrite)
+    }
+
+    /// Sends a borrowed write without awaiting the server's acknowledgement.
+    pub(super) fn write_nowait_from_slice(
+        &self,
+        handle: &[u8],
+        offset: u64,
+        data: &[u8],
+        timing: ResponseTiming,
     ) -> SftpResult<Request> {
         if self
             .limits
@@ -475,9 +581,6 @@ impl RawSftpSession {
         }
 
         let id = self.use_next_id();
-        // File polls WRITE acknowledgements in submission order. Start this
-        // request's deadline once it reaches the front, independently of later replies.
-        let duration = Duration::from_secs(self.timeout.load(Ordering::Relaxed));
         self.send_bytes(
             Some(id),
             Bytes::try_from(WriteRef {
@@ -486,11 +589,16 @@ impl RawSftpSession {
                 offset,
                 data,
             })?,
-            Box::pin(async move { runtime::timeout(duration, std::future::pending()).await }),
+            timing,
         )
     }
 
-    pub(crate) fn read_nowait(&self, handle: &str, offset: u64, len: u32) -> SftpResult<Request> {
+    pub(crate) fn read_nowait(
+        &self,
+        handle: &SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> SftpResult<Request> {
         if self.limits.read_len.is_some_and(|limit| len as u64 > limit) {
             return Err(Error::Limited("read limit reached".to_owned()));
         }
@@ -500,7 +608,7 @@ impl RawSftpSession {
             Some(id),
             Read {
                 id,
-                handle: handle.to_owned(),
+                handle: handle.clone(),
                 offset,
                 len,
             }
@@ -508,7 +616,7 @@ impl RawSftpSession {
         )
     }
 
-    pub async fn lstat<P: Into<String>>(&self, path: P) -> SftpResult<Attrs> {
+    pub async fn lstat<P: Into<SftpString>>(&self, path: P) -> SftpResult<Attrs> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -524,7 +632,7 @@ impl RawSftpSession {
         into_with_status!(result, Attrs)
     }
 
-    pub async fn fstat<H: Into<String>>(&self, handle: H) -> SftpResult<Attrs> {
+    pub async fn fstat<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Attrs> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -540,7 +648,7 @@ impl RawSftpSession {
         into_with_status!(result, Attrs)
     }
 
-    pub async fn setstat<P: Into<String>>(
+    pub async fn setstat<P: Into<SftpString>>(
         &self,
         path: P,
         attrs: FileAttributes,
@@ -561,7 +669,7 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn fsetstat<H: Into<String>>(
+    pub async fn fsetstat<H: Into<SftpHandle>>(
         &self,
         handle: H,
         attrs: FileAttributes,
@@ -582,11 +690,11 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn opendir<P: Into<String>>(&self, path: P) -> SftpResult<Handle> {
+    pub async fn opendir<P: Into<SftpString>>(&self, path: P) -> SftpResult<Handle> {
         if self
             .limits
             .open_handles
-            .is_some_and(|h| self.handles.load(Ordering::SeqCst) >= h)
+            .is_some_and(|h| u64::from(self.handles.load(Ordering::SeqCst)) >= h)
         {
             return Err(Error::Limited("Handle limit reached".to_owned()));
         }
@@ -610,7 +718,7 @@ impl RawSftpSession {
         into_with_status!(result, Handle)
     }
 
-    pub async fn readdir<H: Into<String>>(&self, handle: H) -> SftpResult<Name> {
+    pub async fn readdir<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Name> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -626,7 +734,7 @@ impl RawSftpSession {
         into_with_status!(result, Name)
     }
 
-    pub async fn remove<T: Into<String>>(&self, filename: T) -> SftpResult<Status> {
+    pub async fn remove<T: Into<SftpString>>(&self, filename: T) -> SftpResult<Status> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -642,7 +750,7 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn mkdir<P: Into<String>>(
+    pub async fn mkdir<P: Into<SftpString>>(
         &self,
         path: P,
         attrs: FileAttributes,
@@ -663,7 +771,7 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn rmdir<P: Into<String>>(&self, path: P) -> SftpResult<Status> {
+    pub async fn rmdir<P: Into<SftpString>>(&self, path: P) -> SftpResult<Status> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -679,7 +787,7 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn realpath<P: Into<String>>(&self, path: P) -> SftpResult<Name> {
+    pub async fn realpath<P: Into<SftpString>>(&self, path: P) -> SftpResult<Name> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -695,7 +803,7 @@ impl RawSftpSession {
         into_with_status!(result, Name)
     }
 
-    pub async fn stat<P: Into<String>>(&self, path: P) -> SftpResult<Attrs> {
+    pub async fn stat<P: Into<SftpString>>(&self, path: P) -> SftpResult<Attrs> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -713,8 +821,8 @@ impl RawSftpSession {
 
     pub async fn rename<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<Status>
     where
-        O: Into<String>,
-        N: Into<String>,
+        O: Into<SftpString>,
+        N: Into<SftpString>,
     {
         let id = self.use_next_id();
         let result = self
@@ -732,7 +840,7 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn readlink<P: Into<String>>(&self, path: P) -> SftpResult<Name> {
+    pub async fn readlink<P: Into<SftpString>>(&self, path: P) -> SftpResult<Name> {
         let id = self.use_next_id();
         let result = self
             .request(
@@ -750,8 +858,8 @@ impl RawSftpSession {
 
     pub async fn symlink<P, T>(&self, path: P, target: T) -> SftpResult<Status>
     where
-        P: Into<String>,
-        T: Into<String>,
+        P: Into<SftpString>,
+        T: Into<SftpString>,
     {
         let id = self.use_next_id();
         let result = self
@@ -799,8 +907,8 @@ impl RawSftpSession {
 
     pub async fn hardlink<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<Status>
     where
-        O: Into<String>,
-        N: Into<String>,
+        O: Into<SftpString>,
+        N: Into<SftpString>,
     {
         let result = self
             .extended(
@@ -816,7 +924,27 @@ impl RawSftpSession {
         into_status!(result)
     }
 
-    pub async fn fsync<H: Into<String>>(&self, handle: H) -> SftpResult<Status> {
+    /// Renames with POSIX semantics, atomically replacing `newpath` if it exists.
+    pub async fn posix_rename<O, N>(&self, oldpath: O, newpath: N) -> SftpResult<Status>
+    where
+        O: Into<SftpString>,
+        N: Into<SftpString>,
+    {
+        let result = self
+            .extended(
+                extensions::POSIX_RENAME,
+                PosixRenameExtension {
+                    oldpath: oldpath.into(),
+                    newpath: newpath.into(),
+                }
+                .try_into()?,
+            )
+            .await?;
+
+        into_status!(result)
+    }
+
+    pub async fn fsync<H: Into<SftpHandle>>(&self, handle: H) -> SftpResult<Status> {
         let result = self
             .extended(
                 extensions::FSYNC,
@@ -832,7 +960,7 @@ impl RawSftpSession {
 
     pub async fn statvfs<P>(&self, path: P) -> SftpResult<Statvfs>
     where
-        P: Into<String>,
+        P: Into<SftpString>,
     {
         let result = self
             .extended(
@@ -852,7 +980,7 @@ impl RawSftpSession {
 
     /// Expands `~`/`~user` and canonicalizes the path.
     /// Replies in the same format as [`RawSftpSession::realpath`]
-    pub async fn expand_path<P: Into<String>>(&self, path: P) -> SftpResult<Name> {
+    pub async fn expand_path<P: Into<SftpString>>(&self, path: P) -> SftpResult<Name> {
         let result = self
             .extended(
                 extensions::EXPAND_PATH,
@@ -867,5 +995,95 @@ impl RawSftpSession {
 impl Drop for RawSftpSession {
     fn drop(&mut self) {
         let _ = self.close_session();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::utils::read_packet;
+
+    #[tokio::test]
+    async fn request_after_read_half_stops_fails() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let session = RawSftpSession::new(client);
+        session.set_timeout(1);
+
+        // The rest is never read, so the write half stays busy with this packet.
+        let pending = session.write_nowait("handle", 0, &[0; 1024]).unwrap();
+        server.read_exact(&mut [0; 64]).await.unwrap();
+
+        // The read half sees EOF and stops, waking the pending request.
+        server.shutdown().await.unwrap();
+        assert!(pending.await.is_err());
+
+        assert!(matches!(
+            session.stat("file").await,
+            Err(Error::UnexpectedBehavior(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_nowait_pipelines_and_maps_status() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let session = RawSftpSession::new(client);
+
+        let (version, _) = tokio::join!(session.init(), async {
+            read_packet(&mut server, 1024).await.unwrap();
+            let version = Bytes::try_from(Packet::Version(Version::new())).unwrap();
+            server.write_all(&version).await.unwrap();
+        });
+        version.unwrap();
+
+        let accepted = session.write_nowait("handle", 0, b"foo").unwrap();
+        let rejected = session.write_nowait("handle", 3, b"bar").unwrap();
+
+        for (offset, code) in [(0, StatusCode::Ok), (3, StatusCode::Failure)] {
+            let mut bytes = read_packet(&mut server, 1024).await.unwrap();
+            let Packet::Write(write) = Packet::try_from(&mut bytes).unwrap() else {
+                panic!("expected write packet");
+            };
+            assert_eq!(write.offset, offset);
+
+            let status = Bytes::try_from(Packet::error(write.id, code)).unwrap();
+            server.write_all(&status).await.unwrap();
+        }
+
+        assert_eq!(accepted.await.unwrap().status_code, StatusCode::Ok);
+        assert!(matches!(
+            rejected.await,
+            Err(Error::Status(status)) if status.status_code == StatusCode::Failure
+        ));
+    }
+    #[tokio::test]
+    async fn timeout_skips_time_in_write_queue() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let session = RawSftpSession::new(client);
+        session.set_timeout(1);
+
+        let (version, _) = tokio::join!(session.init(), async {
+            read_packet(&mut server, 1024).await.unwrap();
+            let version = Bytes::try_from(Packet::Version(Version::new())).unwrap();
+            server.write_all(&version).await.unwrap();
+        });
+        version.unwrap();
+
+        let mut writes: Vec<_> = (0..6)
+            .map(|_| session.write_nowait("handle", 0, b"foo").unwrap())
+            .collect();
+
+        // Each packet is answered at once, but the queue is written longer than the timeout.
+        let (last, _) = tokio::join!(writes.pop().unwrap(), async {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let mut bytes = read_packet(&mut server, 1024).await.unwrap();
+                let id = Packet::try_from(&mut bytes).unwrap().get_request_id();
+                let status = Bytes::try_from(Packet::error(id, StatusCode::Ok)).unwrap();
+                server.write_all(&status).await.unwrap();
+            }
+        });
+        assert!(last.is_ok());
     }
 }
