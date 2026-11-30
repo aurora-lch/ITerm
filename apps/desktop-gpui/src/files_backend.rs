@@ -57,7 +57,7 @@ pub(crate) mod transfer_tests {
             );
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
             let pending = FilesSession::start(&Handle::current(), manager, request(&server));
             let FilesSessionEvent::Failed(message) = pending.events.recv().await.unwrap() else {

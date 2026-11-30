@@ -23,8 +23,13 @@ use tokio::runtime::Handle;
 
 use crate::{
     connection::ConnectRequest,
+    files_backend::{FilesBackend, osc7_directory},
+    i18n::tr,
     input,
-    session::{Command, HostKeyConfirmation, InputError, Session, SessionEvent, TerminalTarget},
+    session::{
+        Command, FilesSession, FilesSessionEvent, FilesTarget, HostKeyConfirmation, InputError,
+        RemoteShell, Session, SessionEvent, TerminalTarget,
+    },
     terminal_output::{SharedTerminal, TerminalModel},
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
@@ -35,6 +40,7 @@ pub enum Notice {
     ConfirmHostKey(HostKeyConfirmation),
     Connected,
     TitleChanged,
+    FilesOpened(Box<FilesBackend>, Option<String>),
     ShellExited,
     Failed(String),
     Ended,
@@ -56,6 +62,8 @@ pub struct TerminalView {
     terminal: SharedTerminal,
     _theme: Subscription,
     session: Option<Session>,
+    remote_shell: Option<RemoteShell>,
+    opening_files: Option<Task<()>>,
     _reader: Option<Task<()>>,
     _redraw_reader: Option<Task<()>>,
     state: ShellState,
@@ -106,6 +114,8 @@ impl TerminalView {
                 view.redraw(cx);
             }),
             session: None,
+            remote_shell: None,
+            opening_files: None,
             _reader: None,
             _redraw_reader: None,
             state: ShellState::Disconnected,
@@ -225,6 +235,8 @@ impl TerminalView {
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.finish_drag();
+        self.opening_files = None;
+        self.remote_shell = None;
         self._reader = None;
         self._redraw_reader = None;
         self.session = None;
@@ -247,7 +259,8 @@ impl TerminalView {
     fn event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
             SessionEvent::ConfirmHostKey(prompt) => cx.emit(Notice::ConfirmHostKey(prompt)),
-            SessionEvent::Ready => {
+            SessionEvent::Ready(remote_shell) => {
+                self.remote_shell = remote_shell;
                 self.state = ShellState::Running;
                 // Use the current grid if layout changed while the shell was starting.
                 self.send(Command::Resize(self.remote_size()), cx);
@@ -474,6 +487,49 @@ impl TerminalView {
         }
     }
 
+    fn open_files_here(&mut self, _: &OpenFilesHere, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.remote_shell.clone() else {
+            return;
+        };
+        if !self.is_connected() || self.opening_files.is_some() {
+            return;
+        }
+        let directory = self
+            .terminal
+            .lock()
+            .directory_uri()
+            .and_then(osc7_directory);
+        let session = FilesSession::open(
+            &self.runtime,
+            self.manager.clone(),
+            FilesTarget::Shell(shell),
+        );
+        self.opening_files = Some(cx.spawn_in(window, async move |this, cx| {
+            let event = session.events.recv().await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    this.opening_files = None;
+                    match event {
+                        Ok(FilesSessionEvent::Ready(backend)) => {
+                            cx.emit(Notice::FilesOpened(Box::new(backend), directory))
+                        }
+                        Ok(FilesSessionEvent::Failed(error)) => {
+                            let _answer = window.prompt(
+                                gpui_kit::PromptLevel::Warning,
+                                &tr("terminal-open-files-here"),
+                                Some(&error),
+                                &[gpui_kit::PromptButton::new(tr("dialog-close"))],
+                                cx,
+                            );
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                })
+            });
+        }));
+    }
+
     fn open_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -498,6 +554,16 @@ impl TerminalView {
                     self.is_connected(),
                     false,
                 ))
+                .when(self.is_connected() && self.remote_shell.is_some(), |menu| {
+                    menu.separator().item(crate::ui::menu_action(
+                        "terminal-open-files-here",
+                        OpenFilesHere,
+                        &self.focus,
+                        IconName::FolderOpen,
+                        self.opening_files.is_none(),
+                        false,
+                    ))
+                })
         });
         self.context_menu = Some(ContextPopup::open(popup, position, window, cx, |this| {
             this.context_menu = None;
@@ -575,6 +641,7 @@ impl Render for TerminalView {
             }))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::open_files_here))
             .child(frame.canvas())
             .child(
                 gpui_kit::canvas(
@@ -671,6 +738,7 @@ gpui_kit::actions!(
     terminal,
     [
         CopySelection,
+        OpenFilesHere,
         Paste,
         SendTab,
         SendBacktab,
@@ -939,7 +1007,7 @@ mod tests {
         runtime.block_on(async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
         });
         cx.update(crate::app::init_app);
@@ -1027,7 +1095,7 @@ mod tests {
         runtime.block_on(async {
             assert!(matches!(
                 session.events.recv().await.unwrap(),
-                SessionEvent::Ready
+                SessionEvent::Ready(_)
             ));
         });
         cx.update(crate::app::init_app);
@@ -1140,13 +1208,13 @@ mod tests {
         window
             .update(cx, |_, _, cx| {
                 view.update(cx, |view, cx| {
-                    view.event(SessionEvent::Ready, cx);
+                    view.event(SessionEvent::Ready(None), cx);
                     view.event(SessionEvent::Terminal(TerminalEvent::ExitStatus(0)), cx);
                     view.event(SessionEvent::Failed("Transport lost".into()), cx);
                     view.event(SessionEvent::Ended, cx);
                     assert!(!view.is_connected());
 
-                    view.event(SessionEvent::Ready, cx);
+                    view.event(SessionEvent::Ready(None), cx);
                     view.event(
                         SessionEvent::Terminal(TerminalEvent::ExitSignal {
                             signal: "KILL".into(),

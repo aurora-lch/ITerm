@@ -1,6 +1,8 @@
 //! Frontend-owned Alacritty terminal emulation, independent of transport and UI.
 #![doc = include_str!("../README.md")]
 
+mod directory;
+
 use std::{fmt, sync::mpsc, time::Instant};
 
 use alacritty_terminal::{
@@ -99,6 +101,7 @@ impl EventListener for EventProxy {
 pub struct Terminal {
     term: Term<EventProxy>,
     parser: Processor,
+    directory: directory::DirectoryReport,
     events: mpsc::Receiver<Event>,
     size: TerminalSize,
 }
@@ -117,6 +120,7 @@ impl Terminal {
         Ok(Self {
             term: Term::new(config, &size, EventProxy(sender)),
             parser: Processor::default(),
+            directory: Default::default(),
             events,
             size,
         })
@@ -126,7 +130,13 @@ impl Terminal {
     /// Drain host events after each batch so reply and notification queues stay small.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.expire_synchronized_update(Instant::now());
+        self.directory.feed(bytes);
         self.parser.advance(&mut self.term, bytes);
+    }
+
+    /// The most recent complete OSC 7 report in this terminal's byte stream.
+    pub fn directory_uri(&self) -> Option<&str> {
+        self.directory.uri.as_deref()
     }
 
     /// Deadline for an incomplete synchronized update (DEC mode 2026).

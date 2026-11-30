@@ -406,3 +406,25 @@ fn a_completed_synchronized_frame_is_visible_without_waiting_for_a_timer() {
     assert_eq!(lines(&terminal), ["ready", ""]);
     assert!(terminal.synchronized_update_deadline().is_none());
 }
+
+#[test]
+fn current_directory_follows_complete_osc7_reports_across_feeds() {
+    let mut term = terminal(12, 2, 0);
+    term.feed(b"\x1b]2;file:///title\x07");
+    assert_eq!(term.directory_uri(), None);
+    for b in b"\x1b]7;file://work/one;two\x1b" {
+        term.feed(&[*b]);
+    }
+    assert_eq!(term.directory_uri(), None);
+    term.feed(b"\\ok");
+    assert_eq!(term.directory_uri(), Some("file://work/one;two"));
+    term.feed(b"\x1b]7;file:///new\x07");
+    assert_eq!(term.directory_uri(), Some("file:///new"));
+    term.feed(b"\x1b]7;file:///cancelled\x18");
+    assert_eq!(term.directory_uri(), Some("file:///new"));
+    term.feed(b"\x1b]7;");
+    term.feed(&vec![b'a'; 65536]);
+    term.feed(b"\x07");
+    assert_eq!(term.directory_uri(), None);
+    assert_eq!(lines(&term), ["ok", ""]);
+}

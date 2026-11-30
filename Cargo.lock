@@ -4368,6 +4368,7 @@ dependencies = [
  "core",
  "dirs 7.0.0",
  "fluent-bundle",
+ "fluent-uri",
  "rand 0.10.4",
  "russh",
  "russh-sftp",

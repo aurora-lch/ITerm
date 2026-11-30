@@ -76,7 +76,7 @@ fn connected_session(runtime: &Runtime) -> (Session, UnboundedReceiver<Vec<u8>>,
         let (session, observed, server) = crate::session::tests::start().await;
         assert!(matches!(
             session.events.recv().await.unwrap(),
-            SessionEvent::Ready
+            SessionEvent::Ready(_)
         ));
         (session, observed, server)
     })

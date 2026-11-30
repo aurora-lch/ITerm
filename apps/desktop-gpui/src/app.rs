@@ -427,8 +427,8 @@ impl Desktop {
                                 FilesSessionEvent::Failed(error) => desktop.failed(id, error, cx),
                                 FilesSessionEvent::Ready(backend) => {
                                     if let Some(p) = desktop.pending.remove(&id) {
-                                        let panel =
-                                            cx.new(|cx| FilesWindow::new(backend, window, cx));
+                                        let panel = cx
+                                            .new(|cx| FilesWindow::new(backend, None, window, cx));
                                         let sub = cx.observe(&panel, |_, _, cx| cx.notify());
                                         desktop.ready(
                                             p.origin,
@@ -502,6 +502,40 @@ impl Desktop {
                 }
                 Notice::ShellExited => desktop.remove(Area::Terminal, id, window, cx),
                 Notice::TitleChanged => desktop.update_title(window, cx),
+                Notice::FilesOpened(backend, directory) => {
+                    let Some(source) = desktop.groups[Area::Terminal as usize]
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                    else {
+                        return;
+                    };
+                    let name = source.name.clone();
+                    let panel = cx.new(|cx| {
+                        FilesWindow::new(backend.as_ref().clone(), directory.clone(), window, cx)
+                    });
+                    let subscription = cx.observe(&panel, |_, _, cx| cx.notify());
+                    let files_id = desktop.next_id;
+                    desktop.next_id += 1;
+                    let pane = desktop.groups[Area::Files as usize].active_pane;
+                    desktop.cancel_drag(window, cx);
+                    desktop.area = Some(Area::Files);
+                    desktop.showing_transfers = false;
+                    desktop.add_tab(
+                        Area::Files,
+                        pane,
+                        SessionTab {
+                            id: files_id,
+                            name,
+                            view: TabView::Files(panel),
+                            _subscription: subscription,
+                        },
+                        true,
+                        cx,
+                    );
+                    desktop.focus_active(window, cx);
+                    desktop.update_title(window, cx);
+                }
             }
             cx.notify();
         });

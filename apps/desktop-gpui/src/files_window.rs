@@ -78,7 +78,12 @@ pub struct FilesWindow {
 }
 
 impl FilesWindow {
-    pub fn new(backend: FilesBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        backend: FilesBackend,
+        initial_directory: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("files-path")));
         let path_subscription =
             cx.subscribe_in(&path_input, window, |this, input, event, window, cx| {
@@ -113,8 +118,15 @@ impl FilesWindow {
                 cx.notify();
             });
         });
-        cx.defer_in(window, |this, window, cx| {
-            this.list(".".into(), None, window, cx);
+        cx.defer_in(window, move |this, window, cx| {
+            let fallback = initial_directory.is_some();
+            this.list_directory(
+                initial_directory.unwrap_or_else(|| ".".into()),
+                None,
+                fallback,
+                window,
+                cx,
+            );
         });
         Self {
             backend,
@@ -276,9 +288,21 @@ impl FilesWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.list_directory(path, transfer_result, false, window, cx);
+    }
+
+    fn list_directory(
+        &mut self,
+        path: String,
+        transfer_result: Option<String>,
+        fallback_to_default: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.connected() || self.operation.is_some() {
             return;
         }
+        let reported = fallback_to_default.then(|| path.clone());
         self.status = transfer_result.clone().unwrap_or_default();
         let refreshing = self.directory.as_ref() == Some(&path);
         let backend = self.backend.clone();
@@ -296,6 +320,14 @@ impl FilesWindow {
                         this.status = transfer_result.unwrap_or_default();
                     }
                     Err(error) => {
+                        if let Some(path) = reported {
+                            let notice = tr_args(
+                                "files-reported-directory-error",
+                                &[("path", &path), ("error", &error)],
+                            );
+                            this.list(".".into(), Some(notice), window, cx);
+                            return;
+                        }
                         this.status = match transfer_result {
                             Some(message) => tr_args(
                                 "files-refresh-error",
@@ -978,7 +1010,7 @@ mod tests {
         cx.update(crate::app::init_app);
         cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| FilesWindow::new(backend, window, cx))
+                cx.new(|cx| FilesWindow::new(backend, None, window, cx))
             })
             .unwrap()
         })
@@ -1320,7 +1352,7 @@ mod tests {
         let sibling = handle
             .update(cx, |_, window, cx| {
                 let backend = view.read(cx).backend.clone();
-                cx.new(|cx| FilesWindow::new(backend, window, cx))
+                cx.new(|cx| FilesWindow::new(backend, None, window, cx))
             })
             .unwrap();
         wait_for_directory("/", &sibling, &runtime, cx);
