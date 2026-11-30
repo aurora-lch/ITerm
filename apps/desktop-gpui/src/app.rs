@@ -189,7 +189,11 @@ pub fn run() {
             .detach();
             gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
+                    window_bounds: Some(WindowBounds::centered(
+                        None,
+                        size(px(1080.), px(720.)),
+                        cx,
+                    )),
                     window_min_size: Some(size(px(640.), px(480.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some(tr_args("terminal-window-title", &[("title", "SSH")]).into()),

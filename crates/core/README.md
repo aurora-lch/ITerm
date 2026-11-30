@@ -2,9 +2,9 @@
 
 The `core` workspace package exposes the Rust library `iterm_core`. Its `ssh`
 module separates an authenticated `SshConnection` from independently owned
-`TerminalSession` PTY/shell channels, using russh 0.65.2 with the ring crypto
+`TerminalSession` PTY/shell channels, using russh 0.65.4 with the ring crypto
 backend, RSA support, and compression. Frontends share this backend.
-The `sftp` module adds SFTP v3 channels using russh-sftp 3.0.1, reusing the
+The `sftp` module adds SFTP v3 channels using russh-sftp 4.0.0, reusing the
 authenticated SSH transport. The `session` module manages connection reuse,
 terminal registration and background transfers.
 
@@ -361,7 +361,7 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
   Applications can use the remote file streams for their own progress/cancel
   flow and apply a deadline to the entire transfer. `TransferError` retains the
   local/stream I/O or remote open error as returned by the SDK. Remote OPEN
-  errors retain SFTP status codes; russh-sftp 3.0.1 can reduce rejected READ,
+  errors retain SFTP status codes; russh-sftp 4.0.0 can reduce rejected READ,
   WRITE and CLOSE statuses to a message-only I/O error, including an empty
   message. Those stream status codes cannot be recovered by this wrapper.
 

@@ -20,7 +20,7 @@ fn open_dialog(
     cx.update(gpui_kit::init);
     let (handle, _) = cx.update(|cx| {
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(640.), px(480.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(640.), px(480.)), cx)),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| EmptyWindow)).unwrap()

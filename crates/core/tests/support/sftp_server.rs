@@ -20,8 +20,8 @@ use russh::{
     server::{self, Auth, ChannelOpenHandle, Msg, Session},
 };
 use russh_sftp::protocol::{
-    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
-    StatusCode, Version,
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
+    Status, StatusCode, Version,
 };
 use tokio::{
     net::TcpListener,
@@ -509,7 +509,7 @@ struct Protocol {
     reads: ReadTrace,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
-    handles: BTreeMap<String, OpenHandle>,
+    handles: BTreeMap<SftpHandle, OpenHandle>,
     next: usize,
     read_started: Arc<Notify>,
     file_open_started: Arc<Notify>,
@@ -535,10 +535,17 @@ fn success(id: u32) -> Status {
     }
 }
 
+// Include non-UTF-8 bytes so every transfer exercises opaque SFTP handles.
+fn binary_handle(id: u32) -> SftpHandle {
+    let mut bytes = vec![0xff];
+    bytes.extend(id.to_be_bytes());
+    bytes.into()
+}
+
 impl Protocol {
     fn handle(&mut self, id: u32, path: String) -> Handle {
         self.next += 1;
-        let handle = self.next.to_string();
+        let handle = binary_handle(id);
         self.handles.insert(
             handle.clone(),
             OpenHandle {
@@ -588,7 +595,7 @@ impl russh_sftp::server::Handler for Protocol {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         if !matches!(
@@ -628,7 +635,7 @@ impl russh_sftp::server::Handler for Protocol {
         Ok(self.handle(id, path))
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let entry = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
         if entry.listed {
             return Err(StatusCode::Eof);
@@ -671,7 +678,7 @@ impl russh_sftp::server::Handler for Protocol {
         self.stat(id, path).await
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let path = self
             .handles
             .get(&handle)
@@ -748,7 +755,7 @@ impl russh_sftp::server::Handler for Protocol {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -788,7 +795,7 @@ impl russh_sftp::server::Handler for Protocol {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -834,7 +841,7 @@ impl russh_sftp::server::Handler for Protocol {
         Ok(success(id))
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
         if matches!(self.behavior, Behavior::RejectClose) {
             return Err(StatusCode::Failure);
@@ -848,7 +855,7 @@ impl russh_sftp::server::Handler for Protocol {
 struct Filesystem {
     root: PathBuf,
     openssh_symlink_order: bool,
-    handles: BTreeMap<String, DiskHandle>,
+    handles: BTreeMap<SftpHandle, DiskHandle>,
 }
 
 enum DiskHandle {
@@ -886,12 +893,12 @@ impl Filesystem {
     }
 
     fn handle(&mut self, id: u32, value: DiskHandle) -> Handle {
-        let handle = id.to_string();
+        let handle = binary_handle(id);
         self.handles.insert(handle.clone(), value);
         Handle { id, handle }
     }
 
-    fn file(&mut self, handle: &str) -> Result<&mut fs::File, StatusCode> {
+    fn file(&mut self, handle: &SftpHandle) -> Result<&mut fs::File, StatusCode> {
         match self.handles.get_mut(handle) {
             Some(DiskHandle::File(file)) => Ok(file),
             _ => Err(StatusCode::Failure),
@@ -945,7 +952,7 @@ impl russh_sftp::server::Handler for Filesystem {
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
         let meta = self.file(&handle)?.metadata().map_err(status)?;
         Ok(Attrs {
             id,
@@ -977,7 +984,7 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         _attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         let _file = self.file(&handle)?;
@@ -996,7 +1003,7 @@ impl russh_sftp::server::Handler for Filesystem {
         Ok(self.handle(id, DiskHandle::Directory(directory)))
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, StatusCode> {
         let Some(DiskHandle::Directory(directory)) = self.handles.get_mut(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -1112,7 +1119,7 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
@@ -1130,7 +1137,7 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
@@ -1140,7 +1147,7 @@ impl russh_sftp::server::Handler for Filesystem {
         Ok(success(id))
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, StatusCode> {
         self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
         Ok(success(id))
     }

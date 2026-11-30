@@ -12,11 +12,11 @@ use super::Metadata;
 use crate::{
     client::{
         error::Error,
-        rawsession::{Request, SftpResult},
+        rawsession::{Request, ResponseTiming, SftpResult},
         session::Features,
         RawSftpSession,
     },
-    protocol::{Packet, StatusCode},
+    protocol::{Packet, SftpHandle, StatusCode},
 };
 
 type StateFn<T> = Option<Pin<Box<dyn Future<Output = io::Result<T>> + Send + Sync + 'static>>>;
@@ -44,6 +44,8 @@ impl ReadState {
         self.pos = 0;
         self.offset = offset;
         self.eof = false;
+        // A short read near EOF must not limit later reads
+        self.chunk_len = None;
     }
 
     fn poll_read(
@@ -51,7 +53,7 @@ impl ReadState {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
         session: &RawSftpSession,
-        handle: &str,
+        handle: &SftpHandle,
         features: Features,
     ) -> Poll<io::Result<usize>> {
         if buf.remaining() == 0 {
@@ -103,7 +105,7 @@ impl ReadState {
     fn request(
         &mut self,
         session: &RawSftpSession,
-        handle: &str,
+        handle: &SftpHandle,
         features: Features,
     ) -> io::Result<()> {
         let len = self.chunk_len.unwrap_or_else(|| max_read_len(features));
@@ -166,7 +168,7 @@ struct FileState {
 /// request the actual file size from the remote server.
 pub struct File {
     session: Arc<RawSftpSession>,
-    handle: String,
+    handle: SftpHandle,
     state: FileState,
     pos: u64,
     closed: bool,
@@ -174,7 +176,11 @@ pub struct File {
 }
 
 impl File {
-    pub(crate) fn new(session: Arc<RawSftpSession>, handle: String, features: Features) -> Self {
+    pub(crate) fn new(
+        session: Arc<RawSftpSession>,
+        handle: SftpHandle,
+        features: Features,
+    ) -> Self {
         Self {
             session,
             handle,
@@ -199,7 +205,7 @@ impl File {
         let packet_write_len = self
             .features
             .max_packet_len
-            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.as_bytes().len() as u32)
             as usize;
         let server_write_len = self
             .features
@@ -210,7 +216,7 @@ impl File {
         let preferred_write_len = self
             .features
             .max_write_packet_len
-            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.as_bytes().len() as u32)
             .max(1) as usize;
 
         packet_write_len
@@ -225,7 +231,7 @@ impl File {
 
     /// Queries metadata about the remote file.
     pub async fn metadata(&self) -> SftpResult<Metadata> {
-        Ok(self.session.fstat(self.handle.as_str()).await?.attrs)
+        Ok(self.session.fstat(self.handle.clone()).await?.attrs)
     }
 
     /// Fill a buffer from an explicit offset without changing the file cursor
@@ -264,7 +270,7 @@ impl File {
     /// Sets metadata for a remote file.
     pub async fn set_metadata(&self, metadata: Metadata) -> SftpResult<()> {
         self.session
-            .fsetstat(self.handle.as_str(), metadata)
+            .fsetstat(self.handle.clone(), metadata)
             .await
             .map(|_| ())
     }
@@ -278,7 +284,7 @@ impl File {
             return Ok(());
         }
 
-        self.session.fsync(self.handle.as_str()).await.map(|_| ())
+        self.session.fsync(self.handle.clone()).await.map(|_| ())
     }
 
     /// Closes the file waiting for all pending writes and the close itself
@@ -445,10 +451,12 @@ impl AsyncWrite for File {
         }
         let offset = self.pos;
 
-        match self
-            .session
-            .write_nowait_from_slice(self.handle.as_str(), offset, &buf[..len])
-        {
+        match self.session.write_nowait_from_slice(
+            self.handle.as_bytes(),
+            offset,
+            &buf[..len],
+            ResponseTiming::OnPoll,
+        ) {
             Ok(rx) => {
                 self.pos += len as u64;
                 let pos = self.pos;
