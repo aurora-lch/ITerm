@@ -7,8 +7,8 @@ mod tests;
 use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui_kit::{
-    App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, PromptButton, PromptLevel,
-    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
     component::{ActiveTheme, Theme, ThemeMode, ThemeSet, WindowExt},
     div,
     prelude::*,

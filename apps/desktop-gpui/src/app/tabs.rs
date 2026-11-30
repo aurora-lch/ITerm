@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::confirm_destructive;
 use gpui_kit::{
     Action, AnyElement, KeyDownEvent,
     assets::IconName,
@@ -301,19 +302,17 @@ impl Desktop {
         } else {
             "tab-close"
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = confirm_destructive(
+            window,
             &tr_args("tab-confirm-close", &[("name", &tab.name)]),
             detail.as_deref(),
-            &[
-                PromptButton::cancel(tr("tab-keep")),
-                PromptButton::new(tr(close)),
-            ],
+            tr("tab-keep"),
+            tr(close),
             cx,
         );
         self.confirming_tab = Some(id);
         cx.spawn_in(window, async move |desktop, cx| {
-            let close = matches!(answer.await, Ok(1));
+            let close = answer.await;
             let _ = cx.update(|window, cx| {
                 desktop.update(cx, |desktop, cx| {
                     desktop.confirming_tab = None;
@@ -342,19 +341,17 @@ impl Desktop {
         if busy.is_empty() {
             return true;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = confirm_destructive(
+            window,
             &tr("window-stop-operations"),
             Some(&busy.join("\n")),
-            &[
-                PromptButton::cancel(tr("connection-cancel")),
-                PromptButton::new(tr("tab-stop-close")),
-            ],
+            tr("connection-cancel"),
+            tr("tab-stop-close"),
             cx,
         );
         self.confirming_window = true;
         cx.spawn_in(window, async move |desktop, cx| {
-            let close = matches!(answer.await, Ok(1));
+            let close = answer.await;
             let _ = cx.update(|window, cx| {
                 desktop.update(cx, |desktop, cx| {
                     desktop.confirming_window = false;

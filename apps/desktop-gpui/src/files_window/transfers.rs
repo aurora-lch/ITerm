@@ -17,6 +17,7 @@ use super::{transfer_progress::TransferProgress, *};
 use crate::files_backend::{
     DownloadAttempt, PendingDownload, PendingUpload, UploadCommand, UploadLease,
 };
+use crate::ui::confirm_destructive;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Transfer {
@@ -850,18 +851,16 @@ impl FilesWindow {
         }) {
             detail = tr_args("files-relay-removal-detail", &[("detail", &detail)]);
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = confirm_destructive(
+            window,
             &tr_args(title, &[("name", &name)]),
             Some(&detail),
-            &[
-                PromptButton::cancel(tr("files-action-cancel")),
-                PromptButton::new(tr(label)),
-            ],
+            tr("files-action-cancel"),
+            tr(label),
             cx,
         );
         let response = cx.spawn_in(window, async move |this, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.operation = None;
