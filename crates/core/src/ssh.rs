@@ -4,12 +4,14 @@
 //! stay outside core; all terminal events preserve ordered raw bytes.
 
 mod auth;
+mod error_kind;
 mod interaction;
 pub use auth::Authentication;
 mod terminal;
 mod transport;
 mod trust;
 pub use crate::ids::{ConnectionId, TerminalId};
+pub use error_kind::SshErrorKind;
 pub use interaction::{
     AuthenticationChallenge, AuthenticationPrompt, ConnectionHandler, InteractionFuture,
 };
@@ -248,16 +250,6 @@ pub enum SshError {
     Task(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Sftp(#[from] crate::sftp::SftpError),
-}
-
-/// User-facing categories shared by clients. Numeric values are part of the Apple C ABI.
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SshErrorKind {
-    Generic = 1,
-    Timeout = 2,
-    HostKeyRejected = 3,
-    AuthenticationRejected = 4,
 }
 
 impl SshError {
