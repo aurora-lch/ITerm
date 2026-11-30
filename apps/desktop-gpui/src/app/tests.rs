@@ -7,7 +7,7 @@ use crate::{
     files_backend::server::{Behavior, DEADLINE, TestServer},
 };
 use gpui_kit::{
-    AnyWindowHandle, Focusable, TestAppContext,
+    AnyWindowHandle, Focusable, TestAppContext, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use iterm_core::ssh::{Authentication, HostKeyPolicy};

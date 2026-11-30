@@ -3,16 +3,17 @@ mod split;
 mod tabs;
 #[cfg(test)]
 mod tests;
+mod window_state;
 
 use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui_kit::{
     App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    TitlebarOptions, Window, WindowOptions, actions,
     component::{ActiveTheme, Theme, ThemeMode, ThemeSet, WindowExt},
     div,
     prelude::*,
-    px, size,
+    px,
 };
 use iterm_core::session::SessionManager;
 use tokio::runtime::{Builder, Handle};
@@ -187,14 +188,16 @@ pub fn run() {
                 }
             })
             .detach();
+            let config_directory = dirs::home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".ITerm"));
+            let saved = config_directory.as_deref().and_then(window_state::load);
+            let (display_id, bounds) = window_state::placement(saved, cx);
             gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::centered(
-                        None,
-                        size(px(1080.), px(720.)),
-                        cx,
-                    )),
-                    window_min_size: Some(size(px(640.), px(480.))),
+                    display_id,
+                    window_bounds: Some(bounds),
+                    window_min_size: Some(window_state::MIN_SIZE),
                     titlebar: Some(TitlebarOptions {
                         title: Some(tr_args("terminal-window-title", &[("title", "SSH")]).into()),
                         ..Default::default()
@@ -204,6 +207,9 @@ pub fn run() {
                 cx,
                 |window, cx| {
                     cx.new(|cx| {
+                        if let Some(directory) = config_directory {
+                            window_state::track(directory, window, cx);
+                        }
                         Desktop::with_manager(
                             handle.clone(),
                             shared_manager,

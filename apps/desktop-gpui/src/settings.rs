@@ -83,22 +83,24 @@ fn read_settings(config_directory: Option<&Path>) -> Result<Option<PathBuf>, Str
     Ok(Some(settings.download_directory))
 }
 
-impl SettingsFile {
-    fn write(&self, config_directory: &Path) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(config_directory)?;
-        let mut file = NamedTempFile::new_in(config_directory)?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.write_all(b"\n")?;
-        file.as_file().sync_all()?;
-        file.persist(config_directory.join("settings.json"))?;
-        Ok(())
+pub(crate) fn write_json(
+    config_directory: &Path,
+    name: &str,
+    value: &impl Serialize,
+) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.recursive(true).create(config_directory)?;
+    let mut file = NamedTempFile::new_in(config_directory)?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(config_directory.join(name))?;
+    Ok(())
 }
 
 fn save_directory(config_directory: Option<&Path>, directory: PathBuf) -> Result<PathBuf, String> {
@@ -109,8 +111,7 @@ fn save_directory(config_directory: Option<&Path>, directory: PathBuf) -> Result
     let settings = SettingsFile {
         download_directory: directory,
     };
-    settings
-        .write(config_directory)
+    write_json(config_directory, "settings.json", &settings)
         .map_err(|error| tr_args("settings-save-error", &[("error", &error.to_string())]))?;
     Ok(settings.download_directory)
 }
