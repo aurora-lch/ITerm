@@ -1,5 +1,7 @@
 mod context_popup;
+mod destructive_prompt;
 pub(crate) use context_popup::{ContextPopup, menu_long_press};
+pub(crate) use destructive_prompt::confirm_destructive;
 
 use gpui_kit::{
     Action, App, CursorStyle, ElementId, FocusHandle, Role, SharedString, TestSupportExt, Window,

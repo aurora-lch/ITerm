@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use super::*;
+use crate::ui::confirm_destructive;
 
 #[derive(Clone)]
 pub(super) struct RemoteClipboard {
@@ -293,18 +294,16 @@ impl FilesWindow {
     }
 
     fn confirm_delete(&mut self, entry: RemoteEntry, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = confirm_destructive(
+            window,
             &tr_args("files-action-confirm-delete", &[("name", &entry.name)]),
             Some(&tr("files-action-delete-detail")),
-            &[
-                PromptButton::cancel(tr("files-action-cancel")),
-                PromptButton::new(tr("files-action-delete")),
-            ],
+            tr("files-action-cancel"),
+            tr("files-action-delete"),
             cx,
         );
         let response = cx.spawn_in(window, async move |this, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
                     this.operation = None;
