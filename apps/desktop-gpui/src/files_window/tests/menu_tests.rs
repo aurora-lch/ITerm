@@ -96,12 +96,21 @@ fn check_menu_hints(
             }
 
             let items = menu.find_all_by_role(Role::MenuItem);
-            let labels: Vec<_> = items
-                .iter()
+            // Separators are sibling rows with no accessibility role.
+            let (_, row_parent) = items
+                .first()
+                .and_then(|item| item.path().split_last())
+                .expect("menu has a command row");
+            let labels: Vec<_> = menu
+                .elements()
+                .into_iter()
+                .filter(|row| matches!(row.path().strip_prefix(row_parent), Some([_])))
                 .map(|item| {
+                    assert_eq!(item.role()?, Role::MenuItem);
                     let (label, content) = commands
                         .iter()
-                        .find(|(_, content)| content.path().starts_with(item.path()))?;
+                        .find(|(_, content)| content.path().starts_with(item.path()))
+                        .expect("menu item has a command");
                     assert_eq!(
                         content.bounds(),
                         item.bounds(),
