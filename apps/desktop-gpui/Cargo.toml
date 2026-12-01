@@ -20,9 +20,9 @@ dirs = "7"
 fluent-bundle = "0.16"
 sys-locale = "0.3"
 unic-langid = { version = "0.9", features = ["likelysubtags"] }
-gpui-kit = "=0.11.0"
+gpui-kit = "=0.12.0"
 # Match the GPUI version pinned by gpui-kit to enable offscreen rendering.
-gpui-pre-platform = { version = "=0.3.14", default-features = false, features = ["test-support"] }
+gpui-pre-platform = { version = "=0.3.15", default-features = false, features = ["test-support"] }
 image = { version = "0.25", default-features = false }
 iterm-core = { package = "core", path = "../../crates/core" }
 local-terminal = { path = "../../crates/local-terminal" }
@@ -49,7 +49,7 @@ security-framework-sys = "2"
 
 [dev-dependencies]
 fluent-syntax = "0.12"
-gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+gpui-kit = { version = "=0.12.0", features = ["test-support"] }
 russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
 rand = "0.10"
 russh-sftp = "=4.0.0"
