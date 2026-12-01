@@ -58,6 +58,11 @@ impl Drop for Operation {
     }
 }
 
+pub enum InitialDirectory {
+    Default,
+    FromShell(Option<String>),
+}
+
 pub struct FilesWindow {
     backend: FilesBackend,
     directory: Option<String>,
@@ -80,7 +85,7 @@ pub struct FilesWindow {
 impl FilesWindow {
     pub fn new(
         backend: FilesBackend,
-        initial_directory: Option<String>,
+        initial_directory: InitialDirectory,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -118,15 +123,17 @@ impl FilesWindow {
                 cx.notify();
             });
         });
-        cx.defer_in(window, move |this, window, cx| {
-            let fallback = initial_directory.is_some();
-            this.list_directory(
-                initial_directory.unwrap_or_else(|| ".".into()),
-                None,
-                fallback,
+        cx.defer_in(window, move |this, window, cx| match initial_directory {
+            InitialDirectory::Default => this.list(".".into(), None, window, cx),
+            InitialDirectory::FromShell(Some(path)) => {
+                this.list_directory(path, None, true, window, cx)
+            }
+            InitialDirectory::FromShell(None) => this.list(
+                ".".into(),
+                Some(tr("files-shell-directory-unknown")),
                 window,
                 cx,
-            );
+            ),
         });
         Self {
             backend,
@@ -1010,7 +1017,7 @@ mod tests {
         cx.update(crate::app::init_app);
         cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| FilesWindow::new(backend, None, window, cx))
+                cx.new(|cx| FilesWindow::new(backend, InitialDirectory::Default, window, cx))
             })
             .unwrap()
         })
@@ -1352,7 +1359,7 @@ mod tests {
         let sibling = handle
             .update(cx, |_, window, cx| {
                 let backend = view.read(cx).backend.clone();
-                cx.new(|cx| FilesWindow::new(backend, None, window, cx))
+                cx.new(|cx| FilesWindow::new(backend, InitialDirectory::Default, window, cx))
             })
             .unwrap();
         wait_for_directory("/", &sibling, &runtime, cx);

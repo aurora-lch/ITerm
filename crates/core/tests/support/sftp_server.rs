@@ -616,7 +616,7 @@ impl russh_sftp::server::Handler for Protocol {
         let directory = if matches!(self.behavior, Behavior::Nested) {
             match path.as_str() {
                 "." | "/" | "/nested/.." => "/",
-                "/nested" => "/nested",
+                "/nested" | "nested" | "./nested" => "/nested",
                 _ => return Err(StatusCode::NoSuchFile),
             }
         } else {

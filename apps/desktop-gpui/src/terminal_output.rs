@@ -17,6 +17,7 @@ pub type SharedTerminal = Arc<FairMutex<TerminalModel>>;
 
 pub struct TerminalModel {
     terminal: Terminal,
+    title_directory: Option<String>,
     pub theme_mode: ThemeMode,
     pub cell_width: u16,
     pub cell_height: u16,
@@ -38,6 +39,13 @@ impl DerefMut for TerminalModel {
 }
 
 impl TerminalModel {
+    pub fn sftp_directory(&self) -> Option<String> {
+        self.directory_uri()
+            .and_then(iterm_files::osc7_directory)
+            .or_else(|| directory_from_prompt(&self.cursor_line_text()?))
+            .or_else(|| self.title_directory.clone())
+    }
+
     pub fn palette(&self) -> &'static TerminalPalette {
         TerminalPalette::for_mode(self.theme_mode)
     }
@@ -45,6 +53,7 @@ impl TerminalModel {
     pub fn shared(size: TerminalSize, theme_mode: ThemeMode) -> SharedTerminal {
         Arc::new(FairMutex::new(Self {
             terminal: Terminal::new(size, 10_000).expect("valid terminal size"),
+            title_directory: None,
             theme_mode,
             cell_width: 8,
             cell_height: 20,
@@ -138,6 +147,7 @@ impl TerminalOutput {
                     replies.push(format(color).into_bytes());
                 }
                 Event::Title(title) => {
+                    model.title_directory = directory_from_shell_title(&title);
                     model.title = Some(
                         title
                             .chars()
@@ -146,11 +156,56 @@ impl TerminalOutput {
                             .collect(),
                     )
                 }
+                Event::ResetTitle => model.title_directory = None,
                 _ => {}
             }
         }
         replies
     }
+}
+
+fn directory_from_prompt(line: &str) -> Option<String> {
+    let prompt = line.trim_end_matches(' ').strip_suffix(['$', '#', '%'])?;
+    // Reject a command line whose last argument happens to end in a prompt marker.
+    if ["$ ", "# ", "% "]
+        .iter()
+        .any(|marker| prompt.contains(marker))
+    {
+        return None;
+    }
+    directory_from_shell_title(prompt)
+}
+
+/// Debian and Ubuntu Bash prompts publish "user@host: cwd" as the xterm title.
+/// Only use its path. The SSH session already identifies the SFTP endpoint.
+fn directory_from_shell_title(title: &str) -> Option<String> {
+    let (identity, directory) = title.split_once(':')?;
+    let (user, host) = identity.split_once('@')?;
+    let valid_name = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if !valid_name(user) || !valid_name(host) {
+        return None;
+    }
+    let directory = directory.trim_start_matches(' ');
+    if directory.is_empty()
+        || directory.len() > 16 * 1024
+        || directory.chars().any(char::is_control)
+        || directory
+            .split('/')
+            .any(|part| matches!(part, "." | ".." | "..." | "…"))
+    {
+        return None;
+    }
+    if directory == "~" {
+        return Some(".".into());
+    }
+    if let Some(relative) = directory.strip_prefix("~/") {
+        return Some(format!("./{relative}"));
+    }
+    directory.starts_with('/').then(|| directory.to_owned())
 }
 
 #[cfg(test)]
@@ -179,6 +234,27 @@ mod tests {
             .display_iter
             .map(|cell| cell.c)
             .collect()
+    }
+
+    #[test]
+    fn sftp_uses_the_live_shell_prompt_when_no_directory_is_reported() {
+        let (mut output, _) = output();
+        let path = format!("/var/{}/中文  日志", "long".repeat(22));
+        let prompt = format!("\x1b[32muser@host\x1b[0m:{path}$ ");
+        output.feed_chunk(prompt.as_bytes());
+        assert_eq!(
+            output.model.lock().sftp_directory().as_deref(),
+            Some(path.as_str())
+        );
+        output.feed_chunk(b"echo $");
+        assert_eq!(output.model.lock().sftp_directory(), None);
+        output.feed_chunk(b"\r\nuser@host:~/logs# ");
+        assert_eq!(
+            output.model.lock().sftp_directory().as_deref(),
+            Some("./logs")
+        );
+        output.feed_chunk(b"\x1b[?1049huser@host:/unrelated$ ");
+        assert_eq!(output.model.lock().sftp_directory(), None);
     }
 
     #[test]

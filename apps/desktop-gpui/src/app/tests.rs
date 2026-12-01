@@ -1283,31 +1283,51 @@ fn ssh_context_menu_opens_files_on_the_authenticated_transport(cx: &mut TestAppC
     let app = Fixture::new(cx);
     let server = app.runtime.block_on(TestServer::start(Behavior::Nested));
     let tab = app.add(Area::Terminal, "unsaved", &server, cx);
-    for (count, report, expected_file) in [
-        (1, "", "/hello.bin"),
+    for (index, (report, title, expected_file)) in [
+        ("", "no directory", "/hello.bin"),
+        // Debian's default Bash prompt sets the xterm title after cd.
         (
-            2,
-            "\x1b]7;file://shell-internal-name/nested\x07",
+            "",
+            "tester@shell-internal-name: /nested",
             "/nested/inside.bin",
         ),
-        (3, "\x1b]7;file:///missing\x07", "/hello.bin"),
-    ] {
+        (
+            "",
+            "tester@shell-internal-name: ~/nested",
+            "/nested/inside.bin",
+        ),
+        (
+            "\r\x1b[2Ktester@host:/nested$ ",
+            "plain prompt",
+            "/nested/inside.bin",
+        ),
+        ("\r\x1b[2K", "editor", "/hello.bin"),
+        (
+            "\x1b]7;file://shell-internal-name/nested\x07",
+            "tester@host: /",
+            "/nested/inside.bin",
+        ),
+        ("\x1b]7;file:///missing\x07", "missing", "/hello.bin"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let count = index + 1;
         app.click_when_visible("ssh-view", cx);
-        let title = format!("report {count}");
         app.window
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 // The loopback SSH shell echoes these bytes through the real output parser.
                 window.click(pane_id(tab), cx);
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(format!(
-                    "{report}\x1b]2;{title}\x07"
+                    "{report}\x1b]0;{title}\x07"
                 )));
             })
             .unwrap();
         app.press("cmd-v", cx);
-        app.wait_for(cx, &title, |desktop, cx| {
+        app.wait_for(cx, title, |desktop, cx| {
             matches!(&desktop.groups[Area::Terminal as usize].tabs[0].view,
-                TabView::Terminal(view) if view.read(cx).shell_title() == Some(&title))
+                TabView::Terminal(view) if view.read(cx).shell_title() == Some(title))
         });
         right_click_terminal(&app, tab, cx);
         app.click_when_visible("terminal-open-files-here", cx);
@@ -1316,7 +1336,18 @@ fn ssh_context_menu_opens_files_on_the_authenticated_transport(cx: &mut TestAppC
                 && desktop.groups[Area::Files as usize].tabs.len() == count
         });
         app.click_when_visible(expected_file, cx);
-        if count == 3 {
+        if title == "no directory" {
+            app.window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert_eq!(
+                        window.find("files-status").label(),
+                        Some(tr("files-shell-directory-unknown").as_str())
+                    );
+                })
+                .unwrap();
+        }
+        if title == "missing" {
             app.window
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);

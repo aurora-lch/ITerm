@@ -260,6 +260,30 @@ impl Terminal {
     pub fn selected_text(&self) -> Option<String> {
         let selection = self.term.selection.as_ref()?;
         let range = self.selection_range()?;
+        let mut text = self.range_text(range);
+        if selection.ty == AlacrittySelectionType::Lines {
+            text.push('\n');
+        }
+        Some(text)
+    }
+
+    /// Text on the live shell cursor's logical line, including soft wraps.
+    /// Alternate-screen applications and oversized lines do not supply a shell prompt.
+    pub fn cursor_line_text(&self) -> Option<String> {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let cursor = self.term.grid().cursor.point;
+        let start = self.term.line_search_left(cursor);
+        let end = self.term.line_search_right(cursor);
+        let rows = (end.line.0 - start.line.0 + 1) as usize;
+        if rows.saturating_mul(self.term.columns()) > 16 * 1024 {
+            return None;
+        }
+        Some(self.range_text(SelectionRange::new(start, end, false)))
+    }
+
+    fn range_text(&self, range: SelectionRange) -> String {
         let last_col = self.term.last_column();
         let mut text = String::new();
         for line in (range.start.line.0..=range.end.line.0).map(Line) {
@@ -305,10 +329,7 @@ impl Terminal {
         if text.ends_with('\n') {
             text.pop();
         }
-        if selection.ty == AlacrittySelectionType::Lines {
-            text.push('\n');
-        }
-        Some(text)
+        text
     }
 
     fn selection_range(&self) -> Option<SelectionRange> {
