@@ -1243,6 +1243,7 @@ fn vertical_divider_commits_the_mouse_up_position(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn appearance_changes_restore_the_desktop_palette(cx: &mut TestAppContext) {
+    use gpui_kit::component::{Theme, ThemeMode};
     let assert_palette = |cx: &App, mode| {
         let (background, primary) = match mode {
             ThemeMode::Light => (0xf8f5fc, 0x6941a5),

@@ -1,4 +1,8 @@
-use gpui_kit::component::ThemeMode;
+use crate::theme::ThemePreference;
+use gpui_kit::{
+    App,
+    component::{ActiveTheme, ThemeMode},
+};
 use terminal_alacritty::{Color, Colors, NamedColor, Rgb};
 
 pub(super) struct TerminalPalette {
@@ -12,7 +16,7 @@ pub(super) struct TerminalPalette {
     ansi: [u32; 16],
 }
 
-pub(super) const DARK: TerminalPalette = TerminalPalette {
+pub(super) static DARK: TerminalPalette = TerminalPalette {
     foreground: 0xe4e7ef,
     background: 0x15181e,
     cursor: 0xa5b4fc,
@@ -26,7 +30,7 @@ pub(super) const DARK: TerminalPalette = TerminalPalette {
     ],
 };
 
-const LIGHT: TerminalPalette = TerminalPalette {
+static LIGHT: TerminalPalette = TerminalPalette {
     foreground: 0x242938,
     background: 0xf7f8fc,
     cursor: 0x374b99,
@@ -40,13 +44,30 @@ const LIGHT: TerminalPalette = TerminalPalette {
     ],
 };
 
+static NORD: TerminalPalette = TerminalPalette {
+    foreground: 0xd8dee9,
+    background: 0x2e3440,
+    cursor: 0xeceff4,
+    selection_foreground: 0xeceff4,
+    selection_background: 0x4c566a,
+    composition_background: 0x434c5e,
+    dim_target: 0x2e3440,
+    ansi: [
+        0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0, 0x4c566a,
+        0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+    ],
+};
+
 fn pack(color: Rgb) -> u32 {
     (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
 }
 
 impl TerminalPalette {
-    pub(super) fn for_mode(mode: ThemeMode) -> &'static Self {
-        match mode {
+    pub(super) fn active(cx: &App) -> &'static Self {
+        if ThemePreference::current(cx) == ThemePreference::Nord {
+            return &NORD;
+        }
+        match cx.theme().mode {
             ThemeMode::Light => &LIGHT,
             ThemeMode::Dark => &DARK,
         }
@@ -129,7 +150,7 @@ mod tests {
         };
         let mut colors = Colors::default();
         colors[NamedColor::Red] = Some(override_rgb);
-        for palette in [&LIGHT, &DARK] {
+        for palette in [&LIGHT, &DARK, &NORD] {
             for (color, expected) in [
                 (Color::Spec(override_rgb), 0x123456),
                 (Color::Named(NamedColor::Red), 0x123456),

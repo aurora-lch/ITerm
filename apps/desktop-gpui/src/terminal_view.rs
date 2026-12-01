@@ -31,6 +31,7 @@ use crate::{
         RemoteShell, Session, SessionEvent, TerminalTarget,
     },
     terminal_output::{SharedTerminal, TerminalModel},
+    terminal_palette::TerminalPalette,
     terminal_preview::{self, CellMetrics},
     terminal_scrollbar,
     ui::{ContextPopup, menu_long_press},
@@ -101,15 +102,16 @@ impl TerminalView {
                     columns: 80,
                     rows: 24,
                 },
-                cx.theme().mode,
+                TerminalPalette::active(cx),
             ),
             // Background tabs must answer color queries even while they are not rendered.
             _theme: cx.observe_global::<Theme>(|view, cx| {
                 let mut model = view.terminal.lock();
-                if model.theme_mode == cx.theme().mode {
+                let palette = TerminalPalette::active(cx);
+                if std::ptr::eq(model.palette, palette) {
                     return;
                 }
-                model.theme_mode = cx.theme().mode;
+                model.palette = palette;
                 drop(model);
                 view.redraw(cx);
             }),
@@ -182,7 +184,7 @@ impl TerminalView {
         self.disconnect(cx);
         self.scroll_pixels = 0.;
         let size = self.terminal.lock().size();
-        self.terminal = TerminalModel::shared(size, cx.theme().mode);
+        self.terminal = TerminalModel::shared(size, TerminalPalette::active(cx));
         {
             let mut terminal = self.terminal.lock();
             terminal.cell_width = self.metrics.width as u16;

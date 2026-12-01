@@ -91,3 +91,61 @@ fn choosing_a_folder_updates_both_windows_and_survives_restart(cx: &mut TestAppC
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn choosing_a_theme_updates_the_desktop_and_survives_restart(cx: &mut TestAppContext) {
+    use crate::app::{DesktopState, init_app};
+    use gpui_kit::component::ThemeMode;
+
+    let directory = tempfile::tempdir().unwrap();
+    let load = || DesktopState::load(Some(directory.path().to_owned()));
+    let (handle, _) = cx.update(|cx| {
+        cx.set_global(load());
+        init_app(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(SettingsPage::new)
+        })
+        .unwrap()
+    });
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let mut options = window.within("settings-theme");
+            let nord = options.find_by_label("Nord");
+            options.click(nord.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+    cx.update(|cx| {
+        assert_eq!(cx.theme().mode, ThemeMode::Dark);
+        assert_eq!(cx.theme().background, gpui_kit::rgb(0x2e3440).into());
+    });
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["theme"], "nord");
+    assert!(!directory.path().join("settings.json").exists());
+
+    let restarted = cx.new_app();
+    restarted.update(|cx| {
+        cx.set_global(load());
+        init_app(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            ThemePreference::sync_system(window, cx);
+            assert_eq!(cx.theme().background, gpui_kit::rgb(0x2e3440).into());
+            cx.new(SettingsPage::new)
+        })
+        .unwrap();
+    });
+
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let mut options = window.within("settings-theme");
+            assert_eq!(options.find_by_label("Nord").checked(), Some(true));
+            let system = options.find_by_label(&tr("settings-theme-system"));
+            options.click(system.path().last().unwrap().clone(), cx);
+            assert_eq!(cx.theme().mode, ThemeMode::from(window.appearance()));
+            assert_ne!(cx.theme().background, gpui_kit::rgb(0x2e3440).into());
+        })
+        .unwrap();
+    assert_eq!(load().theme(), ThemePreference::System);
+}

@@ -223,7 +223,7 @@ pub(super) struct GridFrame {
 
 impl GridFrame {
     pub(super) fn new(terminal: &TerminalModel, metrics: CellMetrics, cx: &App) -> Self {
-        let palette = terminal.palette();
+        let palette = terminal.palette;
         let content = terminal.content();
         let background = palette.resolve(Color::Named(NamedColor::Background), content.colors);
         let (rows, cursor_color) = paint_rows(terminal, palette, background);
