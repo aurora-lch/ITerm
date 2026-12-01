@@ -4,13 +4,14 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 mod window_state;
+pub(crate) use window_state::DesktopState;
 
 use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui_kit::{
     App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription, Task,
     TitlebarOptions, Window, WindowOptions, actions,
-    component::{ActiveTheme, Theme, ThemeMode, ThemeSet, WindowExt},
+    component::{ActiveTheme, WindowExt},
     div,
     prelude::*,
     px,
@@ -34,6 +35,7 @@ use crate::{
         CopySelection, Notice, Paste, SendBacktab, SendTab, ShowFiles, ShowSettings, ShowTerminal,
         ShowTransfers, TerminalView,
     },
+    theme::ThemePreference,
     windows_menu::WindowsMenuBar,
 };
 
@@ -49,19 +51,6 @@ actions!(
     ]
 );
 
-fn init_theme(cx: &mut App) {
-    let palettes: ThemeSet = serde_json::from_str(include_str!("../assets/themes/violet.json"))
-        .expect("bundled desktop themes must be valid");
-    let theme = Theme::global_mut(cx);
-    for palette in palettes.themes {
-        match palette.mode {
-            ThemeMode::Light => theme.light_theme = palette.into(),
-            ThemeMode::Dark => theme.dark_theme = palette.into(),
-        }
-    }
-    Theme::sync_system_appearance(None, cx);
-}
-
 pub(crate) fn init_app(cx: &mut App) {
     let locale = component_locale();
     gpui_kit::component::set_locale(locale);
@@ -69,7 +58,7 @@ pub(crate) fn init_app(cx: &mut App) {
     // Root layers paint in registration order, behind the kit's modal surfaces.
     crate::dialog_backdrop::init(cx);
     gpui_kit::init(cx);
-    init_theme(cx);
+    ThemePreference::current(cx).apply(None, cx);
     FilesWindow::bind_keys(cx);
     let (terminal_key, files_key, settings_key) = if cx.platform_info().os == OperatingSystem::Mac {
         ("cmd-1", "cmd-2", "cmd-,")
@@ -171,6 +160,11 @@ pub fn run() {
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             set_dock_icon();
+            let directory = dirs::home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".ITerm"));
+            let state = DesktopState::load(directory);
+            cx.set_global(state);
             init_app(cx);
             let shutdown_runtime = handle.clone();
             let shutdown_manager = shared_manager.clone();
@@ -188,11 +182,8 @@ pub fn run() {
                 }
             })
             .detach();
-            let config_directory = dirs::home_dir()
-                .filter(|home| home.is_absolute())
-                .map(|home| home.join(".ITerm"));
-            let saved = config_directory.as_deref().and_then(window_state::load);
-            let (display_id, bounds) = window_state::placement(saved, cx);
+            let (display_id, bounds) =
+                window_state::placement(cx.global::<DesktopState>().window(), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     display_id,
@@ -207,9 +198,7 @@ pub fn run() {
                 cx,
                 |window, cx| {
                     cx.new(|cx| {
-                        if let Some(directory) = config_directory {
-                            window_state::track(directory, window, cx);
-                        }
+                        window_state::track(window, cx);
                         Desktop::with_manager(
                             handle.clone(),
                             shared_manager,
@@ -291,9 +280,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Theme::sync_system_appearance(Some(window), cx);
+        ThemePreference::sync_system(window, cx);
         window
-            .observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx))
+            .observe_window_appearance(ThemePreference::sync_system)
             .detach();
         cx.observe_window_activation(window, |desktop, window, cx| {
             if !window.is_window_active() {

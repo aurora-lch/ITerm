@@ -1,15 +1,12 @@
-use std::{
-    cell::Cell,
-    fs::File,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::{cell::Cell, fs::File, io, path::PathBuf, rc::Rc};
 
-use gpui_kit::{App, Bounds, Context, DisplayId, Pixels, Size, Window, WindowBounds, px, size};
+use gpui_kit::{
+    App, Bounds, Context, DisplayId, Global, Pixels, Size, Window, WindowBounds, px, size,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::settings::write_json;
+use crate::{settings::write_json, theme::ThemePreference};
 
 const FILE_NAME: &str = "state.json";
 const DEFAULT_SIZE: Size<Pixels> = size(px(1080.), px(720.));
@@ -21,20 +18,74 @@ pub(super) struct WindowState {
     bounds: Bounds<Pixels>,
 }
 
-pub(super) fn load(directory: &Path) -> Option<WindowState> {
-    let file = File::open(directory.join(FILE_NAME)).ok()?;
-    let state: WindowState = serde_json::from_reader(file).ok()?;
-    let bounds = state.bounds;
-    (bounds.origin.x.as_f32().is_finite()
-        && bounds.origin.y.as_f32().is_finite()
-        && bounds.size.width.as_f32().is_finite()
-        && bounds.size.height.as_f32().is_finite()
-        && bounds.size.width > px(0.)
-        && bounds.size.height > px(0.))
-    .then_some(state)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct SavedState {
+    #[serde(flatten)]
+    window: Option<WindowState>,
+    #[serde(default)]
+    theme: ThemePreference,
+}
+
+#[derive(Default)]
+pub(crate) struct DesktopState {
+    directory: Option<PathBuf>,
+    saved: Cell<SavedState>,
+}
+
+impl Global for DesktopState {}
+
+impl DesktopState {
+    pub(crate) fn load(directory: Option<PathBuf>) -> Self {
+        let mut saved: SavedState = directory
+            .as_ref()
+            .and_then(|directory| File::open(directory.join(FILE_NAME)).ok())
+            .and_then(|file| serde_json::from_reader(file).ok())
+            .unwrap_or_default();
+        saved.window = saved.window.filter(|window| window.valid());
+        Self {
+            directory,
+            saved: Cell::new(saved),
+        }
+    }
+
+    pub(super) fn window(&self) -> Option<WindowState> {
+        self.saved.get().window
+    }
+
+    pub(crate) fn theme(&self) -> ThemePreference {
+        self.saved.get().theme
+    }
+
+    fn save(&self, state: SavedState) -> io::Result<()> {
+        let directory = self
+            .directory
+            .as_deref()
+            .ok_or_else(|| io::Error::other(crate::i18n::tr("settings-no-home")))?;
+        write_json(directory, FILE_NAME, &state)
+    }
+
+    pub(crate) fn save_theme(&self, theme: ThemePreference) -> io::Result<()> {
+        let state = SavedState {
+            theme,
+            ..self.saved.get()
+        };
+        self.save(state)?;
+        self.saved.set(state);
+        Ok(())
+    }
 }
 
 impl WindowState {
+    fn valid(&self) -> bool {
+        let bounds = self.bounds;
+        bounds.origin.x.as_f32().is_finite()
+            && bounds.origin.y.as_f32().is_finite()
+            && bounds.size.width.as_f32().is_finite()
+            && bounds.size.height.as_f32().is_finite()
+            && bounds.size.width > px(0.)
+            && bounds.size.height > px(0.)
+    }
+
     fn fit(self, visible: Bounds<Pixels>, same_display: bool) -> Bounds<Pixels> {
         let size = self.bounds.size.max(&MIN_SIZE).min(&visible.size);
         if !same_display {
@@ -64,7 +115,7 @@ pub(super) fn placement(saved: Option<WindowState>, cx: &App) -> (Option<Display
     (None, WindowBounds::centered(None, DEFAULT_SIZE, cx))
 }
 
-fn capture(window: &Window, display: Option<Uuid>, latest: &Cell<Option<WindowState>>) {
+fn capture(window: &Window, display: Option<Uuid>, state: &DesktopState) {
     if window.is_fullscreen() || window.is_maximized() {
         return;
     }
@@ -76,37 +127,36 @@ fn capture(window: &Window, display: Option<Uuid>, latest: &Cell<Option<WindowSt
     #[cfg(target_os = "macos")]
     let bounds = Bounds::new(bounds.origin, window.viewport_size());
     if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-        latest.set(Some(WindowState { display, bounds }));
+        state.saved.set(SavedState {
+            window: Some(WindowState { display, bounds }),
+            ..state.saved.get()
+        });
     }
 }
 
-pub(super) fn track<T: 'static>(directory: PathBuf, window: &mut Window, cx: &mut Context<T>) {
+pub(super) fn track<T: 'static>(window: &mut Window, cx: &mut Context<T>) {
     let display_uuid = |window: &Window, cx: &App| window.display(cx).and_then(|d| d.uuid().ok());
     let display = Rc::new(Cell::new(display_uuid(window, cx)));
-    let latest = Rc::new(Cell::new(None));
-    capture(window, display.get(), &latest);
+    capture(window, display.get(), cx.global::<DesktopState>());
 
     cx.observe_window_bounds(window, {
         let display = display.clone();
-        let latest = latest.clone();
-        move |_, window, _| capture(window, display.get(), &latest)
+        move |_, window, cx| capture(window, display.get(), cx.global::<DesktopState>())
     })
     .detach();
     window
-        .observe_window_display({
-            let latest = latest.clone();
-            move |window, cx| {
-                display.set(display_uuid(window, cx));
-                capture(window, display.get(), &latest);
-            }
+        .observe_window_display(move |window, cx| {
+            display.set(display_uuid(window, cx));
+            capture(window, display.get(), cx.global::<DesktopState>());
         })
         .detach();
 
     // Closing the last window can drop Desktop before the app quits.
     let app: &App = cx;
-    app.on_app_quit(move |_| {
-        if let Some(state) = latest.get()
-            && let Err(error) = write_json(&directory, FILE_NAME, &state)
+    app.on_app_quit(|cx| {
+        let state = cx.global::<DesktopState>();
+        if state.directory.is_some()
+            && let Err(error) = state.save(state.saved.get())
         {
             eprintln!("Failed to save window state: {error}");
         }
@@ -124,27 +174,35 @@ mod tests {
     fn state_survives_restart_and_invalid_files_use_defaults() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
+        let load = || DesktopState::load(Some(path.to_owned()));
         let state = WindowState {
             display: Some(Uuid::new_v4()),
             bounds: Bounds::new(point(px(-900.), px(50.)), size(px(810.), px(620.))),
         };
-        assert_eq!(load(path), None);
+        assert_eq!(load().window(), None);
         write_json(path, FILE_NAME, &state).unwrap();
-        assert_eq!(load(path), Some(state));
+        assert_eq!(load().window(), Some(state));
+        assert_eq!(load().theme(), ThemePreference::System);
+        let mut future = serde_json::to_value(state).unwrap();
+        future["theme"] = "future-preset".into();
+        write_json(path, FILE_NAME, &future).unwrap();
+        assert_eq!(load().window(), Some(state));
+        assert_eq!(load().theme(), ThemePreference::System);
         let mut invalid = state;
         invalid.bounds.size.height = px(0.);
         write_json(path, FILE_NAME, &invalid).unwrap();
-        assert_eq!(load(path), None);
+        assert_eq!(load().window(), None);
         std::fs::write(path.join(FILE_NAME), b"{").unwrap();
-        assert_eq!(load(path), None);
+        assert_eq!(load().window(), None);
     }
 
     #[gpui_kit::test]
     fn closing_from_fullscreen_keeps_last_windowed_size(cx: &mut gpui_kit::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let mut app = cx.new_app();
+        app.update(|cx| cx.set_global(DesktopState::load(Some(directory.path().to_owned()))));
         let handle = app.add_window(|window, cx| {
-            track(directory.path().to_owned(), window, cx);
+            track(window, cx);
             gpui_kit::Empty
         });
         let normal = size(px(810.), px(620.));
@@ -154,12 +212,22 @@ mod tests {
             .unwrap();
         app.run_until_parked();
         app.simulate_window_resize(handle.into(), size(px(1600.), px(900.)));
+        app.update(|cx| {
+            cx.global::<DesktopState>()
+                .save_theme(ThemePreference::Nord)
+                .unwrap()
+        });
+        let immediate = DesktopState::load(Some(directory.path().to_owned()));
+        assert_eq!(immediate.window().unwrap().bounds.size, normal);
+        assert_eq!(immediate.theme(), ThemePreference::Nord);
         handle
             .update(&mut app, |_, window, _| window.remove_window())
             .unwrap();
         app.quit();
 
-        let saved = load(directory.path()).unwrap();
+        let restored = DesktopState::load(Some(directory.path().to_owned()));
+        assert_eq!(restored.theme(), ThemePreference::Nord);
+        let saved = restored.window().unwrap();
         assert_eq!(saved.bounds.size, normal);
         cx.update(|cx| {
             let (_, restored) = placement(Some(saved), cx);

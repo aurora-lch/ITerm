@@ -2,7 +2,6 @@
 
 use alacritty_terminal::sync::FairMutex;
 use async_channel::Sender;
-use gpui_kit::component::ThemeMode;
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -18,7 +17,7 @@ pub type SharedTerminal = Arc<FairMutex<TerminalModel>>;
 pub struct TerminalModel {
     terminal: Terminal,
     title_directory: Option<String>,
-    pub theme_mode: ThemeMode,
+    pub(super) palette: &'static TerminalPalette,
     pub cell_width: u16,
     pub cell_height: u16,
     // Titles are display state, just like cells: retain only the latest value.
@@ -46,15 +45,11 @@ impl TerminalModel {
             .or_else(|| self.title_directory.clone())
     }
 
-    pub fn palette(&self) -> &'static TerminalPalette {
-        TerminalPalette::for_mode(self.theme_mode)
-    }
-
-    pub fn shared(size: TerminalSize, theme_mode: ThemeMode) -> SharedTerminal {
+    pub fn shared(size: TerminalSize, palette: &'static TerminalPalette) -> SharedTerminal {
         Arc::new(FairMutex::new(Self {
             terminal: Terminal::new(size, 10_000).expect("valid terminal size"),
             title_directory: None,
-            theme_mode,
+            palette,
             cell_width: 8,
             cell_height: 20,
             title: None,
@@ -64,7 +59,7 @@ impl TerminalModel {
 
 #[cfg(test)]
 pub fn new_terminal(size: TerminalSize) -> SharedTerminal {
-    TerminalModel::shared(size, ThemeMode::Dark)
+    TerminalModel::shared(size, &crate::terminal_palette::DARK)
 }
 
 pub struct TerminalOutput {
@@ -143,7 +138,7 @@ impl TerminalOutput {
                     );
                 }
                 Event::ColorRequest(index, format) => {
-                    let color = model.palette().query_color(index, model.content().colors);
+                    let color = model.palette.query_color(index, model.content().colors);
                     replies.push(format(color).into_bytes());
                 }
                 Event::Title(title) => {

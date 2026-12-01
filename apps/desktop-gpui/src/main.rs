@@ -16,6 +16,7 @@ mod terminal_palette;
 mod terminal_preview;
 mod terminal_scrollbar;
 mod terminal_view;
+mod theme;
 mod ui;
 mod windows_menu;
 

@@ -14,6 +14,7 @@ use gpui_kit::{
         ActiveTheme,
         form::{Field, Form},
         label::Label,
+        radio::RadioGroup,
         scroll::ScrollableElement,
     },
     div,
@@ -22,7 +23,11 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::i18n::{tr, tr_args};
+use crate::{
+    app::DesktopState,
+    i18n::{tr, tr_args},
+    theme::ThemePreference,
+};
 
 #[derive(Deserialize, Serialize)]
 struct SettingsFile {
@@ -149,6 +154,28 @@ impl SettingsPage {
         }
     }
 
+    fn choose_theme(
+        &mut self,
+        theme: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if theme == ThemePreference::current(cx) {
+            return;
+        }
+        let result = cx.default_global::<DesktopState>().save_theme(theme);
+        cx.global_mut::<Settings>().error = match result {
+            Ok(()) => {
+                theme.apply(Some(window), cx);
+                None
+            }
+            Err(error) => Some(tr_args(
+                "settings-theme-save-error",
+                &[("error", &error.to_string())],
+            )),
+        };
+    }
+
     fn choose_directory(&mut self, cx: &mut Context<Self>) {
         let settings = cx.global_mut::<Settings>();
         if settings.choosing {
@@ -208,6 +235,19 @@ impl Render for SettingsPage {
             .error
             .as_ref()
             .or(settings.directory.as_ref().err());
+        let selected = ThemePreference::current(cx);
+        let theme = Field::new().label(tr("settings-theme")).child(
+            RadioGroup::horizontal("settings-theme")
+                .children(ThemePreference::OPTIONS.map(|option| tr(option.label_key())))
+                .selected_index(
+                    ThemePreference::OPTIONS
+                        .iter()
+                        .position(|option| *option == selected),
+                )
+                .on_change(cx.listener(|this, index, window, cx| {
+                    this.choose_theme(ThemePreference::OPTIONS[*index], window, cx);
+                })),
+        );
         let field = Field::new()
             .min_w_0()
             .label(tr("settings-download-directory"))
@@ -233,19 +273,7 @@ impl Render for SettingsPage {
                             .label(tr("settings-choose-directory"))
                             .track_focus(&self.choose_folder)
                             .on_click(cx.listener(|this, _, _, cx| this.choose_directory(cx))),
-                    )
-                    .when_some(error, |el, error| {
-                        el.child(
-                            div()
-                                .id("settings-error")
-                                .role(Role::Alert)
-                                .aria_label(error.clone())
-                                .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child(error.clone())
-                                .test_support(),
-                        )
-                    }),
+                    ),
             );
         div()
             .size_full()
@@ -265,7 +293,19 @@ impl Render for SettingsPage {
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(Form::new().child(field)),
+                    .child(Form::new().child(theme).child(field))
+                    .when_some(error, |el, error| {
+                        el.child(
+                            div()
+                                .id("settings-error")
+                                .role(Role::Alert)
+                                .aria_label(error.clone())
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(error.clone())
+                                .test_support(),
+                        )
+                    }),
             )
     }
 }
