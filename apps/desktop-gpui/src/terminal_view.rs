@@ -23,7 +23,7 @@ use tokio::runtime::Handle;
 
 use crate::{
     connection::ConnectRequest,
-    files_backend::{FilesBackend, osc7_directory},
+    files_backend::FilesBackend,
     i18n::tr,
     input,
     session::{
@@ -494,11 +494,7 @@ impl TerminalView {
         if !self.is_connected() || self.opening_files.is_some() {
             return;
         }
-        let directory = self
-            .terminal
-            .lock()
-            .directory_uri()
-            .and_then(osc7_directory);
+        let directory = self.terminal.lock().sftp_directory();
         let session = FilesSession::open(
             &self.runtime,
             self.manager.clone(),

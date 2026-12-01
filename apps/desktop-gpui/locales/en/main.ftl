@@ -13,6 +13,7 @@ session-ended = Connection closed
 terminal-exit-status = Remote shell exited with status { $code }
 terminal-exit-signal = Remote shell ended: { $signal }
 terminal-open-files-here = Open SFTP Here
+files-shell-directory-unknown = The shell directory is unknown. Opened the SFTP default directory. You can enter the path shown by pwd in the address bar.
 files-reported-directory-error = Could not open the shell directory { $path }. { $error }
 terminal-copy = Copy
 terminal-paste = Paste

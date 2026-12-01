@@ -25,7 +25,7 @@ use crate::{
     connection::{ConnectRequest, connection_address},
     connection_dialog::{ConnectionDialog, DialogEvent},
     connection_picker::ConnectionPicker,
-    files_window::FilesWindow,
+    files_window::{FilesWindow, InitialDirectory},
     i18n::{component_locale, tr, tr_args},
     saved_connections::ConnectionStore,
     session::{FilesSession, FilesSessionEvent, HostKeyConfirmation},
@@ -427,8 +427,14 @@ impl Desktop {
                                 FilesSessionEvent::Failed(error) => desktop.failed(id, error, cx),
                                 FilesSessionEvent::Ready(backend) => {
                                     if let Some(p) = desktop.pending.remove(&id) {
-                                        let panel = cx
-                                            .new(|cx| FilesWindow::new(backend, None, window, cx));
+                                        let panel = cx.new(|cx| {
+                                            FilesWindow::new(
+                                                backend,
+                                                InitialDirectory::Default,
+                                                window,
+                                                cx,
+                                            )
+                                        });
                                         let sub = cx.observe(&panel, |_, _, cx| cx.notify());
                                         desktop.ready(
                                             p.origin,
@@ -512,7 +518,12 @@ impl Desktop {
                     };
                     let name = source.name.clone();
                     let panel = cx.new(|cx| {
-                        FilesWindow::new(backend.as_ref().clone(), directory.clone(), window, cx)
+                        FilesWindow::new(
+                            backend.as_ref().clone(),
+                            InitialDirectory::FromShell(directory.clone()),
+                            window,
+                            cx,
+                        )
                     });
                     let subscription = cx.observe(&panel, |_, _, cx| cx.notify());
                     let files_id = desktop.next_id;

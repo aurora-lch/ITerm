@@ -13,6 +13,7 @@ session-ended = 连接已关闭
 terminal-exit-status = 远程 Shell 已退出，状态码为 { $code }
 terminal-exit-signal = 远程 Shell 已终止，信号为 { $signal }
 terminal-open-files-here = 在此打开 SFTP
+files-shell-directory-unknown = 未能识别 SSH 当前目录，已打开 SFTP 默认目录。可在地址栏输入 pwd 显示的路径。
 files-reported-directory-error = 无法打开 Shell 目录 { $path }。{ $error }
 terminal-copy = 复制
 terminal-paste = 粘贴
