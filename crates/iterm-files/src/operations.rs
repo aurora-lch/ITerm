@@ -317,7 +317,10 @@ impl StagedCopy<'_> {
             let mode = attributes.permissions.unwrap_or_default() & 0o777;
             check_directory(channel, split_path(&destination)?.0).await?;
             match attributes.file_type() {
-                FileType::File => self.copy_file(&source, &destination, mode).await?,
+                FileType::File => {
+                    self.copy_file(&source, &destination, mode, attributes.size)
+                        .await?;
+                }
                 FileType::Symlink => self.copy_link(&source, &destination).await?,
                 FileType::Dir => {
                     let children = children(channel, &source).await?;
@@ -353,6 +356,7 @@ impl StagedCopy<'_> {
         source: &str,
         destination: &str,
         mode: u32,
+        expected_size: Option<u64>,
     ) -> Result<(), String> {
         let mut input = self
             .channel
@@ -370,9 +374,12 @@ impl StagedCopy<'_> {
             .map_err(|e| operation_error("files-fs-copy-failed", e))?;
         self.created.push(Created::File(destination.to_owned()));
         let copied = async {
-            tokio::io::copy(&mut input, &mut output)
+            let bytes = tokio::io::copy(&mut input, &mut output)
                 .await
                 .map_err(|e| operation_error("files-fs-copy-failed", e))?;
+            if expected_size.is_some_and(|size| bytes != size) {
+                return Err(tr_args("files-fs-path-changed", &[("path", source)]));
+            }
             // OPEN applies the server's umask. Restore exact rwx bits on the
             // exclusive handle after writing, before publishing the copy.
             output

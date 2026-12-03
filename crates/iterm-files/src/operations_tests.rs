@@ -119,6 +119,58 @@ async fn pastes_copied_and_cut_trees_and_binary_files() {
 }
 
 #[tokio::test]
+async fn early_eof_during_copy_keeps_the_destination_unpublished() {
+    timeout(DEADLINE, async {
+        let disk = tempfile::tempdir().unwrap();
+        let root = disk.path();
+        fs::create_dir(root.join("tree")).unwrap();
+        fs::create_dir(root.join("copies")).unwrap();
+        // The test server returns EOF after the first read, which is at most 64 KiB.
+        fs::write(root.join("tree/data"), vec![7; 256 * 1024]).unwrap();
+        let server =
+            TestServer::start_filesystem_with_behavior(root, super::server::Behavior::EarlyReadEof)
+                .await;
+        let (_session, files) = start(&server).await;
+        for (parent, name) in [("/tree", "data"), ("/", "tree")] {
+            let source = entry(&files, parent, name).await;
+            assert!(
+                files
+                    .paste_entry(source, "/copies".into(), false)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_dir(root.join("copies")).unwrap().count(), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn copies_files_when_the_server_omits_their_size() {
+    timeout(DEADLINE, async {
+        let disk = tempfile::tempdir().unwrap();
+        let root = disk.path();
+        fs::create_dir(root.join("copies")).unwrap();
+        fs::write(root.join("data"), b"contents").unwrap();
+        let server = TestServer::start_filesystem_with_behavior(
+            root,
+            super::server::Behavior::MissingFileSize,
+        )
+        .await;
+        let (_session, files) = start(&server).await;
+        let source = entry(&files, "/", "data").await;
+        files
+            .paste_entry(source, "/copies".into(), false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(root.join("copies/data")).unwrap(), b"contents");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn invalid_names_and_existing_destinations_preserve_existing_entries() {
     timeout(DEADLINE, async {
         let disk = tempfile::tempdir().unwrap();
