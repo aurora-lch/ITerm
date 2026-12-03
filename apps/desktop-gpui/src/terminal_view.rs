@@ -7,7 +7,7 @@ use std::{rc::Rc, time::Duration};
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role,
-    ScrollDelta, Subscription, Task, UTF16Selection, Window,
+    ScrollDelta, Subscription, Task, TestSupportExt, UTF16Selection, Window,
     assets::IconName,
     component::{ActiveTheme, Theme, menu::PopupMenu},
     div, point,
@@ -299,18 +299,16 @@ impl TerminalView {
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
-        if let Some(session) = &self.session
-            && let Err(error) = session.send(command)
-        {
-            // Ready and final output can still be queued after the worker has
-            // ended. Let its ordered lifecycle events finish instead of
-            // inventing an input failure or cancelling their delivery.
-            if error == InputError::Closed {
-                return;
+        let Some(session) = &self.session else { return };
+        let writing = matches!(command, Command::Write(_));
+        match session.send(command) {
+            Ok(()) if writing && self.session_error.take().is_some() => cx.notify(),
+            // The worker delivers the authoritative end or failure event.
+            Ok(()) | Err(InputError::Closed) => {}
+            Err(error) => {
+                self.session_error = Some(error.message());
+                cx.notify();
             }
-            self.session = None;
-            self.event(SessionEvent::Failed(error.message()), cx);
-            cx.notify();
         }
     }
 
@@ -715,6 +713,7 @@ impl Render for TerminalView {
                 view.child(
                     div()
                         .id("terminal-error")
+                        .test_support()
                         .role(Role::Alert)
                         .aria_label(error.clone())
                         .absolute()

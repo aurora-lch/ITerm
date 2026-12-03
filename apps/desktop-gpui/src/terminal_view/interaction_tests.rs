@@ -350,6 +350,32 @@ fn context_menu_copies_disconnected_output_and_disables_paste(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn oversized_paste_reports_an_alert_and_preserves_the_shell(cx: &mut TestAppContext) {
+    let runtime = Runtime::new().unwrap();
+    let (session, mut observed, server) = connected_session(&runtime);
+    let (handle, view) = open_terminal(&runtime, Some(session), "", cx);
+    handle
+        .update(cx, |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("x".repeat(1024 * 1024 + 1)));
+            view.update(cx, |view, cx| view.paste(&Paste, window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("terminal-error").label(),
+                Some(tr("session-input-too-large").as_str())
+            );
+            assert!(view.read(cx).is_connected());
+            view.update(cx, |view, cx| view.focus.focus(window, cx));
+            window.input("x", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("terminal-error").is_none());
+        })
+        .unwrap();
+    assert_eq!(runtime.block_on(next_ssh_write(&mut observed)), b"x");
+    view.update(cx, |view, cx| view.disconnect(cx));
+    runtime.block_on(server).unwrap();
+}
+
+#[gpui_kit::test]
 fn context_menu_pastes_bracketed_clipboard_text_to_ssh(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
     let (session, mut observed, server) = connected_session(&runtime);

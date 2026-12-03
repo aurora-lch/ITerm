@@ -5,3 +5,4 @@ mod ids;
 pub mod session;
 pub mod sftp;
 pub mod ssh;
+pub mod terminal_input;

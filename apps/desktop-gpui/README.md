@@ -160,8 +160,10 @@ browser. **Report a Bug…** opens a new GitHub issue for you to fill in.
   Cmd-C copies the selection, preserving Unicode and logical line breaks.
 - Right-click the terminal for **Copy** and **Paste**. Copy also works after
   disconnection. Cmd-V and **Paste** both honor bracketed-paste mode. Ordinary
-  paste converts newlines to carriage returns. A paste is limited to 1 MiB.
-  If input cannot be queued, the session closes and reports the error.
+  paste converts newlines to carriage returns. The terminal rejects an encoded
+  paste larger than 1 MiB or input submitted to a full queue. It shows an alert
+  and keeps the shell connected. Send a smaller paste or retry after the queue
+  drains. Pending window resizes retain the latest dimensions under load.
   Option-key text uses the native macOS keyboard layout.
 - Browse scrollback with the mouse wheel or trackpad, drag the scrollbar, or
   click its track to jump. The thumb overlays the right edge of the terminal

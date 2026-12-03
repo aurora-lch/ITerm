@@ -16,7 +16,7 @@ pub(super) fn failure(error: impl std::fmt::Display) -> String {
 // the PTY independently interrupts both workers when the view or window goes away.
 struct LocalShell {
     terminal: Arc<LocalTerminal>,
-    commands: Receiver<Command>,
+    commands: Arc<CommandQueue>,
 }
 
 impl Drop for LocalShell {
@@ -28,7 +28,7 @@ impl Drop for LocalShell {
 
 pub(super) async fn run(
     size: TerminalSize,
-    (commands, replies): (Receiver<Command>, Sender<Command>),
+    commands: Arc<CommandQueue>,
     events: &Sender<SessionEvent>,
     output: TerminalOutput,
 ) -> Result<(), String> {
@@ -63,7 +63,8 @@ pub(super) async fn run(
     let terminal = shell.terminal.clone();
     let input = commands.clone();
     let write = tokio::task::spawn_blocking(move || {
-        while let Ok(command) = input.recv_blocking() {
+        let runtime = Handle::current();
+        while let Some(command) = runtime.block_on(input.recv()) {
             match command {
                 Command::Write(bytes) => terminal.write(&bytes),
                 Command::Resize(size) => terminal.resize(size.columns as u16, size.rows as u16),
@@ -75,7 +76,7 @@ pub(super) async fn run(
         .send(SessionEvent::Ready(None))
         .await
         .map_err(|_| tr("session-window-closed"))?;
-    let read = pump_output(TerminalReader::Local(packets), &replies, events, output);
+    let read = pump_output(TerminalReader::Local(packets), &commands, events, output);
     tokio::pin!(read);
     tokio::select! {
         result = &mut read => result,
