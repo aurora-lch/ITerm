@@ -5,6 +5,8 @@ pub use i18n::set_file_localizer;
 mod download;
 mod download_journal;
 mod operations;
+mod remote_path;
+pub use remote_path::{display_remote_path, remote_path_bytes, remote_path_id};
 mod upload;
 mod upload_journal;
 pub use download::DownloadAttempt;
@@ -26,7 +28,9 @@ use crate::i18n::{tr, tr_args};
 
 #[derive(Clone, Debug)]
 pub struct RemoteEntry {
+    /// Presentation label for this directory row.
     pub name: String,
+    /// Lossless identity returned by the server, used for all operations.
     pub path: String,
     pub kind: FileType,
     pub size: Option<u64>,
@@ -116,24 +120,25 @@ impl FilesBackend {
         self.while_connected(async {
             let channel = self.open_channel().await?;
             let directory = channel
-                .canonicalize(path)
+                .canonicalize(remote_path_bytes(&path)?)
                 .await
                 .map_err(|e| operation_error("files-resolve-directory-error", e))?;
-            if !valid_directory(&directory) {
+            let directory_id = remote_path_id(directory.as_bytes())?;
+            if !valid_directory(&directory_id) {
                 return Err(tr("files-invalid-directory"));
             }
             let listing = channel
-                .read_dir(directory.clone())
+                .read_dir(directory)
                 .await
                 .map_err(|e| operation_error("files-list-directory-error", e))?;
             let mut entries: Vec<_> = listing
                 .filter_map(|entry| {
-                    let name = entry.file_name();
-                    let path = child_path(&directory, &name).ok()?;
+                    let name = remote_path_id(entry.file_name().as_bytes()).ok()?;
+                    let path = child_path(&directory_id, &name).ok()?;
                     let metadata = entry.metadata();
                     let kind = metadata.file_type();
                     Some(RemoteEntry {
-                        name,
+                        name: display_remote_path(&name),
                         path,
                         kind,
                         size: metadata.size,
@@ -147,8 +152,9 @@ impl FilesBackend {
                     .is_dir()
                     .cmp(&a.kind.is_dir())
                     .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.path.cmp(&b.path))
             });
-            Ok((directory, entries))
+            Ok((directory_id, entries))
         })
         .await
     }
@@ -186,12 +192,15 @@ pub fn osc7_directory(report: &str) -> Option<String> {
 
 fn valid_directory(directory: &str) -> bool {
     directory.starts_with('/')
-        && !directory.contains('\0')
+        && (!directory.contains('\0') || remote_path_bytes(directory).is_ok())
         && !directory.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 fn child_path(directory: &str, name: &str) -> Result<String, String> {
-    if !valid_directory(directory) || matches!(name, "" | "." | "..") || name.contains(['/', '\0'])
+    if !valid_directory(directory)
+        || matches!(name, "" | "." | "..")
+        || name.contains('/')
+        || (name.contains('\0') && remote_path_bytes(name).is_err())
     {
         return Err(tr("files-invalid-path"));
     }

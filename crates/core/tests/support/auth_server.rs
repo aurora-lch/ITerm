@@ -25,6 +25,7 @@ pub const DEADLINE: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 pub enum Mode {
     Password,
+    EchoShell,
     SignaledShell,
     Key,
     Interactive,
@@ -183,7 +184,10 @@ impl server::Handler for Handler {
                 && password == "secret"
                 && matches!(
                     self.mode,
-                    Mode::Password | Mode::PasswordAndInteractive | Mode::SignaledShell
+                    Mode::Password
+                        | Mode::PasswordAndInteractive
+                        | Mode::EchoShell
+                        | Mode::SignaledShell
                 )
             {
                 self.factor_result(matches!(self.mode, Mode::PasswordAndInteractive))
@@ -339,7 +343,16 @@ impl server::Handler for Handler {
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), channel);
+        if matches!(self.mode, Mode::EchoShell) {
+            // The server calls data() and also sends every packet to this bounded receiver.
+            // Consume it like an interactive shell so a large echo can continue.
+            tokio::spawn(async move {
+                let mut channel = channel;
+                while channel.wait().await.is_some() {}
+            });
+        } else {
+            self.channels.insert(channel.id(), channel);
+        }
         reply.accept().await;
         Ok(())
     }

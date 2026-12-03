@@ -71,7 +71,7 @@ impl DownloadStart {
 /// the previous checkpoint. Only `Complete` confirms verified EOF and remote CLOSE.
 pub async fn download_resumable(
     session: &SftpSession,
-    remote_path: &str,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     partial: &mut File,
     start: DownloadStart,
     mut paused: watch::Receiver<bool>,

@@ -53,12 +53,14 @@ impl From<bool> for UploadStart {
 pub async fn upload_resumable(
     session: &SftpSession,
     local_path: impl AsRef<Path>,
-    partial_path: &str,
-    final_path: &str,
+    partial_path: impl AsRef<[u8]>,
+    final_path: impl AsRef<[u8]>,
     resume: impl Into<UploadStart>,
     mut progress: impl FnMut(u64, Option<u64>) -> Result<(), TransferError>,
 ) -> Result<u64, TransferError> {
     transfer(session, async {
+        let partial_path = partial_path.as_ref();
+        let final_path = final_path.as_ref();
         if partial_path == final_path || parent(partial_path)? != parent(final_path)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -139,7 +141,7 @@ pub async fn upload_resumable(
 pub async fn verify_and_remove_partial(
     session: &SftpSession,
     local_path: &Path,
-    partial_path: &str,
+    partial_path: impl AsRef<[u8]>,
     total: u64,
 ) -> Result<(), TransferError> {
     verify_and_remove_partial_from_checkpoint(session, local_path, partial_path, total, None).await
@@ -151,11 +153,12 @@ pub async fn verify_and_remove_partial(
 pub async fn verify_and_remove_partial_from_checkpoint(
     session: &SftpSession,
     local_path: &Path,
-    partial_path: &str,
+    partial_path: impl AsRef<[u8]>,
     total: u64,
     checkpoint: Option<u64>,
 ) -> Result<(), TransferError> {
     transfer(session, async {
+        let partial_path = partial_path.as_ref();
         parent(partial_path)?;
         let (mut source, metadata) = open_upload_source(local_path).await?;
         if metadata.len() != total {
@@ -182,7 +185,7 @@ pub async fn verify_and_remove_partial_from_checkpoint(
 
 async fn open_upload_partial(
     session: &SftpSession,
-    path: &str,
+    path: &[u8],
     source: &mut tokio::fs::File,
     total: u64,
     start: UploadStart,
@@ -213,7 +216,7 @@ async fn open_upload_partial(
 
 async fn validated_partial(
     session: &SftpSession,
-    path: &str,
+    path: &[u8],
     source: &mut tokio::fs::File,
     total: u64,
     checkpoint: Option<u64>,
@@ -253,19 +256,19 @@ async fn validated_partial(
     }
 }
 
-fn parent(path: &str) -> io::Result<Option<&str>> {
-    let parts = path.rsplit_once('/');
-    let name = parts.map_or(path, |(_, name)| name);
-    if matches!(name, "" | "." | "..") || path.contains(['\0', '\\']) {
+fn parent(path: &[u8]) -> io::Result<Option<&[u8]>> {
+    let mut parts = path.rsplitn(2, |&byte| byte == b'/');
+    let name = parts.next().unwrap_or_default();
+    if matches!(name, b"" | b"." | b"..") || path.contains(&0) || path.contains(&b'\\') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid remote upload path",
         ));
     }
-    Ok(parts.map(|(parent, _)| parent))
+    Ok(parts.next())
 }
 
-async fn ensure_absent(session: &SftpSession, path: &str) -> Result<(), TransferError> {
+async fn ensure_absent(session: &SftpSession, path: &[u8]) -> Result<(), TransferError> {
     match session.symlink_metadata(path).await {
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
         Err(error) => Err(error.into()),

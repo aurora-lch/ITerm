@@ -151,14 +151,14 @@ impl FilesWindow {
                 "files-task-upload",
                 IconName::Upload,
                 local.display().to_string(),
-                directory.clone(),
+                iterm_files::display_remote_path(directory),
             ),
             Transfer::Download {
                 remote, directory, ..
             } => (
                 "files-task-download",
                 IconName::Download,
-                remote.clone(),
+                iterm_files::display_remote_path(remote),
                 directory.display().to_string(),
             ),
         };

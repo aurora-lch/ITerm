@@ -3,22 +3,25 @@ use iterm_core::sftp::{
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
 };
 
-use super::{FilesBackend, RemoteEntry, child_path, operation_error, valid_directory};
+use super::{
+    FilesBackend, RemoteEntry, child_path, display_remote_path, operation_error, remote_path_bytes,
+    remote_path_id, valid_directory,
+};
 use crate::i18n::{tr, tr_args};
 
 impl FilesBackend {
     pub fn validate_name(directory: &str, name: &str) -> Result<(), String> {
-        mutation_path(directory, name).map(drop)
+        typed_child_path(directory, name).map(drop)
     }
 
     pub async fn create_directory(&self, directory: String, name: String) -> Result<(), String> {
         self.while_connected(async {
-            let path = mutation_path(&directory, &name)?;
+            let path = typed_child_path(&directory, &name)?;
             let channel = self.open_channel().await?;
             check_directory(&channel, &directory).await?;
             ensure_absent(&channel, &path).await?;
             channel
-                .create_dir(path)
+                .create_dir(remote_path_bytes(&path)?)
                 .await
                 .map_err(|e| operation_error("files-fs-create-failed", e))
         })
@@ -27,8 +30,8 @@ impl FilesBackend {
 
     pub async fn rename_entry(&self, entry: RemoteEntry, name: String) -> Result<(), String> {
         self.while_connected(async {
-            let directory = entry_parent(&entry)?;
-            let destination = mutation_path(directory, &name)?;
+            let (directory, _) = entry_parts(&entry)?;
+            let destination = typed_child_path(directory, &name)?;
             let channel = self.open_channel().await?;
             inspect(&channel, &entry.path, &entry).await?;
             if destination == entry.path {
@@ -41,7 +44,7 @@ impl FilesBackend {
 
     pub async fn delete_entry(&self, entry: RemoteEntry) -> Result<(), String> {
         self.while_connected(async {
-            entry_parent(&entry)?;
+            entry_parts(&entry)?;
             let channel = self.open_channel().await?;
             delete_tree(&channel, &entry).await
         })
@@ -55,8 +58,8 @@ impl FilesBackend {
         cut: bool,
     ) -> Result<(), String> {
         self.while_connected(async {
-            entry_parent(&entry)?;
-            let destination = mutation_path(&directory, &entry.name)?;
+            let (_, name) = entry_parts(&entry)?;
+            let destination = mutation_path(&directory, name)?;
             let channel = self.open_channel().await?;
             check_directory(&channel, &directory).await?;
             if entry.kind.is_dir() && is_within(&directory, &entry.path) {
@@ -72,6 +75,13 @@ impl FilesBackend {
         })
         .await
     }
+}
+
+fn typed_child_path(directory: &str, name: &str) -> Result<String, String> {
+    if name.contains('\0') {
+        return Err(tr("files-invalid-name"));
+    }
+    mutation_path(directory, name)
 }
 
 fn is_within(path: &str, directory: &str) -> bool {
@@ -108,12 +118,12 @@ fn split_path(path: &str) -> Result<(&str, &str), String> {
     Ok((if directory.is_empty() { "/" } else { directory }, name))
 }
 
-pub(super) fn entry_parent(entry: &RemoteEntry) -> Result<&str, String> {
+pub(super) fn entry_parts(entry: &RemoteEntry) -> Result<(&str, &str), String> {
     let (directory, name) = split_path(&entry.path)?;
-    if name != entry.name || mutation_path(directory, name)? != entry.path {
+    if display_remote_path(name) != entry.name || mutation_path(directory, name)? != entry.path {
         return Err(tr("files-invalid-path"));
     }
-    Ok(directory)
+    Ok((directory, name))
 }
 
 // Listings already give the window a canonical directory. Recheck it at each
@@ -121,11 +131,15 @@ pub(super) fn entry_parent(entry: &RemoteEntry) -> Result<&str, String> {
 // remaining work. SFTP v3 has path-based requests, not openat-style operations.
 pub(super) async fn check_directory(channel: &SftpSession, path: &str) -> Result<(), String> {
     let actual = channel
-        .canonicalize(path)
+        .canonicalize(remote_path_bytes(path)?)
         .await
         .map_err(|e| operation_error("files-resolve-directory-error", e))?;
+    let actual = remote_path_id(actual.as_bytes())?;
     if !valid_directory(&actual) || actual.trim_end_matches('/') != path.trim_end_matches('/') {
-        return Err(tr_args("files-fs-path-changed", &[("path", path)]));
+        return Err(tr_args(
+            "files-fs-path-changed",
+            &[("path", &display_remote_path(path))],
+        ));
     }
     Ok(())
 }
@@ -137,20 +151,23 @@ pub(super) async fn inspect(
 ) -> Result<FileAttributes, String> {
     check_directory(channel, split_path(path)?.0).await?;
     let attributes = channel
-        .symlink_metadata(path)
+        .symlink_metadata(remote_path_bytes(path)?)
         .await
         .map_err(|e| operation_error("files-fs-inspect-failed", e))?;
     if path == selected.path && attributes.file_type() != selected.kind {
-        return Err(tr_args("files-fs-path-changed", &[("path", path)]));
+        return Err(tr_args(
+            "files-fs-path-changed",
+            &[("path", &display_remote_path(path))],
+        ));
     }
     Ok(attributes)
 }
 
 async fn ensure_absent(channel: &SftpSession, path: &str) -> Result<(), String> {
-    match channel.symlink_metadata(path).await {
+    match channel.symlink_metadata(remote_path_bytes(path)?).await {
         Ok(_) => Err(tr_args(
             "files-already-exists",
-            &[("name", split_path(path)?.1)],
+            &[("name", &display_remote_path(split_path(path)?.1))],
         )),
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
         Err(e) => Err(operation_error("files-fs-inspect-failed", e)),
@@ -162,7 +179,7 @@ async fn rename(channel: &SftpSession, source: &str, destination: &str) -> Resul
     // SSH_FXP_RENAME in v3 refuses existing destinations. In particular, do
     // not fall back to removing the destination or copying then deleting.
     channel
-        .rename(source, destination)
+        .rename(remote_path_bytes(source)?, remote_path_bytes(destination)?)
         .await
         .map_err(|e| operation_error("files-fs-rename-failed", e))
 }
@@ -170,11 +187,11 @@ async fn rename(channel: &SftpSession, source: &str, destination: &str) -> Resul
 async fn children(channel: &SftpSession, directory: &str) -> Result<Vec<(String, String)>, String> {
     check_directory(channel, directory).await?;
     channel
-        .read_dir(directory)
+        .read_dir(remote_path_bytes(directory)?)
         .await
         .map_err(|e| operation_error("files-list-directory-error", e))?
         .map(|child| {
-            let name = child.file_name();
+            let name = remote_path_id(child.file_name().as_bytes())?;
             let path = mutation_path(directory, &name)?;
             Ok((name, path))
         })
@@ -197,7 +214,7 @@ async fn delete_tree(channel: &SftpSession, entry: &RemoteEntry) -> Result<(), S
                 } else {
                     // REMOVE unlinks a symlink itself, including a dangling one.
                     channel
-                        .remove_file(path)
+                        .remove_file(remote_path_bytes(&path)?)
                         .await
                         .map_err(|e| operation_error("files-fs-delete-failed", e))?;
                 }
@@ -205,7 +222,7 @@ async fn delete_tree(channel: &SftpSession, entry: &RemoteEntry) -> Result<(), S
             Step::RemoveEmptyDirectory(path) => {
                 check_directory(channel, &path).await?;
                 channel
-                    .remove_dir(path)
+                    .remove_dir(remote_path_bytes(&path)?)
                     .await
                     .map_err(|e| operation_error("files-fs-delete-failed", e))?;
             }
@@ -242,7 +259,7 @@ fn permissions(mode: u32) -> FileAttributes {
 async fn chmod_directory(channel: &SftpSession, path: &str, mode: u32) -> Result<(), String> {
     check_directory(channel, path).await?;
     channel
-        .set_metadata(path, permissions(mode))
+        .set_metadata(remote_path_bytes(path)?, permissions(mode))
         .await
         .map_err(|e| operation_error("files-fs-permissions-failed", e))
 }
@@ -265,7 +282,7 @@ async fn stage_copy(
     let temporary_name = format!(".iterm-copy-{}", uuid::Uuid::new_v4());
     let temporary = mutation_path(directory, &temporary_name)?;
     channel
-        .create_dir(temporary.as_str())
+        .create_dir(remote_path_bytes(&temporary)?)
         .await
         .map_err(|e| operation_error("files-fs-create-failed", e))?;
     let mut stage = StagedCopy {
@@ -294,7 +311,7 @@ async fn stage_copy(
             "files-fs-cleanup-failed",
             &[
                 ("outcome", &outcome),
-                ("path", &stage.directory),
+                ("path", &display_remote_path(&stage.directory)),
                 ("error", &cleanup),
             ],
         ));
@@ -322,7 +339,7 @@ impl StagedCopy<'_> {
                 FileType::Dir => {
                     let children = children(channel, &source).await?;
                     channel
-                        .create_dir(destination.as_str())
+                        .create_dir(remote_path_bytes(&destination)?)
                         .await
                         .map_err(|e| operation_error("files-fs-create-failed", e))?;
                     self.created.push(Created::Directory {
@@ -341,7 +358,10 @@ impl StagedCopy<'_> {
                     }
                 }
                 FileType::Other => {
-                    return Err(tr_args("files-fs-copy-unsupported", &[("path", &source)]));
+                    return Err(tr_args(
+                        "files-fs-copy-unsupported",
+                        &[("path", &display_remote_path(&source))],
+                    ));
                 }
             }
         }
@@ -356,13 +376,13 @@ impl StagedCopy<'_> {
     ) -> Result<(), String> {
         let mut input = self
             .channel
-            .open(source)
+            .open(remote_path_bytes(source)?)
             .await
             .map_err(|e| operation_error("files-fs-copy-failed", e))?;
         let mut output = self
             .channel
             .open_with_flags_and_attributes(
-                destination,
+                remote_path_bytes(destination)?,
                 OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                 permissions(mode),
             )
@@ -392,7 +412,7 @@ impl StagedCopy<'_> {
     async fn copy_link(&mut self, source: &str, destination: &str) -> Result<(), String> {
         let channel = self.channel;
         let target = channel
-            .read_link(source)
+            .read_link(remote_path_bytes(source)?)
             .await
             .map_err(|e| operation_error("files-fs-link-failed", e))?;
         let order = match self.link_order {
@@ -403,9 +423,10 @@ impl StagedCopy<'_> {
                 order
             }
         };
+        let destination_bytes = remote_path_bytes(destination)?;
         let (first, second) = match order {
-            LinkOrder::LinkFirst => (destination, target.as_str()),
-            LinkOrder::TargetFirst => (target.as_str(), destination),
+            LinkOrder::LinkFirst => (&destination_bytes, &target),
+            LinkOrder::TargetFirst => (&target, &destination_bytes),
         };
         channel
             .symlink(first, second)
@@ -421,36 +442,37 @@ impl StagedCopy<'_> {
         let channel = self.channel;
         check_directory(channel, &self.directory).await?;
         channel
-            .symlink(first.as_str(), second.as_str())
+            .symlink(remote_path_bytes(&first)?, remote_path_bytes(&second)?)
             .await
             .map_err(|e| operation_error("files-fs-link-failed", e))?;
-        let (order, link, expected_target) = match channel.symlink_metadata(first.as_str()).await {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                (LinkOrder::LinkFirst, first, second)
-            }
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                let metadata = channel
-                    .symlink_metadata(second.as_str())
-                    .await
-                    .map_err(|e| operation_error("files-fs-link-failed", e))?;
-                if !metadata.file_type().is_symlink() {
-                    return Err(tr("files-fs-link-order-unknown"));
+        let (order, link, expected_target) =
+            match channel.symlink_metadata(remote_path_bytes(&first)?).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    (LinkOrder::LinkFirst, first, second)
                 }
-                (LinkOrder::TargetFirst, second, first)
-            }
-            Err(e) => return Err(operation_error("files-fs-link-failed", e)),
-            Ok(_) => return Err(tr("files-fs-link-order-unknown")),
-        };
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    let metadata = channel
+                        .symlink_metadata(remote_path_bytes(&second)?)
+                        .await
+                        .map_err(|e| operation_error("files-fs-link-failed", e))?;
+                    if !metadata.file_type().is_symlink() {
+                        return Err(tr("files-fs-link-order-unknown"));
+                    }
+                    (LinkOrder::TargetFirst, second, first)
+                }
+                Err(e) => return Err(operation_error("files-fs-link-failed", e)),
+                Ok(_) => return Err(tr("files-fs-link-order-unknown")),
+            };
         self.created.push(Created::File(link.clone()));
         let target = channel
-            .read_link(link.as_str())
+            .read_link(remote_path_bytes(&link)?)
             .await
             .map_err(|e| operation_error("files-fs-link-failed", e))?;
-        if target != expected_target {
+        if target != remote_path_bytes(&expected_target)? {
             return Err(tr("files-fs-link-order-unknown"));
         }
         channel
-            .remove_file(link)
+            .remove_file(remote_path_bytes(&link)?)
             .await
             .map_err(|e| operation_error("files-fs-delete-failed", e))?;
         self.created.pop();
@@ -494,14 +516,16 @@ impl StagedCopy<'_> {
             };
             check_directory(channel, split_path(path)?.0).await?;
             match created {
-                Created::File(path) => channel.remove_file(path).await,
-                Created::Directory { path, .. } => channel.remove_dir(path).await,
+                Created::File(path) => channel.remove_file(remote_path_bytes(&path)?).await,
+                Created::Directory { path, .. } => {
+                    channel.remove_dir(remote_path_bytes(&path)?).await
+                }
             }
             .map_err(|e| operation_error("files-fs-delete-failed", e))?;
         }
         check_directory(channel, &self.directory).await?;
         channel
-            .remove_dir(self.directory.as_str())
+            .remove_dir(remote_path_bytes(&self.directory)?)
             .await
             .map_err(|e| operation_error("files-fs-delete-failed", e))
     }
