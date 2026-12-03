@@ -8,8 +8,9 @@ use std::{
 use iterm_core::sftp::{self, SftpError, SftpSession, protocol::StatusCode};
 
 use super::{
-    FilesBackend, UploadLease, operation_error,
+    FilesBackend, UploadLease, display_remote_path, operation_error,
     operations::{check_directory, mutation_path},
+    remote_path_bytes,
     upload_journal::SourceVersion,
 };
 use crate::i18n::{tr, tr_args};
@@ -25,7 +26,7 @@ fn partial_path(directory: &str, id: uuid::Uuid) -> Result<String, String> {
 }
 
 async fn exists(channel: &SftpSession, path: &str) -> Result<bool, String> {
-    match channel.symlink_metadata(path).await {
+    match channel.symlink_metadata(remote_path_bytes(path)?).await {
         Ok(_) => Ok(true),
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(false),
         Err(error) => Err(operation_error("files-fs-inspect-failed", error)),
@@ -58,7 +59,7 @@ impl FilesBackend {
             sftp::verify_and_remove_partial_from_checkpoint(
                 &channel,
                 &pending.local,
-                &partial,
+                remote_path_bytes(&partial)?,
                 pending.total,
                 Some(pending.completed),
             )
@@ -146,9 +147,15 @@ impl FilesBackend {
                     if lease.fresh {
                         lease.remove()?;
                     } else if lease.record.owned && !exists(&channel, &partial).await? {
-                        return Err(tr_args("files-upload-commit-unknown", &[("name", &name)]));
+                        return Err(tr_args(
+                            "files-upload-commit-unknown",
+                            &[("name", &display_remote_path(&name))],
+                        ));
                     }
-                    return Err(tr_args("files-already-exists", &[("name", &name)]));
+                    return Err(tr_args(
+                        "files-already-exists",
+                        &[("name", &display_remote_path(&name))],
+                    ));
                 }
                 // An interrupted exclusive OPEN may have created a remote file without
                 // acknowledging it. Never adopt or delete such a path. A new attempt
@@ -170,8 +177,8 @@ impl FilesBackend {
                 let count = sftp::upload_resumable(
                     &channel,
                     &local,
-                    &partial,
-                    &final_path,
+                    remote_path_bytes(&partial)?,
+                    remote_path_bytes(&final_path)?,
                     resume,
                     |completed, total| {
                         if (first || total == Some(completed))
@@ -205,7 +212,7 @@ impl FilesBackend {
                 lease.remove().map_err(|error| {
                     tr_args(
                         "files-upload-cleanup-failed",
-                        &[("name", &name), ("error", &error)],
+                        &[("name", &display_remote_path(&name)), ("error", &error)],
                     )
                 })?;
                 Ok(count)

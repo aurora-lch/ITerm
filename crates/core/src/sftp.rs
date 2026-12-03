@@ -137,7 +137,7 @@ async fn open_upload_source(path: &Path) -> io::Result<(tokio::fs::File, std::fs
 pub async fn upload_file(
     session: &SftpSession,
     local_path: impl AsRef<Path>,
-    remote_path: impl Into<String>,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     overwrite: Overwrite,
 ) -> Result<u64, TransferError> {
     transfer(session, async {
@@ -170,7 +170,7 @@ pub async fn upload_file(
 /// with the same replacement policy as [`upload_file`].
 pub async fn download_file(
     session: &SftpSession,
-    remote_path: impl Into<String>,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     local_path: impl AsRef<Path>,
     overwrite: Overwrite,
 ) -> Result<u64, TransferError> {
@@ -194,7 +194,7 @@ pub async fn download_file(
 /// Flush the local writes and wait for the remote CLOSE before reporting success.
 pub async fn download_to_file(
     session: &SftpSession,
-    remote_path: impl Into<String>,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     destination: tokio::fs::File,
 ) -> Result<u64, TransferError> {
     download_with_destination(
@@ -212,7 +212,7 @@ pub async fn download_to_file(
 /// only the return value indicates transfer success.
 pub async fn download_to_file_with_progress(
     session: &SftpSession,
-    remote_path: impl Into<String>,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     destination: tokio::fs::File,
     progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, TransferError> {
@@ -230,7 +230,7 @@ pub async fn download_to_file_with_progress(
 /// prefix to verify previously delivered bytes, then continues at that offset.
 pub async fn download_to_file_with_pause(
     session: &SftpSession,
-    remote_path: impl Into<String>,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     destination: tokio::fs::File,
     progress: impl FnMut(u64, Option<u64>),
     paused: tokio::sync::watch::Receiver<bool>,

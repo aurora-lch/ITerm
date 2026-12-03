@@ -14,7 +14,7 @@ use super::{
 
 pub(super) async fn download_with_destination(
     session: &SftpSession,
-    remote_path: impl Into<String>,
+    remote_path: impl Into<russh_sftp::protocol::SftpString>,
     destination: impl Future<Output = io::Result<tokio::fs::File>>,
     mut progress: Option<impl FnMut(u64, Option<u64>)>,
     mut paused: Option<watch::Receiver<bool>>,

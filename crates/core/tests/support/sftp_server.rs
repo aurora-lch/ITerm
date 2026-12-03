@@ -21,7 +21,7 @@ use russh::{
 };
 use russh_sftp::protocol::{
     Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
-    Status, StatusCode, Version,
+    SftpString, Status, StatusCode, Version,
 };
 use tokio::{
     net::TcpListener,
@@ -610,11 +610,11 @@ impl russh_sftp::server::Handler for Protocol {
         Ok(success(id))
     }
 
-    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
         let directory = if matches!(self.behavior, Behavior::Nested) {
-            match path.as_str() {
-                "." | "/" | "/nested/.." => "/",
-                "/nested" | "nested" | "./nested" => "/nested",
+            match path.as_bytes() {
+                b"." | b"/" | b"/nested/.." => "/",
+                b"/nested" | b"nested" | b"./nested" => "/nested",
                 _ => return Err(StatusCode::NoSuchFile),
             }
         } else {
@@ -626,11 +626,11 @@ impl russh_sftp::server::Handler for Protocol {
         })
     }
 
-    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
         if !(path == "/" || (path == "/nested" && matches!(self.behavior, Behavior::Nested))) {
             return Err(StatusCode::NoSuchFile);
         }
-        Ok(self.handle(id, path))
+        Ok(self.handle(id, path.into_string().map_err(|_| StatusCode::NoSuchFile)?))
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
@@ -664,15 +664,16 @@ impl russh_sftp::server::Handler for Protocol {
         Ok(Name { id, files })
     }
 
-    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let path = path.to_str().map_err(|_| StatusCode::NoSuchFile)?;
         let files = self.files.lock().unwrap();
         Ok(Attrs {
             id,
-            attrs: attrs(files.get(&path).ok_or(StatusCode::NoSuchFile)?.len()),
+            attrs: attrs(files.get(path).ok_or(StatusCode::NoSuchFile)?.len()),
         })
     }
 
-    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
         self.stat(id, path).await
     }
 
@@ -686,7 +687,7 @@ impl russh_sftp::server::Handler for Protocol {
         if matches!(self.behavior, Behavior::UnsupportedFstat) {
             return Err(StatusCode::OpUnsupported);
         }
-        let mut response = self.stat(id, path).await?;
+        let mut response = self.stat(id, path.into()).await?;
         if matches!(self.behavior, Behavior::MissingFstatReply) {
             response.id = 0;
         }
@@ -699,21 +700,28 @@ impl russh_sftp::server::Handler for Protocol {
         Ok(response)
     }
 
-    async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, Self::Error> {
+    async fn rename(
+        &mut self,
+        id: u32,
+        old: SftpString,
+        new: SftpString,
+    ) -> Result<Status, Self::Error> {
+        let old = old.to_str().map_err(|_| StatusCode::NoSuchFile)?;
+        let new = new.into_string().map_err(|_| StatusCode::Failure)?;
         let mut files = self.files.lock().unwrap();
         if files.contains_key(&new) {
             return Err(StatusCode::Failure);
         }
-        let contents = files.remove(&old).ok_or(StatusCode::NoSuchFile)?;
+        let contents = files.remove(old).ok_or(StatusCode::NoSuchFile)?;
         files.insert(new, contents);
         Ok(success(id))
     }
 
-    async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+    async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
         self.files
             .lock()
             .unwrap()
-            .remove(&path)
+            .remove(path.to_str().map_err(|_| StatusCode::NoSuchFile)?)
             .ok_or(StatusCode::NoSuchFile)?;
         Ok(success(id))
     }
@@ -721,10 +729,11 @@ impl russh_sftp::server::Handler for Protocol {
     async fn open(
         &mut self,
         id: u32,
-        path: String,
+        path: SftpString,
         flags: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        let path = path.into_string().map_err(|_| StatusCode::Failure)?;
         // POSIX servers can accept a directory OPEN and reject its first READ.
         if path == "/directory" {
             return Ok(self.handle(id, path));
@@ -869,13 +878,40 @@ fn status(error: io::Error) -> StatusCode {
     }
 }
 
+fn native_path(bytes: &[u8]) -> Result<&Path, StatusCode> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        Ok(Path::new(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(Path::new)
+            .map_err(|_| StatusCode::Failure)
+    }
+}
+
+fn wire_path(path: &Path) -> Result<SftpString, StatusCode> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(path.as_os_str().as_bytes().into())
+    }
+    #[cfg(not(unix))]
+    {
+        let path = path.to_str().ok_or(StatusCode::Failure)?;
+        Ok(path.replace(std::path::MAIN_SEPARATOR, "/").into())
+    }
+}
+
 impl Filesystem {
-    fn local_path(&self, remote: &str, follow: bool) -> Result<PathBuf, StatusCode> {
-        if matches!(remote, "." | "/") {
+    fn local_path(&self, remote: &SftpString, follow: bool) -> Result<PathBuf, StatusCode> {
+        if matches!(remote.as_bytes(), b"." | b"/") {
             return Ok(self.root.clone());
         }
-        let relative = remote.strip_prefix('/').ok_or(StatusCode::NoSuchFile)?;
-        let local = self.root.join(relative);
+        let relative = remote.strip_prefix(b"/").ok_or(StatusCode::NoSuchFile)?;
+        let local = self.root.join(native_path(relative)?);
         let resolved = match local.file_name() {
             Some(name) if !follow || !local.is_symlink() => {
                 let parent = local.parent().ok_or(StatusCode::Failure)?;
@@ -911,7 +947,7 @@ impl russh_sftp::server::Handler for Filesystem {
         StatusCode::OpUnsupported
     }
 
-    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
         let local = self
             .local_path(&path, true)?
             .canonicalize()
@@ -919,19 +955,14 @@ impl russh_sftp::server::Handler for Filesystem {
         let relative = local
             .strip_prefix(&self.root)
             .map_err(|_| StatusCode::PermissionDenied)?;
-        let path = format!(
-            "/{}",
-            relative
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/")
-        );
+        let path = SftpString::from("/").join(wire_path(relative)?);
         Ok(Name {
             id,
             files: vec![File::dummy(path)],
         })
     }
 
-    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
         let meta = self.local_path(&path, true)?.metadata().map_err(status)?;
         Ok(Attrs {
             id,
@@ -939,7 +970,7 @@ impl russh_sftp::server::Handler for Filesystem {
         })
     }
 
-    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
         let meta = self
             .local_path(&path, false)?
             .symlink_metadata()
@@ -962,7 +993,7 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn setstat(
         &mut self,
         id: u32,
-        path: String,
+        path: SftpString,
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         let path = self.local_path(&path, false)?;
@@ -997,7 +1028,7 @@ impl russh_sftp::server::Handler for Filesystem {
         Ok(success(id))
     }
 
-    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, StatusCode> {
         let directory = fs::read_dir(self.local_path(&path, true)?).map_err(status)?;
         Ok(self.handle(id, DiskHandle::Directory(directory)))
     }
@@ -1011,7 +1042,7 @@ impl russh_sftp::server::Handler for Filesystem {
             let child = child.map_err(status)?;
             let meta = child.path().symlink_metadata().map_err(status)?;
             files.push(File::new(
-                child.file_name().to_string_lossy(),
+                wire_path(Path::new(&child.file_name()))?,
                 (&meta).into(),
             ));
         }
@@ -1024,7 +1055,7 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn mkdir(
         &mut self,
         id: u32,
-        path: String,
+        path: SftpString,
         _attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         let mut builder = fs::DirBuilder::new();
@@ -1039,17 +1070,22 @@ impl russh_sftp::server::Handler for Filesystem {
         Ok(success(id))
     }
 
-    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
         fs::remove_dir(self.local_path(&path, false)?).map_err(status)?;
         Ok(success(id))
     }
 
-    async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+    async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
         fs::remove_file(self.local_path(&path, false)?).map_err(status)?;
         Ok(success(id))
     }
 
-    async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
+    async fn rename(
+        &mut self,
+        id: u32,
+        old: SftpString,
+        new: SftpString,
+    ) -> Result<Status, StatusCode> {
         let new = self.local_path(&new, false)?;
         if new.symlink_metadata().is_ok() {
             return Err(StatusCode::Failure);
@@ -1062,33 +1098,43 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn symlink(
         &mut self,
         id: u32,
-        first: String,
-        second: String,
+        first: SftpString,
+        second: SftpString,
     ) -> Result<Status, StatusCode> {
         let (link, target) = if matches!(self.behavior, Behavior::OpenSshSymlinkOrder) {
             (second, first)
         } else {
             (first, second)
         };
-        let target = if target.starts_with('/') {
-            self.root.join(target.trim_start_matches('/'))
+        let target = if target.starts_with(b"/") {
+            // Keep the literal target, including any repeated separators.
+            let mut local = self.root.as_os_str().to_owned();
+            local.push(native_path(target.as_bytes())?);
+            PathBuf::from(local)
         } else {
-            PathBuf::from(target)
+            PathBuf::from(&target)
         };
         std::os::unix::fs::symlink(target, self.local_path(&link, false)?).map_err(status)?;
         Ok(success(id))
     }
 
     #[cfg(unix)]
-    async fn readlink(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+    async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
         let target = fs::read_link(self.local_path(&path, false)?).map_err(status)?;
         let target = if target.is_absolute() {
-            let relative = target
-                .strip_prefix(&self.root)
-                .map_err(|_| StatusCode::PermissionDenied)?;
-            format!("/{}", relative.display())
+            use std::os::unix::ffi::OsStrExt;
+            let suffix = target
+                .as_os_str()
+                .as_bytes()
+                .strip_prefix(self.root.as_os_str().as_bytes())
+                .ok_or(StatusCode::PermissionDenied)?;
+            match suffix {
+                b"" => SftpString::from("/"),
+                [b'/', ..] => SftpString::from(suffix),
+                _ => return Err(StatusCode::PermissionDenied),
+            }
         } else {
-            target.to_string_lossy().into_owned()
+            SftpString::from(target)
         };
         Ok(Name {
             id,
@@ -1099,7 +1145,7 @@ impl russh_sftp::server::Handler for Filesystem {
     async fn open(
         &mut self,
         id: u32,
-        path: String,
+        path: SftpString,
         flags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, StatusCode> {
