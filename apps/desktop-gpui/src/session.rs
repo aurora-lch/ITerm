@@ -1,6 +1,9 @@
 //! UI-owned, bounded bridge to the application-owned Tokio runtime.
 
+mod input;
 mod local;
+
+use input::CommandQueue;
 
 use std::sync::Arc;
 
@@ -11,6 +14,7 @@ use iterm_core::{
         ConnectionHandler, ConnectionId, HostKeyDecision, HostKeyPrompt, InteractionFuture,
         SshConnection, SshErrorKind, TerminalEvent, TerminalOptions, TerminalSize,
     },
+    terminal_input::MAX_USER_INPUT_BYTES,
 };
 use tokio::{runtime::Handle, task::JoinHandle};
 
@@ -23,10 +27,7 @@ pub enum TerminalTarget {
     Ssh(SessionManager, ConnectRequest),
 }
 
-pub enum Command {
-    Write(Vec<u8>),
-    Resize(TerminalSize),
-}
+pub use iterm_core::terminal_input::TerminalInput as Command;
 
 #[derive(Clone)]
 pub struct HostKeyConfirmation {
@@ -88,7 +89,7 @@ impl InputError {
 }
 
 pub struct Session {
-    commands: Sender<Command>,
+    commands: Arc<CommandQueue>,
     pub events: Receiver<SessionEvent>,
     pub redraws: Receiver<()>,
     task: JoinHandle<()>,
@@ -122,19 +123,19 @@ impl Session {
         size: TerminalSize,
         model: SharedTerminal,
     ) -> Self {
-        let (commands, command_rx) = async_channel::bounded(128);
+        let commands = Arc::new(CommandQueue::default());
         let (event_tx, events) = async_channel::bounded(64);
         let (redraw_tx, redraws) = async_channel::bounded(1);
         let output = TerminalOutput::new(model, redraw_tx);
-        let reply_tx = commands.clone();
+        let input = commands.clone();
         let task = runtime.spawn(async move {
-            let queues = (command_rx, reply_tx);
             let result = match target {
-                TerminalTarget::Local => local::run(size, queues, &event_tx, output).await,
+                TerminalTarget::Local => local::run(size, input.clone(), &event_tx, output).await,
                 TerminalTarget::Ssh(manager, request) => {
-                    run(&manager, request, size, queues, &event_tx, output).await
+                    run(&manager, request, size, input.clone(), &event_tx, output).await
                 }
             };
+            input.close();
             if let Err(error) = result {
                 let _ = event_tx.send(SessionEvent::Failed(error)).await;
             }
@@ -149,7 +150,7 @@ impl Session {
     }
 
     pub fn send(&self, command: Command) -> Result<(), InputError> {
-        if matches!(&command, Command::Write(bytes) if bytes.len() > 1024 * 1024) {
+        if matches!(&command, Command::Write(bytes) if bytes.len() > MAX_USER_INPUT_BYTES) {
             return Err(InputError::TooLarge);
         }
         self.commands
@@ -294,7 +295,7 @@ async fn run(
     manager: &SessionManager,
     request: ConnectRequest,
     size: TerminalSize,
-    (commands, replies): (Receiver<Command>, Sender<Command>),
+    commands: Arc<CommandQueue>,
     events: &Sender<SessionEvent>,
     output: TerminalOutput,
 ) -> Result<(), String> {
@@ -314,22 +315,21 @@ async fn run(
         .send(SessionEvent::Ready(Some(shell)))
         .await
         .map_err(|_| tr("session-window-closed"))?;
-    pump(terminal, commands, replies, events, output).await
+    pump(terminal, commands, events, output).await
 }
 
 async fn pump(
     terminal: iterm_core::ssh::TerminalSession,
-    commands: Receiver<Command>,
-    replies: Sender<Command>,
+    commands: Arc<CommandQueue>,
     events: &Sender<SessionEvent>,
     output: TerminalOutput,
 ) -> Result<(), String> {
     let writer = terminal.writer();
     // Drain output while writes wait for SSH flow control, so neither side can
     // deadlock the other. Only this writer loop submits input and resize.
-    let read = pump_output(TerminalReader::Ssh(terminal), &replies, events, output);
+    let read = pump_output(TerminalReader::Ssh(terminal), &commands, events, output);
     let write = async {
-        while let Ok(command) = commands.recv().await {
+        while let Some(command) = commands.recv().await {
             match command {
                 Command::Write(bytes) => writer.write(&bytes).await,
                 Command::Resize(size) => writer.resize(size).await,
@@ -374,7 +374,7 @@ impl TerminalReader {
 
 async fn pump_output(
     mut reader: TerminalReader,
-    replies: &Sender<Command>,
+    replies: &CommandQueue,
     events: &Sender<SessionEvent>,
     mut output: TerminalOutput,
 ) -> Result<(), String> {
@@ -437,7 +437,7 @@ async fn pump_output(
     result
 }
 
-async fn queue_replies(commands: &Sender<Command>, mut replies: Vec<Vec<u8>>) {
+async fn queue_replies(commands: &CommandQueue, mut replies: Vec<Vec<u8>>) {
     if replies.is_empty() {
         return;
     }
@@ -469,7 +469,6 @@ pub(crate) mod tests {
 
     struct EchoServer {
         observed: mpsc::UnboundedSender<Vec<u8>>,
-        channel: Option<Channel<Msg>>,
     }
 
     impl server::Handler for EchoServer {
@@ -485,12 +484,14 @@ pub(crate) mod tests {
 
         async fn channel_open_session(
             &mut self,
-            channel: Channel<Msg>,
+            mut channel: Channel<Msg>,
             reply: server::ChannelOpenHandle,
             _: &mut server::Session,
         ) -> Result<(), Self::Error> {
-            self.channel = Some(channel);
             reply.accept().await;
+            // russh also delivers each request to this channel's bounded inbox.
+            // Drain it while this handler records requests and produces echoes.
+            tokio::spawn(async move { while channel.wait().await.is_some() {} });
             Ok(())
         }
 
@@ -611,16 +612,7 @@ pub(crate) mod tests {
                 auth_rejection_time: Duration::ZERO,
                 ..Default::default()
             });
-            if let Ok(server) = server::run_stream(
-                config,
-                stream,
-                EchoServer {
-                    observed,
-                    channel: None,
-                },
-            )
-            .await
-            {
+            if let Ok(server) = server::run_stream(config, stream, EchoServer { observed }).await {
                 let _ = server.await;
             }
         });
@@ -816,8 +808,62 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn full_input_queue_keeps_the_shell_and_delivers_the_final_resize() {
+        let (session, mut observed, server) = start().await;
+        timeout(DEADLINE, async {
+            assert!(matches!(
+                session.events.recv().await.unwrap(),
+                SessionEvent::Ready(_)
+            ));
+            // The current-thread runtime cannot drain the writer until the next await.
+            let mut expected = Vec::new();
+            for n in 0..128 {
+                let byte = b'a' + n % 26;
+                expected.push(byte);
+                session.send(Command::Write(vec![byte])).unwrap();
+            }
+            assert_eq!(
+                session.send(Command::Write(vec![b'!'])),
+                Err(InputError::Full)
+            );
+            for columns in 81..=200 {
+                session
+                    .send(Command::Resize(TerminalSize {
+                        columns,
+                        ..TerminalSize::default()
+                    }))
+                    .unwrap();
+            }
+            let mut actual = Vec::new();
+            let mut resize_count = 0;
+            loop {
+                let packet = observed.recv().await.unwrap();
+                if packet.starts_with(b"resize:") {
+                    assert_eq!(actual, expected);
+                    resize_count += 1;
+                    if packet == b"resize:200x24" {
+                        break;
+                    }
+                } else {
+                    actual.extend(packet);
+                }
+            }
+            assert_eq!(resize_count, 1);
+            session
+                .send(Command::Write(b"still here".to_vec()))
+                .unwrap();
+            assert_eq!(observed.recv().await.unwrap(), b"still here");
+            drop(session);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn reply_backpressure_preserves_input_order() {
-        let (commands, input) = async_channel::bounded(1);
+        let commands = CommandQueue::with_capacity(1);
+        let input = &commands;
         commands
             .send(Command::Write(b"keyboard".to_vec()))
             .await
@@ -930,7 +976,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let mut state = terminal.subscribe();
-        let (commands, input) = async_channel::bounded(4);
+        let commands = Arc::new(CommandQueue::with_capacity(4));
+        let input = commands.clone();
         let (output, events) = async_channel::bounded(64);
         let model = crate::terminal_output::new_terminal(terminal_alacritty::TerminalSize {
             columns: 80,
@@ -938,16 +985,16 @@ pub(crate) mod tests {
         });
         let inspect = model.clone();
         let (redraws, _) = async_channel::bounded(1);
-        let replies = commands.clone();
         let pump = tokio::spawn(async move {
-            pump(
+            let result = pump(
                 terminal,
-                input,
-                replies,
+                input.clone(),
                 &output,
                 TerminalOutput::new(model, redraws),
             )
-            .await
+            .await;
+            input.close();
+            result
         });
         timeout(DEADLINE, async {
             commands

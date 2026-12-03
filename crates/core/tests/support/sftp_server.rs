@@ -47,6 +47,7 @@ pub enum Behavior {
     RejectUnalignedRepairWrite,
     RejectClose,
     MissingFileSize,
+    EarlyReadEof,
     AppendOnlyWrites,
     SilentRead,
     SlowRead,
@@ -406,10 +407,7 @@ impl server::Handler for SshHandler {
                     if let Some(root) = self.root.clone() {
                         let handler = Filesystem {
                             root,
-                            openssh_symlink_order: matches!(
-                                self.behavior,
-                                Behavior::OpenSshSymlinkOrder
-                            ),
+                            behavior: self.behavior,
                             handles: BTreeMap::new(),
                         };
                         self.tasks
@@ -863,7 +861,7 @@ impl russh_sftp::server::Handler for Protocol {
 // directory. The OS supplies directory, file, and symlink semantics.
 struct Filesystem {
     root: PathBuf,
-    openssh_symlink_order: bool,
+    behavior: Behavior,
     handles: BTreeMap<SftpHandle, DiskHandle>,
 }
 
@@ -977,10 +975,11 @@ impl russh_sftp::server::Handler for Filesystem {
             .local_path(&path, false)?
             .symlink_metadata()
             .map_err(status)?;
-        Ok(Attrs {
-            id,
-            attrs: (&meta).into(),
-        })
+        let mut attrs = FileAttributes::from(&meta);
+        if matches!(self.behavior, Behavior::MissingFileSize) {
+            attrs.size = None;
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusCode> {
@@ -1102,7 +1101,7 @@ impl russh_sftp::server::Handler for Filesystem {
         first: SftpString,
         second: SftpString,
     ) -> Result<Status, StatusCode> {
-        let (link, target) = if self.openssh_symlink_order {
+        let (link, target) = if matches!(self.behavior, Behavior::OpenSshSymlinkOrder) {
             (second, first)
         } else {
             (first, second)
@@ -1169,6 +1168,9 @@ impl russh_sftp::server::Handler for Filesystem {
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
+        if matches!(self.behavior, Behavior::EarlyReadEof) && offset > 0 {
+            return Err(StatusCode::Eof);
+        }
         let file = self.file(&handle)?;
         file.seek(SeekFrom::Start(offset)).map_err(status)?;
         let mut data = vec![0; len.min(64 * 1024) as usize];

@@ -75,8 +75,8 @@ error-host-key = Host key verification failed.
 error-host-key-help = Verify the fingerprint with the server administrator.
 session-window-closed = Window closed.
 session-lifecycle-overflow = Terminal lifecycle queue exceeded; session closed.
-session-input-full = Input could not be queued. The session was closed; reconnect to continue.
-session-input-too-large = Input exceeds the 1 MiB limit. The session was closed.
+session-input-full = The input queue is full. Try sending this input again.
+session-input-too-large = Input exceeds the 1 MiB limit. Send it in smaller parts.
 
 ## Saved connection picker
 

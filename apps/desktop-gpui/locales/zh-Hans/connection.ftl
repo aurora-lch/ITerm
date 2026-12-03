@@ -75,8 +75,8 @@ error-host-key = 主机密钥验证失败。
 error-host-key-help = 请与服务器管理员核对指纹。
 session-window-closed = 窗口已关闭。
 session-lifecycle-overflow = 终端状态事件队列已满，会话已关闭。
-session-input-full = 无法将输入加入队列，会话已关闭。请重新连接以继续。
-session-input-too-large = 输入超过 1 MiB 限制，会话已关闭。
+session-input-full = 输入队列已满，请稍后重新发送这次输入。
+session-input-too-large = 输入超过 1 MiB 限制，请分段发送。
 
 ## Saved connection picker
 
