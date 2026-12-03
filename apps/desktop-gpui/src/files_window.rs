@@ -35,6 +35,7 @@ use gpui_kit::{
     uniform_list,
 };
 use iterm_core::ssh::ConnectionState;
+use iterm_files::display_remote_path;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::{
@@ -67,6 +68,7 @@ pub struct FilesWindow {
     backend: FilesBackend,
     directory: Option<String>,
     path_input: Entity<InputState>,
+    path_edited: bool,
     _path_subscription: Subscription,
     entries: Vec<RemoteEntry>,
     // Position in the displayed list, including the parent row. Reconciled by path on refresh.
@@ -92,14 +94,23 @@ impl FilesWindow {
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("files-path")));
         let path_subscription =
             cx.subscribe_in(&path_input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.path_edited = true;
+                }
                 if matches!(event, InputEvent::PressEnter { .. }) && this.ready() {
                     let value = input.read(cx).value();
                     if value.is_empty() {
-                        let path = this.directory.clone().unwrap_or_default();
+                        let path =
+                            display_remote_path(this.directory.as_deref().unwrap_or_default());
+                        this.path_edited = false;
                         input.update(cx, |field, cx| field.set_value(path, window, cx));
                         return;
                     }
+                    if value.contains('\0') {
+                        return;
+                    }
                     let path = match &this.directory {
+                        Some(base) if !this.path_edited => base.clone(),
                         Some(base) if !value.starts_with('/') => {
                             format!("{}/{value}", base.trim_end_matches('/'))
                         }
@@ -139,6 +150,7 @@ impl FilesWindow {
             backend,
             directory: None,
             path_input,
+            path_edited: false,
             _path_subscription: path_subscription,
             entries: Vec::new(),
             selected_row: None,
@@ -344,7 +356,8 @@ impl FilesWindow {
                         };
                     }
                 }
-                let path = this.directory.clone().unwrap_or_default();
+                let path = display_remote_path(this.directory.as_deref().unwrap_or_default());
+                this.path_edited = false;
                 this.path_input
                     .update(cx, |field, cx| field.set_value(path, window, cx));
                 this.dispatch_uploads(window, cx);
@@ -1298,6 +1311,44 @@ mod tests {
         click(handle, "files-up", cx);
         wait_for_directory("/", &view, &runtime, cx);
         assert_eq!(path_text(cx), "/");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn duplicate_directory_labels_keep_selection_and_typed_paths_distinct(cx: &mut TestAppContext) {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let plain = "/notes-⟨ff⟩";
+        let legacy = iterm_files::remote_path_id(b"/notes-\xff").unwrap();
+        std::fs::create_dir(disk.path().join(OsStr::from_bytes(b"notes-\xff"))).unwrap();
+        std::fs::create_dir(disk.path().join("notes-⟨ff⟩")).unwrap();
+        let server = runtime.block_on(TestServer::start_filesystem(disk.path()));
+        let (_server, _session, handle, view) = open_server(server, &runtime, cx);
+
+        double_click(handle, legacy.clone(), cx);
+        wait_for_directory(&legacy, &view, &runtime, cx);
+        assert_eq!(
+            cx.update(|cx| view.read(cx).path_input.read(cx).value().to_string()),
+            plain
+        );
+        handle
+            .update(cx, |_, window, cx| {
+                window.click("files-path", cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        wait_for_directory(&legacy, &view, &runtime, cx);
+        handle
+            .update(cx, |_, window, cx| {
+                window.click("files-path", cx);
+                window.press("secondary-a", cx);
+                window.input(plain, cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+        wait_for_directory(plain, &view, &runtime, cx);
     }
 
     #[gpui_kit::test]

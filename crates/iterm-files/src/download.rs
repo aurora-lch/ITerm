@@ -11,8 +11,8 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    FilesBackend, PendingDownload, PendingUpload, RemoteEntry, download_journal::DownloadLease,
-    operation_error, operations,
+    FilesBackend, PendingDownload, PendingUpload, RemoteEntry, display_remote_path,
+    download_journal::DownloadLease, operation_error, operations, remote_path_bytes,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -61,8 +61,9 @@ impl FilesBackend {
         entry: RemoteEntry,
         directory: String,
     ) -> Result<PendingUpload, String> {
-        Self::validate_name(&directory, &entry.name)?;
-        operations::entry_parent(&entry)?;
+        let (_, name) = operations::entry_parts(&entry)?;
+        operations::mutation_path(&directory, name)?;
+        let name = name.to_owned();
         self.while_connected(async {
             let mut temporary = source
                 .while_connected(async {
@@ -78,13 +79,16 @@ impl FilesBackend {
                         .into_parts();
                     let bytes = sftp::download_to_file(
                         &channel,
-                        entry.path.as_str(),
+                        remote_path_bytes(&entry.path)?,
                         tokio::fs::File::from_std(file),
                     )
                     .await
                     .map_err(|e| operation_error("files-download-failed", e))?;
                     if attributes.size.is_some_and(|expected| expected != bytes) {
-                        return Err(tr_args("files-fs-path-changed", &[("path", &entry.path)]));
+                        return Err(tr_args(
+                            "files-fs-path-changed",
+                            &[("path", &display_remote_path(&entry.path))],
+                        ));
                     }
                     Ok(path)
                 })
@@ -93,11 +97,8 @@ impl FilesBackend {
             // Transfer ownership from the download guard to a durable upload record.
             // A cancelled partial download drops the guard and never starts an upload.
             tokio::task::spawn_blocking(move || {
-                let lease = backend.reserve_upload(
-                    temporary.to_path_buf(),
-                    &directory,
-                    Some(&entry.name),
-                )?;
+                let lease =
+                    backend.reserve_upload(temporary.to_path_buf(), &directory, Some(&name))?;
                 temporary.disable_cleanup(true);
                 Ok(lease.record.pending())
             })
@@ -170,7 +171,7 @@ impl FilesBackend {
             .while_connected(async {
                 sftp::download_resumable(
                     &channel,
-                    &remote,
+                    remote_path_bytes(&remote)?,
                     file,
                     start,
                     paused,
@@ -215,7 +216,7 @@ impl FilesBackend {
         remote: String,
         directory: PathBuf,
     ) -> Result<(u64, PathBuf), String> {
-        let name = remote.rsplit('/').next().unwrap_or_default().to_owned();
+        let name = display_remote_path(remote.rsplit('/').next().unwrap_or_default());
         let (_control, paused) = watch::channel(false);
         self.download_with_progress(remote, name, directory, |_, _| {}, paused)
             .await

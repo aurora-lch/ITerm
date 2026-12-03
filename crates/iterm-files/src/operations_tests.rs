@@ -362,3 +362,168 @@ async fn copying_preserves_private_and_executable_permissions() {
     .await
     .unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn selected_legacy_paths_and_their_literal_labels_address_distinct_entries() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    timeout(DEADLINE, async {
+        let disk = tempfile::tempdir().unwrap();
+        let root = disk.path();
+        let folder_name = OsStr::from_bytes(b"album-\xfe");
+        let file_name = OsStr::from_bytes(b"cover-\xff.jpg");
+        let folder = root.join(folder_name);
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(root.join("album-⟨fe⟩")).unwrap();
+        fs::create_dir(root.join("copy")).unwrap();
+        fs::write(folder.join(file_name), b"legacy").unwrap();
+        fs::write(folder.join("cover-⟨ff⟩.jpg"), b"literal").unwrap();
+        let server = TestServer::start_filesystem(root).await;
+        let (_session, files) = start(&server).await;
+
+        let legacy_folder = files
+            .list("/".into())
+            .await
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|e| e.name == "album-⟨fe⟩" && e.path != "/album-⟨fe⟩")
+            .unwrap();
+        let (dir, entries) = files.list(legacy_folder.path.clone()).await.unwrap();
+        assert_eq!(dir, legacy_folder.path);
+        assert!(files.list("/album-⟨fe⟩".into()).await.unwrap().1.is_empty());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, entries[1].name);
+        assert_ne!(entries[0].path, entries[1].path);
+        let legacy = entries
+            .into_iter()
+            .find(|e| {
+                super::remote_path_bytes(&e.path)
+                    .unwrap()
+                    .ends_with(file_name.as_bytes())
+            })
+            .unwrap();
+
+        std::os::unix::fs::symlink(file_name, folder.join("current")).unwrap();
+        files
+            .paste_entry(legacy_folder, "/copy".into(), false)
+            .await
+            .unwrap();
+        let copy = root.join("copy").join(folder_name);
+        assert_eq!(
+            fs::read_link(copy.join("current")).unwrap(),
+            Path::new(file_name)
+        );
+        assert_eq!(fs::read(copy.join(file_name)).unwrap(), b"legacy");
+        assert_eq!(fs::read(copy.join("cover-⟨ff⟩.jpg")).unwrap(), b"literal");
+        files
+            .rename_entry(legacy, "renamed ⟨ff⟩.jpg".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(folder.join("renamed ⟨ff⟩.jpg")).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(fs::read(folder.join("cover-⟨ff⟩.jpg")).unwrap(), b"literal");
+        files
+            .delete_entry(entry(&files, "/copy", "album-⟨fe⟩").await)
+            .await
+            .unwrap();
+        assert!(!root.join("copy").join(folder_name).exists());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn legacy_download_and_relay_recover_the_original_remote_bytes_from_the_journal() {
+    use super::DownloadAttempt;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use tokio::sync::{oneshot, watch};
+    use uuid::Uuid;
+
+    timeout(DEADLINE, async {
+        let remote = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let name = OsStr::from_bytes(b"sheet-\xe9.csv");
+        fs::write(remote.path().join(name), b"legacy data").unwrap();
+        let target_name = OsStr::from_bytes(b"archive-\xff");
+        fs::create_dir(remote.path().join(target_name)).unwrap();
+        let server = TestServer::start_filesystem(remote.path()).await;
+        let (session, files) = start(&server).await;
+        let files = files.with_journal_root(local.path());
+        let selected = entry(&files, "/", "sheet-⟨e9⟩.csv").await;
+        let target = entry(&files, "/", "archive-⟨ff⟩").await;
+        let download_id = Uuid::new_v4();
+        let (_pause, paused) = watch::channel(true);
+        let downloads = local.path().join("saved");
+
+        assert!(
+            files
+                .run_download(
+                    DownloadAttempt::New(download_id),
+                    selected.path.clone(),
+                    selected.name.clone(),
+                    downloads.clone(),
+                    |_, _| {},
+                    paused,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let staged = files
+            .stage_remote_file(&files, selected.clone(), target.path.clone())
+            .await
+            .unwrap();
+        drop(files);
+        drop(session);
+
+        let (_session, reconnected) = start(&server).await;
+        let files = reconnected.with_journal_root(local.path());
+        let job = files.pending_downloads().await.unwrap().pop().unwrap();
+        assert_eq!(job.remote, selected.path);
+        let (_pause, paused) = watch::channel(false);
+        let (_, saved) = files
+            .run_download(
+                DownloadAttempt::Resume {
+                    id: download_id,
+                    strict: false,
+                },
+                job.remote,
+                job.name,
+                job.directory,
+                |_, _| {},
+                paused,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, downloads.join("sheet-⟨e9⟩.csv"));
+        assert_eq!(fs::read(saved).unwrap(), b"legacy data");
+
+        let upload = files.pending_uploads().await.unwrap().pop().unwrap();
+        assert_eq!(upload.id, staged.id);
+        assert_eq!(upload.directory, target.path);
+        let (_control, command) = oneshot::channel();
+        files
+            .upload_task(
+                upload.local,
+                upload.directory,
+                upload.relay_name,
+                |_, _| {},
+                command,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(remote.path().join(target_name).join(name)).unwrap(),
+            b"legacy data"
+        );
+    })
+    .await
+    .unwrap();
+}

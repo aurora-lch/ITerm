@@ -39,7 +39,7 @@ impl Transfer {
             Self::Upload {
                 relay_name: Some(name),
                 ..
-            } => name.clone(),
+            } => iterm_files::display_remote_path(name),
             Self::Upload { local, .. } => local
                 .file_name()
                 .unwrap_or_default()
