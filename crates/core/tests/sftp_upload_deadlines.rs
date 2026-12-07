@@ -1,7 +1,7 @@
 #[path = "support/sftp_server.rs"]
 mod support;
 
-use iterm_core::sftp::{SftpOptions, protocol::OpenFlags, upload_resumable};
+use iterm_core::sftp::{SftpOptions, protocol::OpenFlags};
 use std::{fs, io::ErrorKind, time::Duration};
 use support::{Behavior, TestServer};
 use tokio::io::AsyncWriteExt;
@@ -17,21 +17,16 @@ fn short_deadline() -> SftpOptions {
 async fn queued_write_replies_can_span_multiple_request_deadlines() {
     let server = TestServer::start(Behavior::SlowWrite).await;
     let ssh = server.connect().await;
-    let session = ssh.open_sftp_with_options(short_deadline()).await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
     fs::write(source.path(), &data).unwrap();
 
-    upload_resumable(
-        &session,
-        source.path(),
-        "/.partial",
-        "/final",
-        false,
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
+    ssh.open_upload_with_options(short_deadline())
+        .await
+        .unwrap()
+        .upload_resumable(source.path(), "/.partial", "/final", false, |_, _| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(server.files.lock().unwrap()["/final"], data);
 }
 
@@ -60,7 +55,6 @@ async fn a_lost_write_acknowledgement_times_out_while_later_replies_arrive() {
 async fn resume_verification_does_not_queue_extra_reads_ahead_of_lstat() {
     let server = TestServer::start(Behavior::SlowRead).await;
     let ssh = server.connect().await;
-    let session = ssh.open_sftp_with_options(short_deadline()).await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let data: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
     fs::write(source.path(), &data).unwrap();
@@ -70,16 +64,12 @@ async fn resume_verification_does_not_queue_extra_reads_ahead_of_lstat() {
         .unwrap()
         .insert("/.partial".into(), data[..256 * 1024].to_vec());
 
-    upload_resumable(
-        &session,
-        source.path(),
-        "/.partial",
-        "/final",
-        true,
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
+    ssh.open_upload_with_options(short_deadline())
+        .await
+        .unwrap()
+        .upload_resumable(source.path(), "/.partial", "/final", true, |_, _| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(server.files.lock().unwrap()["/final"], data);
 }
 
@@ -87,7 +77,6 @@ async fn resume_verification_does_not_queue_extra_reads_ahead_of_lstat() {
 async fn upload_resume_verifies_short_read_replies_before_appending() {
     let server = TestServer::start(Behavior::StallLastPrefetchedRead).await;
     let ssh = server.connect().await;
-    let session = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let data = b"abcdefghij";
     fs::write(source.path(), data).unwrap();
@@ -97,19 +86,15 @@ async fn upload_resume_verifies_short_read_replies_before_appending() {
         .unwrap()
         .insert("/.partial".into(), data[..7].to_vec());
     let mut reports = Vec::new();
-    upload_resumable(
-        &session,
-        source.path(),
-        "/.partial",
-        "/final",
-        true,
-        |done, _| {
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(source.path(), "/.partial", "/final", true, |done, _| {
             reports.push(done);
             Ok(())
-        },
-    )
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
     assert_eq!(reports, [7, 10]);
     assert_eq!(server.files.lock().unwrap()["/final"], data);
 }
@@ -118,23 +103,18 @@ async fn upload_resume_verifies_short_read_replies_before_appending() {
 async fn missing_window_reply_never_counts_later_writes_or_publishes() {
     let server = TestServer::start(Behavior::LostWindowWriteReply).await;
     let ssh = server.connect().await;
-    let session = ssh.open_sftp_with_options(short_deadline()).await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     fs::write(source.path(), vec![42; 256 * 1024]).unwrap();
     let mut confirmed = 0;
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        upload_resumable(
-            &session,
-            source.path(),
-            "/.partial",
-            "/final",
-            false,
-            |done, _| {
+        ssh.open_upload_with_options(short_deadline())
+            .await
+            .unwrap()
+            .upload_resumable(source.path(), "/.partial", "/final", false, |done, _| {
                 confirmed = done;
                 Ok(())
-            },
-        ),
+            }),
     )
     .await
     .unwrap();
@@ -151,32 +131,27 @@ async fn missing_window_reply_never_counts_later_writes_or_publishes() {
 }
 
 #[tokio::test]
-async fn closing_the_filesystem_session_cancels_its_resumable_upload() {
+async fn cancelling_an_upload_retires_its_channel_and_never_publishes() {
     let server = TestServer::start(Behavior::DelayedFileOpen).await;
     let ssh = server.connect().await;
-    let session = ssh.open_sftp().await.unwrap();
+    let session = ssh.open_upload().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     fs::write(source.path(), b"data").unwrap();
-    let upload = upload_resumable(
-        &session,
-        source.path(),
-        "/.partial",
-        "/final",
-        false,
-        |_, _| Ok(()),
-    );
-    tokio::pin!(upload);
+    let mut upload =
+        Box::pin(
+            session.upload_resumable(source.path(), "/.partial", "/final", false, |_, _| Ok(())),
+        );
     tokio::select! {
         result = &mut upload => panic!("upload returned before OPEN reply: {result:?}"),
         () = server.file_open_started.notified() => {}
     }
-    session.close().await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(2), upload)
-            .await
-            .unwrap()
-            .is_err()
-    );
+    // Dropping the transfer future is the only way to cancel it: the session
+    // moved into it, so no other handle can keep the channel alive.
+    drop(upload);
     server.allow_file_open.notify_one();
+    // The SSH connection itself stays usable for a fresh upload channel.
+    // (Avoid OPEN here: this server holds every OPEN until notified.)
+    let fresh = ssh.open_upload().await.unwrap();
+    fresh.canonicalize(b"/").await.unwrap();
     assert!(!server.files.lock().unwrap().contains_key("/final"));
 }

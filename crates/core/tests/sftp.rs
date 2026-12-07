@@ -226,9 +226,14 @@ async fn download_prefetches_sixteen_reads_and_times_out_on_a_missing_reply() {
         .unwrap()
         .insert("/pipeline".into(), payload.clone());
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     // Exercise the default 16-request window with a short missing-reply timeout.
-    channel.set_timeout(1);
+    let channel = ssh
+        .open_sftp_with_options(SftpOptions {
+            request_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let mut file = channel.open("/pipeline").await.unwrap();
     let mut prefix = [0; 2];
     file.read_exact(&mut prefix).await.unwrap();
@@ -261,6 +266,9 @@ async fn slow_large_download_keeps_making_progress_across_request_deadlines() {
     let channel = ssh
         .open_sftp_with_options(SftpOptions {
             request_timeout_secs: 1,
+            // The fixture answers one READ per 125 ms in order; keep the
+            // read-ahead's queueing delay inside the 1 s request deadline.
+            max_concurrent_reads: 4,
             ..Default::default()
         })
         .await

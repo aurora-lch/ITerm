@@ -1,7 +1,7 @@
 #[path = "support/sftp_server.rs"]
 mod support;
 
-use iterm_core::sftp::{UploadStart, upload_resumable, verify_and_remove_partial_from_checkpoint};
+use iterm_core::sftp::UploadStart;
 use std::fs;
 use support::{Behavior, TestServer};
 
@@ -9,26 +9,21 @@ use support::{Behavior, TestServer};
 async fn a_rejected_write_followed_by_successful_writes_can_be_retried_or_discarded() {
     let server = TestServer::start(Behavior::RejectOnePipelinedWrite).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let mut payload: Vec<_> = (0..3 * 1024 * 1024).map(|n| (1 + n % 251) as u8).collect();
     // A missing write can include bytes whose expected value was already zero.
     payload[2 * 1024 * 1024..2 * 1024 * 1024 + 17].fill(0);
     fs::write(source.path(), &payload).unwrap();
     let mut acknowledged = 0;
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        false,
-        |done, _| {
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(source.path(), "/.partial", "/final", false, |done, _| {
             acknowledged = done;
             Ok(())
-        },
-    )
-    .await
-    .unwrap_err();
+        })
+        .await
+        .unwrap_err();
     let stored = server.files.lock().unwrap()["/.partial"].clone();
     assert_eq!(acknowledged, 2 * 1024 * 1024);
     assert_eq!(
@@ -40,25 +35,25 @@ async fn a_rejected_write_followed_by_successful_writes_can_be_retried_or_discar
         stored[acknowledged as usize + 8192],
         payload[acknowledged as usize + 8192]
     );
-    drop(channel);
     ssh.disconnect().await.unwrap();
 
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let mut resumed_at = None;
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(256 * 1024),
-        |done, _| {
-            resumed_at.get_or_insert(done);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(256 * 1024),
+            |done, _| {
+                resumed_at.get_or_insert(done);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(resumed_at, Some(acknowledged));
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 
@@ -67,15 +62,17 @@ async fn a_rejected_write_followed_by_successful_writes_can_be_retried_or_discar
         .lock()
         .unwrap()
         .insert("/.partial".into(), stored);
-    verify_and_remove_partial_from_checkpoint(
-        &channel,
-        source.path(),
-        "/.partial",
-        payload.len() as u64,
-        Some(acknowledged),
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .verify_and_remove_partial(
+            source.path(),
+            "/.partial",
+            payload.len() as u64,
+            Some(acknowledged),
+        )
+        .await
+        .unwrap();
     assert!(!server.files.lock().unwrap().contains_key("/.partial"));
 }
 
@@ -83,7 +80,6 @@ async fn a_rejected_write_followed_by_successful_writes_can_be_retried_or_discar
 async fn a_checkpoint_cannot_authorize_changes_outside_the_interrupted_write_group() {
     let server = TestServer::start(Behavior::Normal).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     const WINDOW: usize = 256 * 1024;
     let payload = vec![7; 3 * WINDOW];
@@ -110,25 +106,29 @@ async fn a_checkpoint_cannot_authorize_changes_outside_the_interrupted_write_gro
             .lock()
             .unwrap()
             .insert("/.partial".into(), contents.clone());
-        upload_resumable(
-            &channel,
-            source.path(),
-            "/.partial",
-            "/final",
-            UploadStart::FromCheckpoint(checkpoint),
-            |_, _| panic!("adopted a different partial"),
-        )
-        .await
-        .unwrap_err();
-        verify_and_remove_partial_from_checkpoint(
-            &channel,
-            source.path(),
-            "/.partial",
-            payload.len() as u64,
-            Some(checkpoint),
-        )
-        .await
-        .unwrap_err();
+        ssh.open_upload()
+            .await
+            .unwrap()
+            .upload_resumable(
+                source.path(),
+                "/.partial",
+                "/final",
+                UploadStart::FromCheckpoint(checkpoint),
+                |_, _| panic!("adopted a different partial"),
+            )
+            .await
+            .unwrap_err();
+        ssh.open_upload()
+            .await
+            .unwrap()
+            .verify_and_remove_partial(
+                source.path(),
+                "/.partial",
+                payload.len() as u64,
+                Some(checkpoint),
+            )
+            .await
+            .unwrap_err();
         assert_eq!(&server.files.lock().unwrap()["/.partial"], &contents);
         assert!(!server.files.lock().unwrap().contains_key("/final"));
     }
@@ -138,40 +138,37 @@ async fn a_checkpoint_cannot_authorize_changes_outside_the_interrupted_write_gro
 async fn a_small_server_write_limit_leaves_a_contiguous_restartable_prefix() {
     let server = TestServer::start(Behavior::RejectSmallWrite).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let payload = vec![42; 32 * 1024 + 19];
     fs::write(source.path(), &payload).unwrap();
 
     // The second of the 3000-byte packets fails on the original handle.
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        false,
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap_err();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(source.path(), "/.partial", "/final", false, |_, _| Ok(()))
+        .await
+        .unwrap_err();
     let stored = server.files.lock().unwrap()["/.partial"].clone();
     assert_eq!(stored.len(), 3000);
     assert_eq!(stored, payload[..3000]);
 
     let mut resumed_at = None;
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(0),
-        |done, _| {
-            resumed_at.get_or_insert(done);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(0),
+            |done, _| {
+                resumed_at.get_or_insert(done);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(resumed_at, Some(3000));
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 
@@ -184,25 +181,24 @@ async fn a_small_server_write_limit_leaves_a_contiguous_restartable_prefix() {
         .lock()
         .unwrap()
         .insert("/.old".into(), ambiguous.clone());
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.old",
-        "/other",
-        UploadStart::FromCheckpoint(0),
-        |_, _| panic!("adopted an ambiguous sub-block change"),
-    )
-    .await
-    .unwrap_err();
-    verify_and_remove_partial_from_checkpoint(
-        &channel,
-        source.path(),
-        "/.old",
-        payload.len() as u64,
-        Some(0),
-    )
-    .await
-    .unwrap_err();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.old",
+            "/other",
+            UploadStart::FromCheckpoint(0),
+            |_, _| panic!("adopted an ambiguous sub-block change"),
+        )
+        .await
+        .unwrap_err();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .verify_and_remove_partial(source.path(), "/.old", payload.len() as u64, Some(0))
+        .await
+        .unwrap_err();
     assert_eq!(server.files.lock().unwrap()["/.old"], ambiguous);
 }
 
@@ -210,7 +206,6 @@ async fn a_small_server_write_limit_leaves_a_contiguous_restartable_prefix() {
 async fn a_second_interruption_during_repair_survives_a_smaller_packet_limit() {
     let server = TestServer::start(Behavior::RejectSmallWrite).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let payload = vec![19; 24 * 1024];
     fs::write(source.path(), &payload).unwrap();
@@ -222,27 +217,31 @@ async fn a_second_interruption_during_repair_survives_a_smaller_packet_limit() {
         .unwrap()
         .insert("/.partial".into(), sparse);
 
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(0),
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap_err();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(0),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(server.files.lock().unwrap()["/.partial"].len(), 3000);
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(0),
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(0),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 }
 
@@ -250,7 +249,6 @@ async fn a_second_interruption_during_repair_survives_a_smaller_packet_limit() {
 async fn a_rejected_write_across_the_previous_eof_leaves_a_recoverable_whole_block() {
     let server = TestServer::start(Behavior::RejectUnalignedRepairWrite).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     // An earlier resume can start its writes at any verified offset. Here the
     // old EOF is aligned in the file but falls 3000 bytes into a replayed write.
@@ -266,35 +264,39 @@ async fn a_rejected_write_across_the_previous_eof_leaves_a_recoverable_whole_blo
         .insert("/.partial".into(), sparse);
 
     let mut checkpoint = START as u64;
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(checkpoint),
-        |done, _| {
-            checkpoint = done;
-            Ok(())
-        },
-    )
-    .await
-    .unwrap_err();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(checkpoint),
+            |done, _| {
+                checkpoint = done;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
     // The first repaired write was acknowledged before the second failed.
     assert_eq!(checkpoint, (START + 8192) as u64);
     let mut resumed_at = None;
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(checkpoint),
-        |done, _| {
-            resumed_at.get_or_insert(done);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(checkpoint),
+            |done, _| {
+                resumed_at.get_or_insert(done);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(resumed_at, Some((START + 8192) as u64));
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 }
@@ -304,7 +306,6 @@ async fn repairing_a_complete_partial_with_a_short_final_block_needs_no_truncate
     // This server supports regular writes but rejects FSETSTAT.
     let server = TestServer::start(Behavior::Normal).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     let payload = vec![31; 8192 + 3000];
     fs::write(source.path(), &payload).unwrap();
@@ -315,16 +316,18 @@ async fn repairing_a_complete_partial_with_a_short_final_block_needs_no_truncate
         .lock()
         .unwrap()
         .insert("/.partial".into(), sparse);
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(0),
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(0),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 }
 
@@ -332,7 +335,6 @@ async fn repairing_a_complete_partial_with_a_short_final_block_needs_no_truncate
 async fn a_sliding_write_window_can_leave_a_gap_across_an_old_batch_boundary() {
     let server = TestServer::start(Behavior::Normal).await;
     let ssh = server.connect().await;
-    let channel = ssh.open_sftp().await.unwrap();
     const BLOCK: usize = 8192;
     let payload = vec![37; 80 * BLOCK];
     let source = tempfile::NamedTempFile::new().unwrap();
@@ -345,19 +347,21 @@ async fn a_sliding_write_window_can_leave_a_gap_across_an_old_batch_boundary() {
         .unwrap()
         .insert("/.partial".into(), stored);
     let mut resumed = None;
-    upload_resumable(
-        &channel,
-        source.path(),
-        "/.partial",
-        "/final",
-        UploadStart::FromCheckpoint(BLOCK as u64),
-        |done, _| {
-            resumed.get_or_insert(done);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
+    ssh.open_upload()
+        .await
+        .unwrap()
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadStart::FromCheckpoint(BLOCK as u64),
+            |done, _| {
+                resumed.get_or_insert(done);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(resumed, Some((63 * BLOCK) as u64));
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 }

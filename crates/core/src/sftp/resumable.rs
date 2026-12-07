@@ -3,7 +3,7 @@ use std::{collections::VecDeque, io::SeekFrom, path::Path};
 use tokio::io::{self, AsyncReadExt, AsyncSeekExt, BufReader};
 
 use super::{
-    SftpError, SftpSession, TransferError, UploadSession, open_upload_source,
+    SftpError, TransferError, UploadSession, open_upload_source,
     protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
     transfer,
 };
@@ -30,47 +30,29 @@ impl From<bool> for UploadStart {
     }
 }
 
-/// Upload through a caller-owned partial file, publishing with standard SFTP v3
-/// RENAME after all writes and CLOSE succeed. The two names must be distinct
-/// siblings in a directory controlled by the caller. RENAME refuses an
-/// existing destination. A lost rename reply leaves publication uncertain.
-///
-/// Pass `resume = false` to create the partial exclusively. The first progress
-/// callback records ownership before any data is written. On subsequent
-/// attempts, pass [`UploadStart::FromCheckpoint`] with a saved progress count
-/// for this transfer's exclusively owned partial and unchanged source. The
-/// initial progress count of every attempt must be saved before any new writes.
-/// The helper checks the saved boundary and subsequent bytes, repairing gaps left
-/// by interrupted writes in the final window. With no checkpoint, `true`
-/// requires a matching final window. Callback errors leave the partial available
-/// for a later attempt.
-///
-/// Progress is cumulative and includes only contiguous acknowledged writes. A full byte
-/// count can precede a CLOSE or RENAME error. Only `Ok` confirms publication.
-/// Cancelling this operation retires the channel, as with [`super::upload_file`].
-pub async fn upload_resumable(
-    session: &SftpSession,
-    local_path: impl AsRef<Path>,
-    partial_path: impl AsRef<[u8]>,
-    final_path: impl AsRef<[u8]>,
-    resume: impl Into<UploadStart>,
-    progress: impl FnMut(u64, Option<u64>) -> Result<(), TransferError>,
-) -> Result<u64, TransferError> {
-    session
-        .while_open(async {
-            session
-                .upload_channel()
-                .await?
-                .upload_resumable(local_path, partial_path, final_path, resume, progress)
-                .await
-        })
-        .await
-}
-
 impl UploadSession {
-    /// Stream a resumable upload on this channel, reporting the contiguous acknowledged prefix.
+    /// Upload through a caller-owned partial file, publishing with standard SFTP v3
+    /// RENAME after all writes and CLOSE succeed. The two names must be distinct
+    /// siblings in a directory controlled by the caller. RENAME refuses an
+    /// existing destination. A lost rename reply leaves publication uncertain.
+    ///
+    /// Pass `resume = false` to create the partial exclusively. The first progress
+    /// callback records ownership before any data is written. On subsequent
+    /// attempts, pass [`UploadStart::FromCheckpoint`] with a saved progress count
+    /// for this transfer's exclusively owned partial and unchanged source. The
+    /// initial progress count of every attempt must be saved before any new writes.
+    /// The helper checks the saved boundary and subsequent bytes, repairing gaps left
+    /// by interrupted writes in the final window. With no checkpoint, `true`
+    /// requires a matching final window. Callback errors leave the partial available
+    /// for a later attempt.
+    ///
+    /// Progress is cumulative and includes only contiguous acknowledged writes. A full byte
+    /// count can precede a CLOSE or RENAME error. Only `Ok` confirms publication.
+    ///
+    /// The session is consumed: the channel closes when the transfer finishes,
+    /// fails or is cancelled. Cancellation and request timeouts end it at once.
     pub async fn upload_resumable(
-        &mut self,
+        self,
         local_path: impl AsRef<Path>,
         partial_path: impl AsRef<[u8]>,
         final_path: impl AsRef<[u8]>,
@@ -79,6 +61,7 @@ impl UploadSession {
     ) -> Result<u64, TransferError> {
         let partial_path = partial_path.as_ref();
         let final_path = final_path.as_ref();
+        let session = &self;
         transfer(&self.transport, async {
             if partial_path == final_path || parent(partial_path)? != parent(final_path)? {
                 return Err(io::Error::new(
@@ -89,13 +72,14 @@ impl UploadSession {
             }
             let (mut source, original) = open_upload_source(local_path.as_ref()).await?;
             let total = original.len();
-            ensure_absent(self, final_path).await?;
+            ensure_absent(session, final_path).await?;
             let (file, offset, partial_size) =
-                open_upload_partial(self, partial_path, &mut source, total, resume.into()).await?;
+                open_upload_partial(session, partial_path, &mut source, total, resume.into())
+                    .await?;
 
             let copied = async {
                 progress(offset, Some(total))?;
-                let write_size = self.write_size(&file).min(WRITE_BLOCK);
+                let write_size = session.write_size(&file).min(WRITE_BLOCK);
                 if write_size == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -112,18 +96,18 @@ impl UploadSession {
                     // old data and a new hole when a later packet extends the file.
                     // Both make the next retry ambiguous. Trim only after the caller
                     // has accepted the verified offset.
-                    self.client
-                        .fsetstat(
+                    session
+                        .timed(session.client.fsetstat(
                             &file,
                             FileAttributes {
                                 size: Some(offset),
                                 ..FileAttributes::empty()
                             },
-                        )
+                        ))
                         .await?;
                 }
                 write_confirmed(
-                    self,
+                    session,
                     &file,
                     &mut source,
                     offset,
@@ -132,14 +116,14 @@ impl UploadSession {
                     &mut progress,
                 )
                 .await?;
-                if self.fsync {
-                    self.client.fsync(&file).await?;
+                if session.fsync {
+                    session.timed(session.client.fsync(&file)).await?;
                 }
                 Ok::<(), TransferError>(())
             }
             .await;
             // On all errors, attempt CLOSE; preserve the original transfer failure.
-            let closed = self.client.close(file).await;
+            let closed = session.timed(session.client.close(file)).await;
             copied?;
             closed?;
             let current = source.metadata().await?;
@@ -150,10 +134,12 @@ impl UploadSession {
                 )
                 .into());
             }
-            check_size(self.symlink_metadata(partial_path).await?, total)?;
+            check_size(session.symlink_metadata(partial_path).await?, total)?;
             // Standard v3 RENAME is no-replace, including if the final name is
             // acquired after the earlier check. The POSIX extension overwrites.
-            self.client.rename(partial_path, final_path).await?;
+            session
+                .timed(session.client.rename(partial_path, final_path))
+                .await?;
             Ok(total)
         })
         .await
@@ -174,82 +160,50 @@ async fn write_confirmed(
     } else {
         session.window
     };
-    // The upstream timer starts on send. A window can spend several per-head
-    // deadlines behind earlier writes on a sequential server.
-    session
-        .client
-        .set_timeout(session.timeout.as_secs().saturating_mul(depth as u64));
-    let result = async {
-        let mut source = BufReader::with_capacity(LEGACY_WINDOW as usize, source);
-        let mut sent = offset;
-        let mut pending = VecDeque::with_capacity(depth);
-        let mut buffer = vec![0; write_size];
-        // Confirm the first block before filling the window on a new attempt.
-        let mut window = 1;
-        while sent < total || !pending.is_empty() {
-            while sent < total && pending.len() < window {
-                let count = (total - sent).min(write_size as u64) as usize;
-                source.read_exact(&mut buffer[..count]).await?;
-                let ack = session.client.write_nowait(file, sent, &buffer[..count])?;
-                sent += count as u64;
-                pending.push_back((sent, ack));
-            }
-            let (end, ack) = pending.pop_front().expect("at least one outstanding WRITE");
-            tokio::time::timeout(session.timeout, ack)
-                .await
-                .map_err(|_| SftpError::Timeout)??;
-            progress(end, Some(total))?;
-            window = depth;
+    // Each WRITE's deadline starts once it heads the acknowledgement queue. The
+    // upstream send-time timer is only a backstop sized for a full window.
+    let mut source = BufReader::with_capacity(LEGACY_WINDOW as usize, source);
+    let mut sent = offset;
+    let mut pending = VecDeque::with_capacity(depth);
+    let mut buffer = vec![0; write_size];
+    // Confirm the first block before filling the window on a new attempt.
+    let mut window = 1;
+    while sent < total || !pending.is_empty() {
+        while sent < total && pending.len() < window {
+            let count = (total - sent).min(write_size as u64) as usize;
+            source.read_exact(&mut buffer[..count]).await?;
+            let ack = session.client.write_nowait(file, sent, &buffer[..count])?;
+            sent += count as u64;
+            pending.push_back((sent, ack));
         }
-        Ok(())
+        let (end, ack) = pending.pop_front().expect("at least one outstanding WRITE");
+        tokio::time::timeout(session.timeout, ack)
+            .await
+            .map_err(|_| SftpError::Timeout)??;
+        progress(end, Some(total))?;
+        window = depth;
     }
-    .await;
-    session.client.set_timeout(session.timeout.as_secs());
-    result
-}
-
-/// Discard a caller-owned upload partial after checking it against the recorded
-/// source. The caller must verify the endpoint and source identity, hold the
-/// upload lock and supply the recorded partial path. Any missing-path or other
-/// server status is returned to the caller.
-pub async fn verify_and_remove_partial(
-    session: &SftpSession,
-    local_path: &Path,
-    partial_path: impl AsRef<[u8]>,
-    total: u64,
-) -> Result<(), TransferError> {
-    verify_and_remove_partial_from_checkpoint(session, local_path, partial_path, total, None).await
-}
-
-/// Discard an exclusively owned partial using the same checks as
-/// [`UploadStart::FromCheckpoint`]. Supply its saved byte count, or `None`
-/// to require a matching final window.
-pub async fn verify_and_remove_partial_from_checkpoint(
-    session: &SftpSession,
-    local_path: &Path,
-    partial_path: impl AsRef<[u8]>,
-    total: u64,
-    checkpoint: Option<u64>,
-) -> Result<(), TransferError> {
-    session
-        .while_open(async {
-            session
-                .upload_channel()
-                .await?
-                .verify_and_remove_partial(local_path, partial_path.as_ref(), total, checkpoint)
-                .await
-        })
-        .await
+    Ok(())
 }
 
 impl UploadSession {
+    /// Discard an exclusively owned partial after checking it against the
+    /// recorded source, using the same checks as [`UploadStart::FromCheckpoint`].
+    /// Supply its saved byte count, or `None` to require a matching final window.
+    /// The caller must verify the endpoint and source identity, hold the upload
+    /// lock and supply the recorded partial path. Any missing-path or other
+    /// server status is returned to the caller. Consumes the session like
+    /// [`Self::upload_resumable`].
     pub async fn verify_and_remove_partial(
-        &mut self,
-        local_path: &Path,
-        partial_path: &[u8],
+        self,
+        local_path: impl AsRef<Path>,
+        partial_path: impl AsRef<[u8]>,
         total: u64,
         checkpoint: Option<u64>,
     ) -> Result<(), TransferError> {
+        let local_path = local_path.as_ref();
+        let partial_path = partial_path.as_ref();
+        let session = &self;
         transfer(&self.transport, async {
             parent(partial_path)?;
             let (mut source, metadata) = open_upload_source(local_path).await?;
@@ -261,7 +215,7 @@ impl UploadSession {
                 .into());
             }
             let (file, _, size) = validated_partial(
-                self,
+                session,
                 partial_path,
                 &mut source,
                 total,
@@ -269,9 +223,9 @@ impl UploadSession {
                 OpenFlags::READ,
             )
             .await?;
-            self.client.close(file).await?;
-            check_size(self.symlink_metadata(partial_path).await?, size)?;
-            self.client.remove(partial_path).await?;
+            session.timed(session.client.close(file)).await?;
+            check_size(session.symlink_metadata(partial_path).await?, size)?;
+            session.timed(session.client.remove(partial_path)).await?;
             Ok(())
         })
         .await
@@ -288,12 +242,11 @@ async fn open_upload_partial(
     let checkpoint = match start {
         UploadStart::Create => {
             let file = session
-                .client
-                .open(
+                .timed(session.client.open(
                     path,
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                     FileAttributes::empty(),
-                )
+                ))
                 .await?
                 .handle;
             return Ok((file, 0, 0));
@@ -334,12 +287,14 @@ async fn validated_partial(
         .into());
     }
     let file = session
-        .client
-        .open(path, flags, FileAttributes::empty())
+        .timed(session.client.open(path, flags, FileAttributes::empty()))
         .await?
         .handle;
     let verified = async {
-        check_size(session.client.fstat(&file).await?.attrs, size)?;
+        check_size(
+            session.timed(session.client.fstat(&file)).await?.attrs,
+            size,
+        )?;
         let offset = verify_boundary(session, source, &file, size, checkpoint).await?;
         check_size(session.symlink_metadata(path).await?, size)?;
         if flags.contains(OpenFlags::WRITE) {
@@ -351,7 +306,7 @@ async fn validated_partial(
     match verified {
         Ok(offset) => Ok((file, offset, size)),
         Err(error) => {
-            let _ = session.client.close(file).await;
+            let _ = session.timed(session.client.close(file)).await;
             Err(error)
         }
     }

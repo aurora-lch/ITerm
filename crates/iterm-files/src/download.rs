@@ -170,7 +170,7 @@ impl FilesBackend {
         let outcome = self
             .while_connected(async {
                 sftp::download_resumable(
-                    &channel,
+                    channel,
                     remote_path_bytes(&remote)?,
                     file,
                     start,
