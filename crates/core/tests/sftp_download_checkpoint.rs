@@ -46,7 +46,7 @@ async fn fresh_ssh_resumes_after_pause_using_bounded_prefix_reads() {
         let channel = first.open_sftp().await.unwrap();
         let (pause, signal) = watch::channel(false);
         let outcome = download_resumable(
-            &channel,
+            channel,
             "/archive",
             &mut partial(&output),
             DownloadStart::Create,
@@ -82,7 +82,7 @@ async fn fresh_ssh_resumes_after_pause_using_bounded_prefix_reads() {
     // A crash can leave bytes after the last durable record.
     file.set_len(saved.completed + 1234).await.unwrap();
     let outcome = download_resumable(
-        &channel,
+        channel,
         "/archive",
         &mut file,
         DownloadStart::Resume {
@@ -166,7 +166,7 @@ async fn invalid_source_or_partial_preserves_the_uncommitted_tail() {
         let channel = ssh.open_sftp().await.unwrap();
         let (_pause, paused) = watch::channel(false);
         let result = download_resumable(
-            &channel,
+            channel,
             "/archive",
             &mut partial(&output),
             DownloadStart::Resume {
@@ -197,7 +197,7 @@ async fn pause_during_blocked_read_releases_channel_and_keeps_initial_record() {
     let mut saved = None;
     let outcome = {
         let attempt = download_resumable(
-            &channel,
+            channel,
             "/hello.bin",
             &mut file,
             DownloadStart::Create,
@@ -233,7 +233,7 @@ async fn first_positive_progress_has_a_durable_recovery_point() {
     let (_control, paused) = watch::channel(false);
     let committed = std::cell::Cell::new(0);
     let result = download_resumable(
-        &channel,
+        channel,
         "/hello.bin",
         &mut partial(&output),
         DownloadStart::Create,
@@ -271,7 +271,7 @@ async fn missing_reopened_size_cannot_hide_a_truncated_suffix() {
     fs::write(output.path(), &data[..PREFIX]).unwrap();
     let (_control, paused) = watch::channel(false);
     let result = download_resumable(
-        &channel,
+        channel,
         "/archive",
         &mut partial(&output),
         DownloadStart::Resume {
@@ -297,7 +297,7 @@ async fn complete_checkpoint_without_close_acknowledgment_is_recoverable() {
     let (_control, paused) = watch::channel(false);
     let mut saved = None;
     let result = download_resumable(
-        &channel,
+        channel,
         "/hello.bin",
         &mut partial(&output),
         DownloadStart::Create,
@@ -350,7 +350,7 @@ async fn resume_at_six_gib_plus_one_appends_the_exact_suffix() {
         ],
     };
     let result = download_resumable(
-        &channel,
+        channel,
         "/large",
         &mut partial(&output),
         DownloadStart::Resume {
@@ -395,7 +395,7 @@ async fn overlapping_fast_resume_samples_use_one_prefix_request() {
     };
     let (_control, paused) = watch::channel(false);
     let result = download_resumable(
-        &channel,
+        channel,
         "/archive",
         &mut partial(&output),
         DownloadStart::Resume {
@@ -434,7 +434,7 @@ async fn periodic_sync_follows_progress_for_bytes_already_written() {
     let visible = std::cell::Cell::new(0);
     let mut periodic = false;
     let result = download_resumable(
-        &channel,
+        channel,
         "/archive",
         &mut partial(&output),
         DownloadStart::Create,

@@ -5,16 +5,14 @@
 //! application owns the Tokio runtime. The legacy [`crate::ssh::SshSession`]
 //! wrapper still disconnects all channels when it is dropped.
 
-use std::{
-    future::Future,
-    ops::Deref,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::{future::Future, ops::Deref, path::Path, time::Duration};
 
 use russh::ChannelMsg;
-use tokio::{fs::OpenOptions, io, task::AbortHandle};
+use tokio::{
+    fs::OpenOptions,
+    io,
+    task::{AbortHandle, JoinHandle},
+};
 
 use crate::ssh::{ConnectionId, ConnectionLease, SshConnection, SshError};
 
@@ -30,10 +28,7 @@ mod upload_session;
 pub use upload_session::UploadSession;
 
 mod resumable;
-pub use resumable::{
-    UploadStart, upload_resumable, verify_and_remove_partial,
-    verify_and_remove_partial_from_checkpoint,
-};
+pub use resumable::UploadStart;
 
 pub use russh_sftp::{
     client::{error::Error as SftpError, fs},
@@ -44,9 +39,7 @@ pub use russh_sftp::{
 /// for its filesystem API. Keep this owner alive while using remote file handles.
 pub struct SftpSession {
     inner: russh_sftp::client::SftpSession,
-    setup_timeout: Duration,
-    request_timeout_secs: AtomicU64,
-    transport: AbortOnDrop,
+    transport: Transport,
 }
 
 impl Deref for SftpSession {
@@ -66,53 +59,9 @@ impl SftpSession {
             .open_client(connection, |stream, config, transport| async move {
                 let inner =
                     russh_sftp::client::SftpSession::new_with_config(stream, config).await?;
-                Ok(Self {
-                    inner,
-                    transport,
-                    setup_timeout: options.setup_timeout,
-                    request_timeout_secs: options.request_timeout_secs.into(),
-                })
+                Ok(Self { inner, transport })
             })
             .await
-    }
-
-    pub fn set_timeout(&self, secs: u64) {
-        self.inner.set_timeout(secs);
-        self.request_timeout_secs.store(secs, Ordering::Relaxed);
-    }
-
-    // Legacy helpers borrow a filesystem session. A dedicated raw channel on
-    // the same authenticated connection supplies their per-WRITE replies.
-    async fn while_open<T>(
-        &self,
-        operation: impl Future<Output = Result<T, TransferError>>,
-    ) -> Result<T, TransferError> {
-        transfer(&self.transport, async {
-            tokio::select! {
-                biased;
-                result = operation => result,
-                () = self.transport.lease.retired() => Err(io::Error::new(io::ErrorKind::NotConnected, "SFTP channel closed").into()),
-            }
-        }).await
-    }
-
-    async fn upload_channel(&self) -> Result<UploadSession, TransferError> {
-        let connection =
-            self.transport.lease.connection().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "SFTP channel closed")
-            })?;
-        UploadSession::open(
-            &connection,
-            SftpOptions {
-                setup_timeout: self.setup_timeout,
-                request_timeout_secs: self.request_timeout_secs.load(Ordering::Relaxed),
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            SshError::Sftp(error) => TransferError::Sftp(error),
-            error => io::Error::other(error).into(),
-        })
     }
 
     pub fn connection_id(&self) -> ConnectionId {
@@ -122,34 +71,109 @@ impl SftpSession {
     /// Close this SFTP channel even when a peer has stopped consuming data.
     /// Other SFTP channels and the owning SSH terminal remain independent.
     pub async fn close(&self) -> Result<(), SftpError> {
-        let _retire = self.transport.clone();
+        // Retire even if this CLOSE is cancelled or the peer stops reading.
+        let _retire = RetireGuard::new(&self.transport);
         self.inner.close().await
     }
 }
 
-#[derive(Clone)]
-struct AbortOnDrop {
-    task: AbortHandle,
+/// How long a dropped channel may spend delivering its EOF before the bridge
+/// is aborted. A peer that stopped reading cannot hold the connection lease.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// The sole owner of one SFTP channel's bridge task. It is deliberately not
+/// `Clone`: ending the channel is an explicit [`Transport::retire`] call or the
+/// owner's drop, never a side effect of dropping a copy.
+pub(crate) struct Transport {
+    bridge: Option<JoinHandle<()>>,
+    lease: ConnectionLease,
+}
+
+impl Transport {
+    /// End the channel now. Interrupts a write blocked on a zero SSH window and
+    /// releases the connection lease. Other channels are unaffected.
+    pub(crate) fn retire(&self) {
+        if let Some(bridge) = &self.bridge {
+            bridge.abort();
+        }
+        self.lease.retire();
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let Some(mut bridge) = self.bridge.take() else {
+            return;
+        };
+        // The upstream client queued its shutdown when it was dropped. Let the
+        // bridge forward that EOF so the server closes the channel normally.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if !bridge.is_finished() => {
+                runtime.spawn(async move {
+                    if tokio::time::timeout(CLOSE_GRACE, &mut bridge)
+                        .await
+                        .is_err()
+                    {
+                        bridge.abort();
+                    }
+                });
+            }
+            _ => {
+                bridge.abort();
+                self.lease.retire();
+            }
+        }
+    }
+}
+
+/// Ends a channel whose SFTP setup failed, timed out or was cancelled.
+struct SetupGuard {
+    bridge: Option<AbortHandle>,
     lease: ConnectionLease,
     armed: bool,
 }
 
-impl Drop for AbortOnDrop {
+impl Drop for SetupGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.task.abort();
+            if let Some(bridge) = &self.bridge {
+                bridge.abort();
+            }
             self.lease.retire();
         }
     }
 }
 
+/// Retires a transport unless disarmed, including when its future is dropped.
+struct RetireGuard<'a> {
+    transport: &'a Transport,
+    armed: bool,
+}
+
+impl<'a> RetireGuard<'a> {
+    fn new(transport: &'a Transport) -> Self {
+        Self {
+            transport,
+            armed: true,
+        }
+    }
+}
+
+impl Drop for RetireGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transport.retire();
+        }
+    }
+}
+
 async fn transfer<T>(
-    transport: &AbortOnDrop,
+    transport: &Transport,
     operation: impl Future<Output = Result<T, TransferError>>,
 ) -> Result<T, TransferError> {
-    let mut guard = transport.clone();
+    let mut guard = RetireGuard::new(transport);
     let result = operation.await;
-    // A cancelled/expired OPEN may have allocated an unreturned remote handle.
+    // A cancelled/expired request may have allocated an unreturned remote handle.
     // Retire this channel to free it; normal completion/errors keep it usable.
     guard.armed = matches!(&result, Err(TransferError::Sftp(SftpError::Timeout)));
     result
@@ -253,7 +277,6 @@ pub async fn download_file(
         remote_path,
         options.open(local_path),
         None::<fn(u64, Option<u64>)>,
-        None,
     )
     .await
 }
@@ -270,7 +293,6 @@ pub async fn download_to_file(
         remote_path,
         std::future::ready(Ok(destination)),
         None::<fn(u64, Option<u64>)>,
-        None,
     )
     .await
 }
@@ -289,26 +311,6 @@ pub async fn download_to_file_with_progress(
         remote_path,
         std::future::ready(Ok(destination)),
         Some(progress),
-        None,
-    )
-    .await
-}
-
-/// Download on the same open handles across pauses. Resuming re-reads the remote
-/// prefix to verify previously delivered bytes, then continues at that offset.
-pub async fn download_to_file_with_pause(
-    session: &SftpSession,
-    remote_path: impl Into<russh_sftp::protocol::SftpString>,
-    destination: tokio::fs::File,
-    progress: impl FnMut(u64, Option<u64>),
-    paused: tokio::sync::watch::Receiver<bool>,
-) -> Result<u64, TransferError> {
-    download_with_destination(
-        session,
-        remote_path,
-        std::future::ready(Ok(destination)),
-        Some(progress),
-        Some(paused),
     )
     .await
 }
@@ -319,7 +321,13 @@ pub struct SftpOptions {
     /// Bounds channel opening, the subsystem acknowledgement, and SFTP init.
     pub setup_timeout: Duration,
     /// Nonzero timeout for each SFTP protocol request, in whole seconds.
+    /// The deadline starts when the request is sent, as in russh-sftp.
     pub request_timeout_secs: u64,
+    /// Nonzero number of READ requests a filesystem session prefetches per file.
+    /// Prefetched requests wait behind earlier ones on a sequential server, so
+    /// keep `max_concurrent_reads` times the server's per-READ service time
+    /// below `request_timeout_secs`.
+    pub max_concurrent_reads: usize,
 }
 
 impl Default for SftpOptions {
@@ -327,6 +335,7 @@ impl Default for SftpOptions {
         Self {
             setup_timeout: Duration::from_secs(15),
             request_timeout_secs: 10,
+            max_concurrent_reads: 16,
         }
     }
 }
@@ -336,13 +345,16 @@ impl SftpOptions {
         if self.setup_timeout.is_zero() || self.request_timeout_secs == 0 {
             return Err(SshError::InvalidConfig("SFTP timeouts must be nonzero"));
         }
+        if self.max_concurrent_reads == 0 {
+            return Err(SshError::InvalidConfig("SFTP read-ahead must be nonzero"));
+        }
         Ok(())
     }
 
     async fn open_client<C, F>(
         &self,
         connection: &SshConnection,
-        initialize: impl FnOnce(io::DuplexStream, russh_sftp::client::Config, AbortOnDrop) -> F,
+        initialize: impl FnOnce(io::DuplexStream, russh_sftp::client::Config, Transport) -> F,
     ) -> Result<C, SshError>
     where
         F: Future<Output = Result<C, SftpError>>,
@@ -350,19 +362,22 @@ impl SftpOptions {
         self.validate()?;
         tokio::time::timeout(self.setup_timeout, async {
             let (stream, transport) = subsystem_stream(connection).await?;
-            let defaults = russh_sftp::client::Config::default();
-            // Upstream starts each READ's deadline on send, including prefetched
-            // requests queued behind it on a sequential server. Reduce speculative
-            // work proportionally when a caller requests a shorter reply budget.
-            let budget = self.request_timeout_secs.min(defaults.request_timeout_secs);
-            let reads = (defaults.max_concurrent_reads as u64 * budget)
-                .div_ceil(defaults.request_timeout_secs) as usize;
             let config = russh_sftp::client::Config {
                 request_timeout_secs: self.request_timeout_secs,
-                max_concurrent_reads: reads,
-                ..defaults
+                max_concurrent_reads: self.max_concurrent_reads,
+                ..russh_sftp::client::Config::default()
             };
-            Ok(initialize(stream, config, transport).await?)
+            // The graceful close in `Transport::drop` is for established
+            // channels. A failed or expired setup must release its channel at
+            // once: the peer may never accept the EOF (e.g. a zero window).
+            let mut setup = SetupGuard {
+                bridge: transport.bridge.as_ref().map(JoinHandle::abort_handle),
+                lease: transport.lease.clone(),
+                armed: true,
+            };
+            let client = initialize(stream, config, transport).await?;
+            setup.armed = false;
+            Ok(client)
         })
         .await
         .map_err(|_| SshError::Timeout)?
@@ -371,7 +386,7 @@ impl SftpOptions {
 
 async fn subsystem_stream(
     connection: &SshConnection,
-) -> Result<(io::DuplexStream, AbortOnDrop), SshError> {
+) -> Result<(io::DuplexStream, Transport), SshError> {
     let mut pending = connection.open_channel().await?;
     let lease = ConnectionLease::new(connection.inner.clone());
     let channel = pending
@@ -405,10 +420,9 @@ async fn subsystem_stream(
         let _lease = bridge_lease;
         let _ = io::copy_bidirectional(&mut bridge_stream, &mut ssh_stream).await;
     });
-    let transport = AbortOnDrop {
-        task: bridge.abort_handle(),
+    let transport = Transport {
+        bridge: Some(bridge),
         lease,
-        armed: true,
     };
     Ok((client_stream, transport))
 }

@@ -11,7 +11,7 @@ use tokio::{
 
 use super::{
     SftpSession, TransferError,
-    download::{check_metadata, initial_attributes, source_changed, verify_prefix},
+    download::{check_metadata, initial_attributes, source_changed},
     fs,
     protocol::FileAttributes,
     transfer,
@@ -57,7 +57,9 @@ impl DownloadStart {
     }
 }
 
-/// Continue a download on a dedicated SFTP channel. The caller authenticates the
+/// Continue a download on a dedicated SFTP channel, which this call consumes:
+/// the transfer owns the channel and closes it when it returns, pauses or is
+/// cancelled, as [`super::UploadSession`] does for uploads. The caller authenticates the
 /// endpoint, locks the job, and keeps its read/write partial exclusively owned
 /// through publication. Calls to `checkpoint` follow local flush and sync. Store
 /// each record atomically, alongside the identity of this partial and remote path.
@@ -70,7 +72,7 @@ impl DownloadStart {
 /// Pausing retires this channel. Pausing during OPEN or verification preserves
 /// the previous checkpoint. Only `Complete` confirms verified EOF and remote CLOSE.
 pub async fn download_resumable(
-    session: &SftpSession,
+    session: SftpSession,
     remote_path: impl Into<russh_sftp::protocol::SftpString>,
     partial: &mut File,
     start: DownloadStart,
@@ -165,7 +167,7 @@ pub async fn download_resumable(
     .await;
     if matches!(result, Ok(DownloadOutcome::Paused(_))) {
         // A stalled READ or CLOSE must not hold a paused worker or an SSH lease.
-        drop(session.transport.clone());
+        session.transport.retire();
     }
     result
 }
@@ -288,6 +290,25 @@ async fn read_sample(
         }
         offset += count as u64;
         bytes = &mut bytes[count..];
+    }
+    Ok(())
+}
+
+async fn verify_prefix(
+    source: &mut fs::File,
+    buffer: &mut [u8],
+    mut remaining: u64,
+    expected: &Sha256,
+) -> io::Result<()> {
+    let mut actual = Sha256::new();
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..count]).await?;
+        actual.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    if actual.finalize() != expected.clone().finalize() {
+        return Err(source_changed());
     }
     Ok(())
 }

@@ -615,6 +615,19 @@ impl SshConnection {
         crate::sftp::SftpSession::open_on(self, &options).await
     }
 
+    /// Open a dedicated SFTP channel for one resumable upload task.
+    pub async fn open_upload(&self) -> Result<crate::sftp::UploadSession, SshError> {
+        self.open_upload_with_options(crate::sftp::SftpOptions::default())
+            .await
+    }
+
+    pub async fn open_upload_with_options(
+        &self,
+        options: crate::sftp::SftpOptions,
+    ) -> Result<crate::sftp::UploadSession, SshError> {
+        crate::sftp::UploadSession::open(self, options).await
+    }
+
     pub(crate) async fn open_channel(&self) -> Result<PendingChannel, SshError> {
         if !self.is_open() {
             return Err(SshError::Closed);
@@ -702,12 +715,6 @@ impl ConnectionLease {
             inner: watch::Sender::new(Some(inner)),
         }
     }
-    pub(crate) fn connection(&self) -> Option<SshConnection> {
-        self.inner.borrow().clone().map(SshConnection::from_inner)
-    }
-    pub(crate) async fn retired(&self) {
-        let _ = self.inner.subscribe().wait_for(Option::is_none).await;
-    }
     pub(crate) fn retire(&self) {
         self.inner.send_replace(None);
     }
@@ -782,6 +789,15 @@ impl SshSession {
         options: crate::sftp::SftpOptions,
     ) -> Result<crate::sftp::SftpSession, SshError> {
         self.connection.open_sftp_with_options(options).await
+    }
+    pub async fn open_upload(&self) -> Result<crate::sftp::UploadSession, SshError> {
+        self.connection.open_upload().await
+    }
+    pub async fn open_upload_with_options(
+        &self,
+        options: crate::sftp::SftpOptions,
+    ) -> Result<crate::sftp::UploadSession, SshError> {
+        self.connection.open_upload_with_options(options).await
     }
     pub async fn disconnect(self) -> Result<(), SshError> {
         self.connection.disconnect().await

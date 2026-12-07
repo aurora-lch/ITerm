@@ -60,7 +60,7 @@ impl FilesBackend {
         if partial == mutation_path(&pending.directory, &lease.record.name)? {
             return Err(tr("files-upload-cannot-discard"));
         }
-        let mut channel = self.open_upload_channel(&pending.directory).await?;
+        let channel = self.open_upload_channel(&pending.directory).await?;
         if exists(&channel, &partial).await? {
             let same_source = matches!(SourceVersion::read(&pending.local), Ok(version) if version == lease.record.source);
             if !lease.record.owned || !same_source {
@@ -151,7 +151,7 @@ impl FilesBackend {
             let publishing = AtomicBool::new(false);
             let mut saved_bytes = lease.record.completed;
             let upload = async {
-                let mut channel = self.open_upload_channel(directory).await?;
+                let channel = self.open_upload_channel(directory).await?;
                 let mut partial = partial_path(directory, lease.record.partial)?;
                 if exists(&channel, &final_path).await? {
                     if lease.fresh {
