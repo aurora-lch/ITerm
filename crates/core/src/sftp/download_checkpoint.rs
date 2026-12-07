@@ -78,7 +78,7 @@ pub async fn download_resumable(
     mut progress: impl FnMut(u64, Option<u64>),
     mut checkpoint: impl FnMut(DownloadCheckpoint) -> Result<(), TransferError>,
 ) -> Result<DownloadOutcome, TransferError> {
-    let result = transfer(session, async {
+    let result = transfer(&session.transport, async {
         let mut buffer = vec![0; BUFFER_BYTES];
         let opened = until_pause(&mut paused, async {
             let mut source = session.open(remote_path).await?;
@@ -137,16 +137,25 @@ pub async fn download_resumable(
                 }
                 Some(Ok(count)) => count,
             };
-            done = done.checked_add(count as u64).ok_or_else(source_changed)?;
-            if total.is_some_and(|size| done > size) {
+            let end = done.checked_add(count as u64).ok_or_else(source_changed)?;
+            if total.is_some_and(|size| end > size) {
                 return Err(source_changed().into());
             }
             partial.write_all(&buffer[..count]).await?;
+            // Tokio may still have a blocking write in flight. Observe its result
+            // before counting these bytes; durable sync remains a checkpoint operation.
+            partial.flush().await?;
+            done = end;
             hash.update(&buffer[..count]);
-            if record.completed == 0 || done - record.completed >= CHECKPOINT_INTERVAL {
+            // The first visible bytes establish a recoverable partial. Later UI
+            // reports can precede the next disk sync and journal transaction.
+            if record.completed == 0 {
                 save(partial, done, &hash, &mut record, &mut checkpoint).await?;
             }
             progress(done, total);
+            if done - record.completed >= CHECKPOINT_INTERVAL {
+                save(partial, done, &hash, &mut record, &mut checkpoint).await?;
+            }
         }
         if done > record.completed {
             save(partial, done, &hash, &mut record, &mut checkpoint).await?;
@@ -255,13 +264,32 @@ async fn verify_start(
             let len = length as usize;
             partial.seek(SeekFrom::Start(start)).await?;
             partial.read_exact(&mut local[..len]).await?;
-            source.read_exact_at(start, &mut remote[..len]).await?;
+            read_sample(source, start, &mut remote[..len]).await?;
             if local[..len] != remote[..len] {
                 return Err(source_changed());
             }
         }
     }
     Ok((checkpoint, hash))
+}
+
+// A seek resets the upstream read-ahead window. Probe once at each offset so
+// short replies cannot enqueue a whole window beyond a verification sample.
+async fn read_sample(
+    source: &mut fs::File,
+    mut offset: u64,
+    mut bytes: &mut [u8],
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        source.seek(SeekFrom::Start(offset)).await?;
+        let count = source.read(bytes).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        offset += count as u64;
+        bytes = &mut bytes[count..];
+    }
+    Ok(())
 }
 
 fn invalid_partial() -> io::Error {

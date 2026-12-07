@@ -226,13 +226,9 @@ async fn download_prefetches_sixteen_reads_and_times_out_on_a_missing_reply() {
         .unwrap()
         .insert("/pipeline".into(), payload.clone());
     let ssh = server.connect().await;
-    let channel = ssh
-        .open_sftp_with_options(SftpOptions {
-            request_timeout_secs: 1,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let channel = ssh.open_sftp().await.unwrap();
+    // Exercise the default 16-request window with a short missing-reply timeout.
+    channel.set_timeout(1);
     let mut file = channel.open("/pipeline").await.unwrap();
     let mut prefix = [0; 2];
     file.read_exact(&mut prefix).await.unwrap();

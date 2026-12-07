@@ -163,7 +163,15 @@ impl FilesWindow {
             ),
         };
         let title = tr_args(label, &[("name", &name)]);
-        let progress = *row.progress.lock().unwrap();
+        let (bytes, total, speed, started) = {
+            let progress = row.progress.lock().unwrap();
+            (
+                progress.bytes,
+                progress.total,
+                progress.rate.bytes_per_second(Instant::now()),
+                progress.rate.started(),
+            )
+        };
         let state = tr(match &row.state {
             TransferState::Queued
                 if row
@@ -174,7 +182,7 @@ impl FilesWindow {
                 "files-task-saving"
             }
             TransferState::Queued => "files-task-queued",
-            TransferState::Running if !progress.started() => "files-task-preparing",
+            TransferState::Running if !started => "files-task-preparing",
             TransferState::Running => "files-task-running",
             TransferState::Pausing => "files-task-pausing",
             TransferState::Paused => "files-task-paused",
@@ -182,7 +190,7 @@ impl FilesWindow {
             TransferState::Completed(_) => "files-task-completed",
             TransferState::Failed(_) => "files-task-failed",
         });
-        let percent = progress.total.map(|total| {
+        let percent = total.map(|total| {
             if total == 0 {
                 if matches!(row.state, TransferState::Completed(_)) {
                     100
@@ -190,11 +198,11 @@ impl FilesWindow {
                     0
                 }
             } else {
-                (u128::from(progress.bytes) * 100 / u128::from(total)).min(100) as u64
+                (u128::from(bytes) * 100 / u128::from(total)).min(100) as u64
             }
         });
-        let done = file_size(progress.bytes);
-        let mut metrics = if let (Some(total), Some(percent)) = (progress.total, percent) {
+        let done = file_size(bytes);
+        let mut metrics = if let (Some(total), Some(percent)) = (total, percent) {
             tr_args(
                 "files-task-progress",
                 &[
@@ -206,17 +214,14 @@ impl FilesWindow {
         } else {
             tr_args("files-task-progress-unknown", &[("done", &done)])
         };
-        if row.active() {
+        if matches!(row.state, TransferState::Running) && started {
             metrics = tr_args(
                 if row.transfer.is_upload() {
                     "files-task-upload-speed"
                 } else {
                     "files-task-download-speed"
                 },
-                &[
-                    ("progress", &metrics),
-                    ("speed", &file_size(progress.speed)),
-                ],
+                &[("progress", &metrics), ("speed", &file_size(speed))],
             );
         }
         let paths = tr_args(
@@ -270,7 +275,7 @@ impl FilesWindow {
                             .text_color(cx.theme().muted_foreground)
                             .child(state),
                     )
-                    .child(self.transfer_controls(index, row, progress.started(), cx)),
+                    .child(self.transfer_controls(index, row, started, cx)),
             )
             .child(
                 Label::new(metrics)

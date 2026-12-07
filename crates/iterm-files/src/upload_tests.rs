@@ -43,6 +43,55 @@ async fn stopping_an_upload_during_publication_reports_its_final_outcome() {
 }
 
 #[tokio::test]
+async fn pausing_saves_the_latest_acknowledged_offset() {
+    timeout(DEADLINE, async {
+        let remote = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let server = TestServer::start_filesystem(remote.path()).await;
+        let (_session, mut files) = start(&server).await;
+        files.uploads.directory = Some(local.path().join("journal"));
+        let source = local.path().join("paused.bin");
+        let contents: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&source, &contents).unwrap();
+        let (pause, command) = tokio::sync::oneshot::channel();
+        let mut pause = Some(pause);
+        let mut acknowledged = 0;
+        let result = files
+            .upload_task(
+                source.clone(),
+                "/".into(),
+                None,
+                |bytes, _| {
+                    acknowledged = bytes;
+                    if bytes >= 32 * 1024
+                        && let Some(pause) = pause.take()
+                    {
+                        pause.send(super::UploadCommand::Pause).unwrap();
+                    }
+                },
+                command,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+        assert!((32 * 1024..contents.len() as u64).contains(&acknowledged));
+        assert_eq!(
+            files.pending_uploads().await.unwrap()[0].completed,
+            acknowledged
+        );
+        assert!(!remote.path().join("paused.bin").exists());
+        files.upload(source, "/".into()).await.unwrap();
+        assert_eq!(
+            fs::read(remote.path().join("paused.bin")).unwrap(),
+            contents
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_lists_and_resumes_an_interrupted_upload() {
     timeout(DEADLINE, async {
         let remote = tempfile::tempdir().unwrap();

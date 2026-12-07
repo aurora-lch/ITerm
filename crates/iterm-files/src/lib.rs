@@ -7,6 +7,8 @@ mod download_journal;
 mod operations;
 mod remote_path;
 pub use remote_path::{display_remote_path, remote_path_bytes, remote_path_id};
+mod transfer_rate;
+pub use transfer_rate::TransferRate;
 mod upload;
 mod upload_journal;
 pub use download::DownloadAttempt;

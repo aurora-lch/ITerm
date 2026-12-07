@@ -404,10 +404,9 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find(("files-task-pause", 0usize)).is_none());
-            assert!(
-                gpui_kit::base::test_support::texts(window).iter().any(
-                    |text| text.visible() && text.text() == "0 B / 2.0 MiB (0%) · Upload 0 B/s"
-                )
+            assert_eq!(
+                window.find(("files-task-metrics", 0usize)).value(),
+                Some("0 B / 2.0 MiB (0%)")
             );
         })
         .unwrap();
@@ -488,10 +487,9 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
     reopened
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            let expected = format!("{saved_metrics} · Upload 0 B/s");
             assert_eq!(
                 window.find(("files-task-metrics", 0usize)).value(),
-                Some(expected.as_str())
+                Some(saved_metrics.as_str())
             );
         })
         .unwrap();

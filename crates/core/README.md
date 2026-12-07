@@ -328,7 +328,8 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
 
 - `open_sftp()` defaults to a 15-second total deadline for channel opening,
   subsystem acknowledgement and protocol initialization, and 10 seconds for each
-  SFTP request. Use `open_sftp_with_options(SftpOptions { setup_timeout,
+  SFTP request. A shorter request timeout reduces read-ahead proportionally
+  so a sequential server has fewer speculative requests queued. Use `open_sftp_with_options(SftpOptions { setup_timeout,
   request_timeout_secs })` to override them; neither may be zero. A server's
   subsystem rejection returns `SshError::RequestRejected("sftp")`; handshake
   protocol failures retain the underlying `SshError::Sftp` error.
@@ -365,15 +366,24 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
   WRITE and CLOSE statuses to a message-only I/O error, including an empty
   message. Those stream status codes cannot be recovered by this wrapper.
 
-For a resumable upload, use `upload_resumable` with a task-specific remote
-partial path and the final destination. The caller owns task persistence, local
-file identity and reconnection. Use a partial owned exclusively by the task.
+For a resumable upload, open an `UploadSession` on the authenticated connection
+and call its `upload_resumable` method with a task-owned partial and the final
+path. This uses one SFTP channel. The convenience function that takes an
+existing filesystem `SftpSession` opens a separate upload channel on that
+connection for the lifetime of the operation. The caller owns task persistence,
+local file identity and reconnection.
+
+Progress advances as each consecutive WRITE receives a successful server reply.
+The client keeps up to 16 writes in flight after the first acknowledged block.
+If the server advertises `fsync@openssh.com`, the client syncs once after the
+last acknowledgement. Publication requires successful CLOSE and RENAME.
 Save the initial progress count of every attempt before returning from the
 callback. Save later acknowledged counts as desired and pass
 `UploadStart::FromCheckpoint(count)` on retry. Recovery checks up to 256 KiB
 before that count and all subsequent bytes. A whole zero-filled 8 KiB write
-followed by matching data in the interrupted group can be replayed. The same
-check applies to explicit discard. Servers with WRITE payloads below 8 KiB
+followed by matching data in the final in-flight window or a legacy interrupted
+group can be replayed. The same check applies to explicit discard.
+Servers with WRITE payloads below 8 KiB
 receive one acknowledged fragment at a time, so disconnects leave a contiguous
 prefix. Recovery first truncates a verified sparse partial to the restart offset
 when the server requires smaller writes or a replayed write would cross the old
@@ -382,19 +392,21 @@ earlier versions can contain smaller gaps of uncertain origin, which fail
 verification.
 Recovery assumes the earlier acknowledged prefix stayed unchanged. Passing
 `true` without a checkpoint requires the entire final 256 KiB (or a shorter
-partial) to match.
-Both this helper and
-`download_to_file_with_progress` accept byte-progress callbacks.
+partial) to match. Both this helper and `download_to_file_with_progress`
+accept byte-progress callbacks.
 
 For a download that must survive reconnects, pass an exclusively owned local
 partial to `download_resumable`. Persist each `DownloadCheckpoint` together
 with the endpoint, remote path and partial identity. A new SSH connection can
-continue the same job with `DownloadStart::Resume`. The checkpoint callback
-receives synced bytes. The progress callback can include newer buffered writes.
+continue the same job with `DownloadStart::Resume`. Progress advances after
+each successful local write. The checkpoint callback records the bytes synced
+to disk and available for recovery.
 Only `DownloadOutcome::Complete` is ready for publication. Strict resume
 rechecks the full remote prefix. Fast resume checks up to 128 KiB when the
 size and modification time match, and falls back to full verification when
-either attribute is unavailable.
+either attribute is unavailable. Each sample uses the upstream reader's initial
+probe, which can fetch one packet beyond the sample. Its read-ahead window
+is reset between samples.
 
 Local files use Tokio's normal filesystem access. Browsing local files or
 uploading/downloading them does **not** require a local SFTP server.

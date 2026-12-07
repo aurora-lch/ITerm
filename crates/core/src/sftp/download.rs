@@ -19,7 +19,7 @@ pub(super) async fn download_with_destination(
     mut progress: Option<impl FnMut(u64, Option<u64>)>,
     mut paused: Option<watch::Receiver<bool>>,
 ) -> Result<u64, TransferError> {
-    transfer(session, async {
+    transfer(&session.transport, async {
         let mut source = session.open(remote_path).await?;
         let copied = async {
             let original = initial_attributes(&source).await?;
@@ -42,6 +42,7 @@ pub(super) async fn download_with_destination(
             while read > 0 {
                 destination.write_all(&buffer[..read]).await?;
                 if let Some(report) = &mut progress {
+                    destination.flush().await?;
                     report(reader.done, total);
                 }
                 read = reader.read(&mut buffer).await?;

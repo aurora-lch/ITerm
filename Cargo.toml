@@ -4,7 +4,3 @@ members = ["apps/desktop-gpui", "crates/core", "crates/iterm-files", "crates/loc
 
 [workspace.dependencies]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
-
-[patch.crates-io]
-# russh-sftp 4.0.0 with pipelined transfer deadlines and bounded positional reads.
-russh-sftp = { path = "crates/vendor/russh-sftp" }

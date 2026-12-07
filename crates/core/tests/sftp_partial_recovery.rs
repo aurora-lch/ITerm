@@ -279,7 +279,8 @@ async fn a_rejected_write_across_the_previous_eof_leaves_a_recoverable_whole_blo
     )
     .await
     .unwrap_err();
-    assert_eq!(checkpoint, START as u64);
+    // The first repaired write was acknowledged before the second failed.
+    assert_eq!(checkpoint, (START + 8192) as u64);
     let mut resumed_at = None;
     upload_resumable(
         &channel,
@@ -324,5 +325,39 @@ async fn repairing_a_complete_partial_with_a_short_final_block_needs_no_truncate
     )
     .await
     .unwrap();
+    assert_eq!(server.files.lock().unwrap()["/final"], payload);
+}
+
+#[tokio::test]
+async fn a_sliding_write_window_can_leave_a_gap_across_an_old_batch_boundary() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let channel = ssh.open_sftp().await.unwrap();
+    const BLOCK: usize = 8192;
+    let payload = vec![37; 80 * BLOCK];
+    let source = tempfile::NamedTempFile::new().unwrap();
+    fs::write(source.path(), &payload).unwrap();
+    let mut stored = payload[..68 * BLOCK].to_vec();
+    stored[63 * BLOCK..64 * BLOCK].fill(0);
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/.partial".into(), stored);
+    let mut resumed = None;
+    upload_resumable(
+        &channel,
+        source.path(),
+        "/.partial",
+        "/final",
+        UploadStart::FromCheckpoint(BLOCK as u64),
+        |done, _| {
+            resumed.get_or_insert(done);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed, Some((63 * BLOCK) as u64));
     assert_eq!(server.files.lock().unwrap()["/final"], payload);
 }

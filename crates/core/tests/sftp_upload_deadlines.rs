@@ -2,13 +2,9 @@
 mod support;
 
 use iterm_core::sftp::{SftpOptions, protocol::OpenFlags, upload_resumable};
-use std::{
-    fs,
-    io::{ErrorKind, SeekFrom},
-    time::Duration,
-};
+use std::{fs, io::ErrorKind, time::Duration};
 use support::{Behavior, TestServer};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 fn short_deadline() -> SftpOptions {
     SftpOptions {
@@ -88,17 +84,99 @@ async fn resume_verification_does_not_queue_extra_reads_ahead_of_lstat() {
 }
 
 #[tokio::test]
-async fn positional_reads_handle_short_replies_and_preserve_the_stream_cursor() {
-    // This fixture returns at most one byte per READ before offset sixteen.
+async fn upload_resume_verifies_short_read_replies_before_appending() {
     let server = TestServer::start(Behavior::StallLastPrefetchedRead).await;
     let ssh = server.connect().await;
     let session = ssh.open_sftp().await.unwrap();
-    let mut file = session.open("/hello.bin").await.unwrap();
-    file.seek(SeekFrom::Start(3)).await.unwrap();
-    let mut part = [0; 3];
-    file.read_exact_at(0, &mut part).await.unwrap();
-    assert_eq!(&part, b"hel");
-    assert_eq!(file.read_u8().await.unwrap(), b'l');
-    let error = file.read_exact_at(7, &mut part).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    let source = tempfile::NamedTempFile::new().unwrap();
+    let data = b"abcdefghij";
+    fs::write(source.path(), data).unwrap();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/.partial".into(), data[..7].to_vec());
+    let mut reports = Vec::new();
+    upload_resumable(
+        &session,
+        source.path(),
+        "/.partial",
+        "/final",
+        true,
+        |done, _| {
+            reports.push(done);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reports, [7, 10]);
+    assert_eq!(server.files.lock().unwrap()["/final"], data);
+}
+
+#[tokio::test]
+async fn missing_window_reply_never_counts_later_writes_or_publishes() {
+    let server = TestServer::start(Behavior::LostWindowWriteReply).await;
+    let ssh = server.connect().await;
+    let session = ssh.open_sftp_with_options(short_deadline()).await.unwrap();
+    let source = tempfile::NamedTempFile::new().unwrap();
+    fs::write(source.path(), vec![42; 256 * 1024]).unwrap();
+    let mut confirmed = 0;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        upload_resumable(
+            &session,
+            source.path(),
+            "/.partial",
+            "/final",
+            false,
+            |done, _| {
+                confirmed = done;
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(iterm_core::sftp::TransferError::Sftp(
+            iterm_core::sftp::SftpError::Timeout
+        ))
+    ));
+    assert_eq!(confirmed, 8192);
+    let files = server.files.lock().unwrap();
+    assert!(files["/.partial"].len() > confirmed as usize);
+    assert!(!files.contains_key("/final"));
+}
+
+#[tokio::test]
+async fn closing_the_filesystem_session_cancels_its_resumable_upload() {
+    let server = TestServer::start(Behavior::DelayedFileOpen).await;
+    let ssh = server.connect().await;
+    let session = ssh.open_sftp().await.unwrap();
+    let source = tempfile::NamedTempFile::new().unwrap();
+    fs::write(source.path(), b"data").unwrap();
+    let upload = upload_resumable(
+        &session,
+        source.path(),
+        "/.partial",
+        "/final",
+        false,
+        |_, _| Ok(()),
+    );
+    tokio::pin!(upload);
+    tokio::select! {
+        result = &mut upload => panic!("upload returned before OPEN reply: {result:?}"),
+        () = server.file_open_started.notified() => {}
+    }
+    session.close().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), upload)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    server.allow_file_open.notify_one();
+    assert!(!server.files.lock().unwrap().contains_key("/final"));
 }
