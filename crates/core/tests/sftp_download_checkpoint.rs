@@ -99,12 +99,22 @@ async fn fresh_ssh_resumes_after_pause_using_bounded_prefix_reads() {
     assert_eq!(reports.first(), Some(&saved.completed));
     assert_eq!(fs::read(output.path()).unwrap(), data);
     let reads = server.reads.lock().unwrap();
-    let prefix_bytes: u64 = reads
+    // Upstream probes a full DATA packet. Only the two sample offsets may
+    // be read before the resume point: no speculative verification window.
+    let probes: Vec<_> = reads
         .iter()
+        .copied()
         .filter(|(off, _)| *off < saved.completed)
-        .map(|(off, len)| u64::from(*len).min(saved.completed - off))
-        .sum();
-    assert_eq!(prefix_bytes, 128 * 1024);
+        .collect();
+    assert_eq!(
+        probes.iter().map(|(off, _)| *off).collect::<Vec<_>>(),
+        [0, saved.completed - 64 * 1024]
+    );
+    assert!(
+        probes
+            .iter()
+            .all(|(_, len)| (64 * 1024..=256 * 1024).contains(len))
+    );
     assert!(reads.iter().any(|(off, _)| *off == saved.completed));
 }
 
@@ -405,5 +415,45 @@ async fn overlapping_fast_resume_samples_use_one_prefix_request() {
         .copied()
         .filter(|(off, _)| *off < prefix as u64)
         .collect();
-    assert_eq!(prefix_reads, vec![(0, 100_000)]);
+    assert!(matches!(prefix_reads.as_slice(), [(0, len)] if (100_000..=256 * 1024).contains(len)));
+}
+
+#[tokio::test]
+async fn periodic_sync_follows_progress_for_bytes_already_written() {
+    let server = TestServer::start(Behavior::Normal).await;
+    let data = vec![37; 5 * 1024 * 1024];
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/archive".into(), data.clone());
+    let ssh = server.connect().await;
+    let channel = ssh.open_sftp().await.unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let (_sender, control) = watch::channel(false);
+    let visible = std::cell::Cell::new(0);
+    let mut periodic = false;
+    let result = download_resumable(
+        &channel,
+        "/archive",
+        &mut partial(&output),
+        DownloadStart::Create,
+        control,
+        |bytes, _| {
+            assert_eq!(output.as_file().metadata().unwrap().len(), bytes);
+            visible.set(bytes);
+        },
+        |record| {
+            if record.completed >= 4 * 1024 * 1024 && record.completed < data.len() as u64 {
+                assert_eq!(record.completed, visible.get());
+                periodic = true;
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, DownloadOutcome::Complete(data.len() as u64));
+    assert!(periodic);
+    assert_eq!(fs::read(output.path()).unwrap(), data);
 }

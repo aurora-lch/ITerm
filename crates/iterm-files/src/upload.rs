@@ -5,11 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iterm_core::sftp::{self, SftpError, SftpSession, protocol::StatusCode};
+use iterm_core::sftp::{self, SftpError, UploadSession, protocol::StatusCode};
 
 use super::{
     FilesBackend, UploadLease, display_remote_path, operation_error,
-    operations::{check_directory, mutation_path},
+    operations::{check_resolved_directory, mutation_path},
     remote_path_bytes,
     upload_journal::SourceVersion,
 };
@@ -25,8 +25,8 @@ fn partial_path(directory: &str, id: uuid::Uuid) -> Result<String, String> {
     mutation_path(directory, &format!(".iterm-upload-{id}.part"))
 }
 
-async fn exists(channel: &SftpSession, path: &str) -> Result<bool, String> {
-    match channel.symlink_metadata(remote_path_bytes(path)?).await {
+async fn exists(channel: &UploadSession, path: &str) -> Result<bool, String> {
+    match channel.symlink_metadata(&remote_path_bytes(path)?).await {
         Ok(_) => Ok(true),
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(false),
         Err(error) => Err(operation_error("files-fs-inspect-failed", error)),
@@ -34,6 +34,17 @@ async fn exists(channel: &SftpSession, path: &str) -> Result<bool, String> {
 }
 
 impl FilesBackend {
+    async fn open_upload_channel(&self, directory: &str) -> Result<UploadSession, String> {
+        let channel = UploadSession::open(&self.connection, sftp::SftpOptions::default())
+            .await
+            .map_err(|e| operation_error("files-sftp-open-error", e))?;
+        check_resolved_directory(
+            directory,
+            channel.canonicalize(&remote_path_bytes(directory)?).await,
+        )?;
+        Ok(channel)
+    }
+
     pub async fn discard_upload(&self, id: uuid::Uuid) -> Result<(), String> {
         self.while_connected(self.discard_partial(id)).await
     }
@@ -49,22 +60,21 @@ impl FilesBackend {
         if partial == mutation_path(&pending.directory, &lease.record.name)? {
             return Err(tr("files-upload-cannot-discard"));
         }
-        let channel = self.open_channel().await?;
-        check_directory(&channel, &pending.directory).await?;
+        let mut channel = self.open_upload_channel(&pending.directory).await?;
         if exists(&channel, &partial).await? {
             let same_source = matches!(SourceVersion::read(&pending.local), Ok(version) if version == lease.record.source);
             if !lease.record.owned || !same_source {
                 return Err(tr("files-upload-cannot-discard"));
             }
-            sftp::verify_and_remove_partial_from_checkpoint(
-                &channel,
-                &pending.local,
-                remote_path_bytes(&partial)?,
-                pending.total,
-                Some(pending.completed),
-            )
-            .await
-            .map_err(|e| operation_error("files-upload-discard-failed", e))?;
+            channel
+                .verify_and_remove_partial(
+                    &pending.local,
+                    &remote_path_bytes(&partial)?,
+                    pending.total,
+                    Some(pending.completed),
+                )
+                .await
+                .map_err(|e| operation_error("files-upload-discard-failed", e))?;
         }
         lease.remove()
     }
@@ -139,9 +149,9 @@ impl FilesBackend {
             let name = lease.record.name.clone();
             let final_path = mutation_path(directory, &name)?;
             let publishing = AtomicBool::new(false);
+            let mut saved_bytes = lease.record.completed;
             let upload = async {
-                let channel = self.open_channel().await?;
-                check_directory(&channel, directory).await?;
+                let mut channel = self.open_upload_channel(directory).await?;
                 let mut partial = partial_path(directory, lease.record.partial)?;
                 if exists(&channel, &final_path).await? {
                     if lease.fresh {
@@ -174,41 +184,45 @@ impl FilesBackend {
                 };
                 let mut first = true;
                 let mut last_save = Instant::now();
-                let count = sftp::upload_resumable(
-                    &channel,
-                    &local,
-                    remote_path_bytes(&partial)?,
-                    remote_path_bytes(&final_path)?,
-                    resume,
-                    |completed, total| {
-                        if (first || total == Some(completed))
-                            && SourceVersion::read(&local)? != lease.record.source
-                        {
-                            return Err(io::Error::other(tr("files-upload-source-changed")).into());
-                        }
-                        // The first report follows the acknowledged exclusive OPEN or verified
-                        // resume offset. Save it before allowing the first new write. Later
-                        // samples bound the prefix that recovery must verify on a retry.
-                        if first
-                            || (lease.record.completed == 0 && completed > 0)
-                            || last_save.elapsed() >= Duration::from_secs(2)
-                            || total == Some(completed)
-                        {
-                            lease.record.owned = true;
+                let count = channel
+                    .upload_resumable(
+                        &local,
+                        remote_path_bytes(&partial)?,
+                        remote_path_bytes(&final_path)?,
+                        resume,
+                        |completed, total| {
+                            if (first || total == Some(completed))
+                                && SourceVersion::read(&local)? != lease.record.source
+                            {
+                                return Err(
+                                    io::Error::other(tr("files-upload-source-changed")).into()
+                                );
+                            }
+                            // A confirmed prefix is visible even while its next journal entry is syncing.
+                            progress(completed, total);
                             lease.record.completed = completed;
-                            lease.save()?;
-                            last_save = Instant::now();
-                        }
-                        first = false;
-                        if total == Some(completed) {
-                            publishing.store(true, Ordering::Relaxed);
-                        }
-                        progress(completed, total);
-                        Ok(())
-                    },
-                )
-                .await
-                .map_err(|e| operation_error("files-upload-failed", e))?;
+                            // The first report follows the acknowledged exclusive OPEN or verified
+                            // resume offset. Save it before allowing the first new write. Later
+                            // samples bound the prefix that recovery must verify on a retry.
+                            if first
+                                || (saved_bytes == 0 && completed > 0)
+                                || last_save.elapsed() >= Duration::from_secs(2)
+                                || total == Some(completed)
+                            {
+                                lease.record.owned = true;
+                                lease.save()?;
+                                saved_bytes = completed;
+                                last_save = Instant::now();
+                            }
+                            first = false;
+                            if total == Some(completed) {
+                                publishing.store(true, Ordering::Relaxed);
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .map_err(|e| operation_error("files-upload-failed", e))?;
                 lease.remove().map_err(|error| {
                     tr_args(
                         "files-upload-cleanup-failed",
@@ -217,7 +231,7 @@ impl FilesBackend {
                 })?;
                 Ok(count)
             };
-            {
+            let command = {
                 tokio::pin!(upload);
                 tokio::select! {
                     biased;
@@ -227,16 +241,22 @@ impl FilesBackend {
                         if publishing.load(Ordering::Relaxed) {
                             return upload.await.map(Some);
                         }
-                        if matches!(command, UploadCommand::Pause) {
-                            return Ok(None);
-                        }
+                        command
                     },
                     result = &mut upload => return result.map(Some),
                 }
+            };
+            // The channel has been retired. Keep the last confirmed offset on a
+            // deliberate pause, even between periodic journal saves.
+            match command {
+                UploadCommand::Pause if saved_bytes != lease.record.completed => {
+                    lease
+                        .save()
+                        .map_err(|e| operation_error("files-upload-journal-failed", e))?;
+                }
+                UploadCommand::Pause => {}
+                UploadCommand::Remove => lease.remove()?,
             }
-            // The upload future has dropped its channel. Remove the local record
-            // while this task still holds its exclusive lease.
-            lease.remove()?;
             Ok(None)
         })
         .await

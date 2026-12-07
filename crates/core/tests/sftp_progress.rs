@@ -364,3 +364,51 @@ async fn a_download_can_pause_after_writing_a_prefix_and_resume_at_that_offset()
     assert_eq!(download.await.unwrap(), body.len() as u64);
     assert_eq!(fs::read(out.path()).unwrap(), body);
 }
+
+#[tokio::test]
+async fn upload_reports_write_acks_and_syncs_once_before_publication() {
+    use std::sync::atomic::Ordering;
+    for behavior in [Behavior::TrackFsync, Behavior::RejectFsync] {
+        let server = TestServer::start(behavior).await;
+        let ssh = server.connect().await;
+        let channel = ssh.open_sftp().await.unwrap();
+        let source = tempfile::NamedTempFile::new().unwrap();
+        let data = vec![19; 1024 * 1024 + 13];
+        fs::write(source.path(), &data).unwrap();
+        let mut reports = Vec::new();
+        let result = upload_resumable(
+            &channel,
+            source.path(),
+            "/.partial",
+            "/final",
+            false,
+            |done, _| {
+                assert_eq!(server.fsyncs.load(Ordering::Relaxed), 0);
+                assert!(server.files.lock().unwrap()["/.partial"].len() >= done as usize);
+                reports.push(done);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(reports.first(), Some(&0));
+        assert_eq!(reports.last(), Some(&(data.len() as u64)));
+        assert!(
+            reports
+                .windows(2)
+                .all(|pair| pair[1] > pair[0] && pair[1] - pair[0] < 256 * 1024)
+        );
+        assert_eq!(server.fsyncs.load(Ordering::Relaxed), 1);
+        let files = server.files.lock().unwrap();
+        match behavior {
+            Behavior::TrackFsync => {
+                assert_eq!(result.unwrap(), data.len() as u64);
+                assert_eq!(files["/final"], data);
+            }
+            _ => {
+                assert!(result.is_err());
+                assert!(!files.contains_key("/final"));
+                assert_eq!(files["/.partial"], data);
+            }
+        }
+    }
+}

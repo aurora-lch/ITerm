@@ -1,6 +1,6 @@
 use iterm_core::sftp::{
     SftpError, SftpSession,
-    protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
+    protocol::{FileAttributes, FileType, OpenFlags, SftpString, StatusCode},
 };
 
 use super::{
@@ -130,10 +130,14 @@ pub(super) fn entry_parts(entry: &RemoteEntry) -> Result<(&str, &str), String> {
 // step so an ancestor replaced with a link between visits cannot redirect the
 // remaining work. SFTP v3 has path-based requests, not openat-style operations.
 pub(super) async fn check_directory(channel: &SftpSession, path: &str) -> Result<(), String> {
-    let actual = channel
-        .canonicalize(remote_path_bytes(path)?)
-        .await
-        .map_err(|e| operation_error("files-resolve-directory-error", e))?;
+    check_resolved_directory(path, channel.canonicalize(remote_path_bytes(path)?).await)
+}
+
+pub(super) fn check_resolved_directory(
+    path: &str,
+    resolved: Result<SftpString, SftpError>,
+) -> Result<(), String> {
+    let actual = resolved.map_err(|e| operation_error("files-resolve-directory-error", e))?;
     let actual = remote_path_id(actual.as_bytes())?;
     if !valid_directory(&actual) || actual.trim_end_matches('/') != path.trim_end_matches('/') {
         return Err(tr_args(

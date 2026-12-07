@@ -558,10 +558,9 @@ impl FilesWindow {
         row.state = TransferState::Running;
         row.progress = progress.clone();
         row.restored = false;
-        let counters = progress.clone();
         // Keep the latest counters at network speed and repaint at a fixed rate.
         let report = move |bytes, total| {
-            counters
+            progress
                 .lock()
                 .unwrap()
                 .report(bytes, total, Instant::now())
@@ -675,7 +674,6 @@ impl FilesWindow {
                     biased;
                     result = &mut task => break result,
                     _ = cx.background_executor().timer(Duration::from_millis(500)) => {
-                        progress.lock().unwrap().sample_speed(Instant::now());
                         if this.update(cx, |view, cx| {
                             if view.transfers.visible { cx.notify(); }
                         }).is_err() {

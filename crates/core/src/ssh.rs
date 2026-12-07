@@ -612,21 +612,10 @@ impl SshConnection {
         &self,
         options: crate::sftp::SftpOptions,
     ) -> Result<crate::sftp::SftpSession, SshError> {
-        options.validate()?;
-        timeout(options.setup_timeout, async {
-            let channel = self.open_channel().await?;
-            crate::sftp::initialize(
-                channel,
-                options.clone(),
-                ConnectionLease::new(self.inner.clone()),
-            )
-            .await
-        })
-        .await
-        .map_err(|_| SshError::Timeout)?
+        crate::sftp::SftpSession::open_on(self, &options).await
     }
 
-    async fn open_channel(&self) -> Result<PendingChannel, SshError> {
+    pub(crate) async fn open_channel(&self) -> Result<PendingChannel, SshError> {
         if !self.is_open() {
             return Err(SshError::Closed);
         }
@@ -702,19 +691,25 @@ impl SshConnection {
 /// public SFTP owner remains alive after close, timeout or cancellation.
 #[derive(Clone)]
 pub(crate) struct ConnectionLease {
-    inner: Arc<StdMutex<Option<Arc<ConnectionInner>>>>,
+    inner: watch::Sender<Option<Arc<ConnectionInner>>>,
     id: ConnectionId,
 }
 
 impl ConnectionLease {
-    fn new(inner: Arc<ConnectionInner>) -> Self {
+    pub(crate) fn new(inner: Arc<ConnectionInner>) -> Self {
         Self {
             id: inner.id,
-            inner: Arc::new(StdMutex::new(Some(inner))),
+            inner: watch::Sender::new(Some(inner)),
         }
     }
+    pub(crate) fn connection(&self) -> Option<SshConnection> {
+        self.inner.borrow().clone().map(SshConnection::from_inner)
+    }
+    pub(crate) async fn retired(&self) {
+        let _ = self.inner.subscribe().wait_for(Option::is_none).await;
+    }
     pub(crate) fn retire(&self) {
-        locked(&self.inner).take();
+        self.inner.send_replace(None);
     }
     pub(crate) fn id(&self) -> ConnectionId {
         self.id

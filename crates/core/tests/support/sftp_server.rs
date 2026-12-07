@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -42,6 +42,8 @@ pub enum Behavior {
     Silent,
     NoVersion,
     RejectWrite,
+    TrackFsync,
+    RejectFsync,
     RejectOnePipelinedWrite,
     RejectSmallWrite,
     RejectUnalignedRepairWrite,
@@ -53,6 +55,7 @@ pub enum Behavior {
     SlowRead,
     SlowWrite,
     LostFirstWriteReply,
+    LostWindowWriteReply,
     StallLastPrefetchedRead,
     DelayedOpen,
     ZeroWindow,
@@ -71,6 +74,7 @@ type PtySizes = Arc<Mutex<BTreeMap<ChannelId, (u32, u32)>>>;
 pub struct TestServer {
     pub resizes: PtySizes,
     pub reads: ReadTrace,
+    pub fsyncs: Arc<AtomicUsize>,
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     pub closed: mpsc::UnboundedReceiver<ChannelId>,
     pub open_started: Arc<Notify>,
@@ -142,9 +146,12 @@ impl TestServer {
         let password_attempts = Arc::new(AtomicUsize::new(0));
         let resizes = PtySizes::default();
         let reads = ReadTrace::default();
+        let fsyncs = Arc::<AtomicUsize>::default();
         let handler = SshHandler {
             user_key,
             reads: reads.clone(),
+            fsyncs: fsyncs.clone(),
+            rejected_write: Default::default(),
             resizes: resizes.clone(),
             password_attempts: password_attempts.clone(),
             root,
@@ -192,6 +199,7 @@ impl TestServer {
         });
         Self {
             reads,
+            fsyncs,
             resizes,
             files,
             closed,
@@ -268,6 +276,8 @@ impl Drop for TestServer {
 struct SshHandler {
     user_key: Option<PublicKey>,
     reads: ReadTrace,
+    fsyncs: Arc<AtomicUsize>,
+    rejected_write: Arc<AtomicBool>,
     resizes: PtySizes,
     password_attempts: Arc<AtomicUsize>,
     root: Option<PathBuf>,
@@ -290,6 +300,8 @@ impl SshHandler {
         Self {
             user_key: self.user_key.clone(),
             reads: self.reads.clone(),
+            fsyncs: self.fsyncs.clone(),
+            rejected_write: self.rejected_write.clone(),
             resizes: self.resizes.clone(),
             password_attempts: self.password_attempts.clone(),
             root: self.root.clone(),
@@ -416,10 +428,11 @@ impl server::Handler for SshHandler {
                     }
                     let handler = Protocol {
                         reads: self.reads.clone(),
+                        fsyncs: self.fsyncs.clone(),
+                        rejected_write: self.rejected_write.clone(),
                         files: self.files.clone(),
                         behavior: self.behavior,
                         handles: BTreeMap::new(),
-                        next: 0,
                         read_started: self.read_started.clone(),
                         file_open_started: self.file_open_started.clone(),
                         allow_file_open: self.allow_file_open.clone(),
@@ -505,10 +518,11 @@ struct OpenHandle {
 
 struct Protocol {
     reads: ReadTrace,
+    fsyncs: Arc<AtomicUsize>,
+    rejected_write: Arc<AtomicBool>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     behavior: Behavior,
     handles: BTreeMap<SftpHandle, OpenHandle>,
-    next: usize,
     read_started: Arc<Notify>,
     file_open_started: Arc<Notify>,
     allow_file_open: Arc<Notify>,
@@ -542,7 +556,6 @@ fn binary_handle(id: u32) -> SftpHandle {
 
 impl Protocol {
     fn handle(&mut self, id: u32, path: String) -> Handle {
-        self.next += 1;
         let handle = binary_handle(id);
         self.handles.insert(
             handle.clone(),
@@ -568,6 +581,11 @@ impl russh_sftp::server::Handler for Protocol {
                 .extensions
                 .insert(russh_sftp::extensions::LIMITS.into(), "1".into());
         }
+        if matches!(self.behavior, Behavior::TrackFsync | Behavior::RejectFsync) {
+            version
+                .extensions
+                .insert(russh_sftp::extensions::FSYNC.into(), "1".into());
+        }
         Ok(version)
     }
 
@@ -577,6 +595,14 @@ impl russh_sftp::server::Handler for Protocol {
         request: String,
         _: Vec<u8>,
     ) -> Result<Packet, StatusCode> {
+        if request == russh_sftp::extensions::FSYNC {
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+            return match self.behavior {
+                Behavior::TrackFsync => Ok(Packet::Status(success(id))),
+                Behavior::RejectFsync => Err(StatusCode::Failure),
+                _ => Err(StatusCode::OpUnsupported),
+            };
+        }
         if matches!(self.behavior, Behavior::RejectSmallWrite)
             && request == russh_sftp::extensions::LIMITS
         {
@@ -820,12 +846,15 @@ impl russh_sftp::server::Handler for Protocol {
         let contents = files.get_mut(&handle.path).ok_or(StatusCode::NoSuchFile)?;
         let offset = usize::try_from(offset).map_err(|_| StatusCode::Failure)?;
         if matches!(self.behavior, Behavior::RejectUnalignedRepairWrite)
-            && self.next == 1
             && offset == 5192 + 8192
+            && !self.rejected_write.swap(true, Ordering::Relaxed)
         {
             return Err(StatusCode::Failure);
         }
-        if matches!(self.behavior, Behavior::RejectSmallWrite) && self.next == 1 && offset == 3000 {
+        if matches!(self.behavior, Behavior::RejectSmallWrite)
+            && offset == 3000
+            && !self.rejected_write.swap(true, Ordering::Relaxed)
+        {
             return Err(StatusCode::Failure);
         }
         if matches!(self.behavior, Behavior::RejectOnePipelinedWrite)
@@ -841,7 +870,9 @@ impl russh_sftp::server::Handler for Protocol {
             contents.resize(offset + data.len(), 0);
         }
         contents[offset..offset + data.len()].copy_from_slice(&data);
-        if matches!(self.behavior, Behavior::LostFirstWriteReply) && offset == 0 {
+        if matches!(self.behavior, Behavior::LostFirstWriteReply) && offset == 0
+            || matches!(self.behavior, Behavior::LostWindowWriteReply) && offset == 8192
+        {
             // Reply to an unknown ID so this WRITE stays unacknowledged while later replies arrive.
             return Ok(success(0));
         }
