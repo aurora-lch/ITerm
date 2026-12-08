@@ -41,7 +41,7 @@ impl TerminalModel {
     pub fn sftp_directory(&self) -> Option<String> {
         self.directory_uri()
             .and_then(iterm_files::osc7_directory)
-            .or_else(|| directory_from_prompt(&self.cursor_line_text()?))
+            .or_else(|| iterm_files::directory_from_prompt(&self.cursor_line_text()?))
             .or_else(|| self.title_directory.clone())
     }
 
@@ -142,7 +142,7 @@ impl TerminalOutput {
                     replies.push(format(color).into_bytes());
                 }
                 Event::Title(title) => {
-                    model.title_directory = directory_from_shell_title(&title);
+                    model.title_directory = iterm_files::directory_from_shell_title(&title);
                     model.title = Some(
                         title
                             .chars()
@@ -157,50 +157,6 @@ impl TerminalOutput {
         }
         replies
     }
-}
-
-fn directory_from_prompt(line: &str) -> Option<String> {
-    let prompt = line.trim_end_matches(' ').strip_suffix(['$', '#', '%'])?;
-    // Reject a command line whose last argument happens to end in a prompt marker.
-    if ["$ ", "# ", "% "]
-        .iter()
-        .any(|marker| prompt.contains(marker))
-    {
-        return None;
-    }
-    directory_from_shell_title(prompt)
-}
-
-/// Debian and Ubuntu Bash prompts publish "user@host: cwd" as the xterm title.
-/// Only use its path. The SSH session already identifies the SFTP endpoint.
-fn directory_from_shell_title(title: &str) -> Option<String> {
-    let (identity, directory) = title.split_once(':')?;
-    let (user, host) = identity.split_once('@')?;
-    let valid_name = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    if !valid_name(user) || !valid_name(host) {
-        return None;
-    }
-    let directory = directory.trim_start_matches(' ');
-    if directory.is_empty()
-        || directory.len() > 16 * 1024
-        || directory.chars().any(char::is_control)
-        || directory
-            .split('/')
-            .any(|part| matches!(part, "." | ".." | "..." | "…"))
-    {
-        return None;
-    }
-    if directory == "~" {
-        return Some(".".into());
-    }
-    if let Some(relative) = directory.strip_prefix("~/") {
-        return Some(format!("./{relative}"));
-    }
-    directory.starts_with('/').then(|| directory.to_owned())
 }
 
 #[cfg(test)]
