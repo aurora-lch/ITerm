@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop-gpui", "crates/core", "crates/iterm-files", "crates/local-terminal", "crates/terminal-alacritty"]
+members = [
+    "apps/desktop-gpui",
+    "crates/core",
+    "crates/iterm-files",
+    "crates/local-terminal",
+    "crates/terminal-alacritty",
+]
 
 [workspace.dependencies]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
