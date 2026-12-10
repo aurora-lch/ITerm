@@ -1,7 +1,7 @@
 //! Independent SFTP operations on the authenticated transport retained by a file tab.
 
 mod i18n;
-pub use i18n::set_file_localizer;
+pub use i18n::{set_file_localizer, ui_locale};
 mod download;
 mod download_journal;
 mod operations;
