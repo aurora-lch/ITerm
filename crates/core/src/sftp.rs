@@ -523,8 +523,11 @@ impl SftpOptions {
         F: Future<Output = Result<C, SftpError>>,
     {
         self.validate()?;
+        // Transfers and directory reads queue for a free channel; the setup
+        // deadline starts once this channel has a slot.
+        let permit = connection.reserve_channel().await?;
         tokio::time::timeout(self.setup_timeout, async {
-            let (stream, transport) = subsystem_stream(connection).await?;
+            let (stream, transport) = subsystem_stream(connection, permit).await?;
             let config = russh_sftp::client::Config {
                 request_timeout_secs: self.request_timeout_secs,
                 max_concurrent_reads: self.max_concurrent_reads,
@@ -549,8 +552,9 @@ impl SftpOptions {
 
 async fn subsystem_stream(
     connection: &SshConnection,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(io::DuplexStream, Transport), SshError> {
-    let mut pending = connection.open_channel().await?;
+    let mut pending = connection.open_channel(permit).await?;
     let lease = ConnectionLease::new(connection.inner.clone());
     let channel = pending
         .channel
@@ -583,8 +587,11 @@ async fn subsystem_stream(
         }
     }
     let bridge_lease = RetireLease(lease.clone());
+    // The channel keeps its budget slot until the bridge ends or is aborted.
+    let permit = pending.permit.take();
     let bridge = tokio::spawn(async move {
         let _lease = bridge_lease;
+        let _permit = permit;
         let _ = io::copy_bidirectional(&mut bridge_stream, &mut ssh_stream).await;
     });
     let transport = Transport {

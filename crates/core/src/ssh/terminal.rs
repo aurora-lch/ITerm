@@ -2,7 +2,7 @@ use super::*;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use std::future::Future;
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, OwnedSemaphorePermit},
     task::{AbortHandle, JoinHandle},
 };
 
@@ -24,6 +24,8 @@ pub(crate) struct ChannelSignals {
     connection_id: ConnectionId,
     state: watch::Sender<TerminalState>,
     connection: StdMutex<Option<Arc<ConnectionInner>>>,
+    /// This terminal's slot in the connection's channel budget.
+    permit: StdMutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl ChannelSignals {
@@ -36,6 +38,7 @@ impl ChannelSignals {
                 false
             }
         });
+        drop(locked(&self.permit).take());
         let connection = locked(&self.connection).take();
         if let Some(connection) = connection {
             locked(&connection.signals.terminals).remove(&self.channel_id);
@@ -278,8 +281,11 @@ impl TerminalSession {
         options: TerminalOptions,
     ) -> Result<Self, SshError> {
         validate_options(&options)?;
+        // A terminal is opened on demand: report a full connection at once
+        // rather than queueing behind long-running transfers.
+        let permit = connection.try_reserve_channel()?;
         timeout(connection.inner.setup_timeout, async {
-            let mut pending_channel = connection.open_channel().await?;
+            let mut pending_channel = connection.open_channel(permit).await?;
             let channel = pending_channel
                 .channel
                 .as_mut()
@@ -290,6 +296,7 @@ impl TerminalSession {
                 connection_id: connection.id(),
                 state: watch::channel(TerminalState::Open).0,
                 connection: StdMutex::new(Some(connection.inner.clone())),
+                permit: StdMutex::new(pending_channel.permit.take()),
             });
             struct Opening(Arc<ChannelSignals>, bool);
             impl Drop for Opening {

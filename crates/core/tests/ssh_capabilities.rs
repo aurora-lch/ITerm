@@ -192,7 +192,7 @@ async fn changed_keys_and_marker_files_are_never_confirmed_or_overwritten() {
         let handler = Handler::new(HostKeyDecision::AcceptAndStore);
         let result = SshConnection::connect_with_handler(config, password(), handler.clone()).await;
         let expected = if marker {
-            HostKeyRejection::UnsupportedKnownHosts
+            HostKeyRejection::Revoked
         } else {
             HostKeyRejection::Changed
         };
@@ -394,14 +394,14 @@ async fn known_host_with_different_algorithm_or_tabs_is_never_first_use() {
         config.host_key = HostKeyPolicy::ConfirmUnknown(path.clone());
         let handler = Handler::new(HostKeyDecision::AcceptAndStore);
         let result = SshConnection::connect_with_handler(config, password(), handler.clone()).await;
-        let expected = if format < 2 {
-            HostKeyRejection::Changed
-        } else {
-            HostKeyRejection::UnsupportedKnownHosts
-        };
-        assert!(
-            matches!(result, Err(SshError::HostKeyRejected { reason, .. }) if reason == expected)
-        );
+        // Wildcard and negated patterns that still match this host record it.
+        assert!(matches!(
+            result,
+            Err(SshError::HostKeyRejected {
+                reason: HostKeyRejection::Changed,
+                ..
+            })
+        ));
         server.wait_disconnected(1).await;
         assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
         assert_eq!(server.credentials.load(Ordering::SeqCst), 0);
@@ -498,12 +498,82 @@ async fn trust_inspection_never_mixes_marker_and_key_snapshots() {
     assert!(matches!(
         result,
         Err(SshError::HostKeyRejected {
-            reason: HostKeyRejection::UnsupportedKnownHosts,
+            reason: HostKeyRejection::Revoked,
             ..
         })
     ));
     server.wait_disconnected(1).await;
     assert_eq!(server.credentials.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn entries_for_other_hosts_never_block_trust() {
+    let server = TestServer::start(Mode::Password).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("known_hosts");
+    let mut config = server.config();
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+    let ours = server.host_key.public_key().to_openssh().unwrap();
+    let port = config.port;
+    std::fs::write(
+        &path,
+        format!(
+            "@cert-authority *.corp {other}\n\
+             @revoked * {other}\n\
+             *.example.com,!db.example.com {other}\n\
+             this line is not a known_hosts entry\n\
+             [127.0.0.1]:{port} ssh-ed25519 not-base64\n\
+             @future-marker [127.0.0.1]:{port} {other}\n\
+             [127.0.0.1]:{port} {ours}\n"
+        ),
+    )
+    .unwrap();
+    config.host_key = HostKeyPolicy::KnownHosts(path);
+    SshConnection::connect(config, password())
+        .await
+        .unwrap()
+        .disconnect()
+        .await
+        .unwrap();
+    server.wait_disconnected(1).await;
+}
+
+#[tokio::test]
+async fn unreadable_or_negated_entries_for_this_host_fail_closed_or_do_not_apply() {
+    for case in 0..2 {
+        let server = TestServer::start(Mode::Password).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("known_hosts");
+        let mut config = server.config();
+        let port = config.port;
+        let ours = server.host_key.public_key().to_openssh().unwrap();
+        let contents = match case {
+            // An entry for this host that cannot be parsed is never first use.
+            0 => format!("[127.0.0.1]:{port} ssh-ed25519 not-base64\n"),
+            // A matching negation excludes the line: the host is unknown.
+            _ => format!("*,![127.0.0.1]:{port} {ours}\n"),
+        };
+        std::fs::write(&path, &contents).unwrap();
+        config.host_key = HostKeyPolicy::ConfirmUnknown(path.clone());
+        let handler = Handler::new(HostKeyDecision::Reject);
+        let result = SshConnection::connect_with_handler(config, password(), handler.clone()).await;
+        let (expected, prompts) = if case == 0 {
+            (HostKeyRejection::UnsupportedKnownHosts, 0)
+        } else {
+            (HostKeyRejection::RejectedByUser, 1)
+        };
+        assert!(
+            matches!(result, Err(SshError::HostKeyRejected { reason, .. }) if reason == expected),
+            "case {case}: {result:?}"
+        );
+        server.wait_disconnected(1).await;
+        assert_eq!(handler.calls.load(Ordering::SeqCst), prompts);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+    }
 }
 
 #[tokio::test]

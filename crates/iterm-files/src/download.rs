@@ -150,13 +150,22 @@ impl FilesBackend {
         let (lease, file) = writer.parts.as_mut().unwrap();
         // Reconciliation, publication and cleanup are local. Once the server has
         // acknowledged CLOSE, losing the connection must not mask a saved download.
-        let channel = tokio::select! {
+        // Wait for a download slot first; pausing while queued keeps the record.
+        let (_slot, channel) = tokio::select! {
             biased;
             Ok(_) = paused.wait_for(|stop| *stop) => {
                 lease.keep();
                 return Ok(None);
             }
-            opened = self.while_connected(self.open_channel()) => opened?,
+            opened = self.while_connected(async {
+                let slot = self
+                    .download_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("download slots are never closed");
+                Ok((slot, self.open_channel().await?))
+            }) => opened?,
         };
         let connection = channel.connection_id().as_u64();
         let start = match checkpoint {

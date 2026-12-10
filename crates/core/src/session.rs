@@ -216,6 +216,8 @@ struct ReuseSlot {
 }
 
 const UPLOADS_PER_CONNECTION: usize = 2;
+/// Reuse a connection only while it can open at least this many more channels.
+const REUSE_FREE_CHANNELS: usize = 2;
 
 #[derive(Default)]
 struct UploadQueue {
@@ -422,6 +424,9 @@ impl SessionManager {
                     .and_then(|slot| slot.connection.upgrade())
                     .map(SshConnection::from_inner)
                     .filter(SshConnection::is_open)
+                    // Leave room for the caller's terminal and a file channel;
+                    // a full connection is replaced in the reuse slot.
+                    .filter(|connection| connection.available_channels() >= REUSE_FREE_CHANNELS)
             };
             if let Some(connection) = cached {
                 // A half-open transport still reports Connected until keepalives

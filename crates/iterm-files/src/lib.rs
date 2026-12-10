@@ -20,13 +20,21 @@ pub use upload::UploadCommand;
 use upload_journal::{Endpoint, UploadJournal};
 pub use upload_journal::{PendingUpload, UploadLease};
 
-use std::{fmt::Display, future::Future};
+use std::{fmt::Display, future::Future, sync::Arc};
 
 use iterm_core::{
     sftp::{self, protocol::FileType},
     ssh::{ConnectionState, SshConnection},
 };
-use tokio::{runtime::Handle, sync::watch};
+use tokio::{
+    runtime::Handle,
+    sync::{Semaphore, watch},
+};
+
+/// Downloads that run at once per backend. Each holds an SFTP channel for its
+/// whole transfer, so a cap keeps channels free for directory reads; the core
+/// connection budget queues any further channel.
+const DOWNLOADS_PER_BACKEND: usize = 2;
 
 use crate::i18n::{tr, tr_args};
 
@@ -51,6 +59,7 @@ pub struct FilesBackend {
     connection: SshConnection,
     uploads: UploadJournal,
     downloads: DownloadJournal,
+    download_slots: Arc<Semaphore>,
 }
 
 impl FilesBackend {
@@ -75,6 +84,7 @@ impl FilesBackend {
             closed: connection.subscribe(),
             upload_scheduler: manager.upload_scheduler(connection.id()),
             connection,
+            download_slots: Arc::new(Semaphore::new(DOWNLOADS_PER_BACKEND)),
         };
         // Complete subsystem negotiation, including its version handshake, before
         // the UI commits the tab. Directory reads and transfers own new channels.

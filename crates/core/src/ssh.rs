@@ -36,12 +36,15 @@ use std::{
 use tokio::{
     net::TcpStream,
     runtime::Handle,
-    sync::{oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot, watch},
     time::timeout,
 };
 
 const SETUP_OUTPUT_LIMIT: usize = 1024 * 1024;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Channels (terminals and SFTP) one connection keeps open at once. This is
+/// OpenSSH's default `MaxSessions`; a server rejects session channels beyond it.
+pub const CHANNELS_PER_CONNECTION: usize = 10;
 /// Upper bound for confirming that an idle transport still answers.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -247,6 +250,10 @@ pub enum SshError {
     RequestRejected(&'static str),
     #[error("SSH session or input is closed")]
     Closed,
+    #[error(
+        "this SSH connection already has {CHANNELS_PER_CONNECTION} open channels; close a terminal or transfer, or open a new connection"
+    )]
+    ChannelLimit,
     #[error("SSH connection lost: {message}")]
     ConnectionLost { message: String },
     #[error("SSH setup output exceeds the 1 MiB buffer limit")]
@@ -449,6 +456,8 @@ pub(crate) struct ConnectionInner {
     transport: TransportGuard,
     setup_timeout: Duration,
     channel_open_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// One permit per open channel; held until that channel is retired.
+    channels: Arc<Semaphore>,
 }
 
 impl ConnectionInner {
@@ -526,6 +535,10 @@ impl SshConnection {
             terminals: StdMutex::new(HashMap::new()),
         });
         let stream = TcpStream::connect((config.host.as_str(), config.port)).await?;
+        // Interactive keystrokes are small packets; Nagle's algorithm would hold
+        // each one until the previous is acknowledged. russh sets this only in
+        // `client::connect`, which cannot hand back the socket used below.
+        stream.set_nodelay(true)?;
         let socket = stream.into_std()?;
         let transport = TransportGuard {
             socket: socket.try_clone()?,
@@ -583,6 +596,7 @@ impl SshConnection {
                 transport,
                 setup_timeout: config.connect_timeout,
                 channel_open_tasks: StdMutex::new(Vec::new()),
+                channels: Arc::new(Semaphore::new(CHANNELS_PER_CONNECTION)),
             }),
         })
     }
@@ -641,7 +655,42 @@ impl SshConnection {
         crate::sftp::UploadSession::open(self, options).await
     }
 
-    pub(crate) async fn open_channel(&self) -> Result<PendingChannel, SshError> {
+    /// Channels that can still be opened before reaching [`CHANNELS_PER_CONNECTION`].
+    pub fn available_channels(&self) -> usize {
+        self.inner.channels.available_permits()
+    }
+
+    /// Reserve a channel slot now, failing if the connection is full.
+    pub(crate) fn try_reserve_channel(&self) -> Result<OwnedSemaphorePermit, SshError> {
+        if !self.is_open() {
+            return Err(SshError::Closed);
+        }
+        self.inner
+            .channels
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::NoPermits => SshError::ChannelLimit,
+                TryAcquireError::Closed => SshError::Closed,
+            })
+    }
+
+    /// Wait in FIFO order for a channel slot, or until the connection ends.
+    pub(crate) async fn reserve_channel(&self) -> Result<OwnedSemaphorePermit, SshError> {
+        let mut state = self.subscribe();
+        tokio::select! {
+            biased;
+            _ = state.wait_for(|state| *state != ConnectionState::Connected) => Err(SshError::Closed),
+            permit = self.inner.channels.clone().acquire_owned() => {
+                permit.map_err(|_| SshError::Closed)
+            }
+        }
+    }
+
+    pub(crate) async fn open_channel(
+        &self,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<PendingChannel, SshError> {
         if !self.is_open() {
             return Err(SshError::Closed);
         }
@@ -659,7 +708,9 @@ impl SshConnection {
             tasks.retain(|task| !task.is_finished());
             tasks.push(task);
         }
-        Ok(receiver.await.map_err(|_| SshError::Closed)??)
+        let mut pending = receiver.await.map_err(|_| SshError::Closed)??;
+        pending.permit = Some(permit);
+        Ok(pending)
     }
 
     /// Disconnect every channel. Cancellation/timeout still closes the transport.
@@ -753,6 +804,9 @@ impl ConnectionLease {
 
 pub(crate) struct PendingChannel {
     pub(crate) channel: Option<Channel<client::Msg>>,
+    /// The channel's slot in the connection budget. Its owner releases it when
+    /// the channel ends; dropping an unconverted channel releases it here.
+    pub(crate) permit: Option<OwnedSemaphorePermit>,
     runtime: Handle,
 }
 
@@ -760,6 +814,7 @@ impl PendingChannel {
     fn new(channel: Channel<client::Msg>) -> Self {
         Self {
             channel: Some(channel),
+            permit: None,
             runtime: Handle::current(),
         }
     }

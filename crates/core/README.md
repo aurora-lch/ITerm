@@ -86,18 +86,24 @@ the same transport, following the server's remaining-method/partial-success repl
 confirmation, choose `ConfirmUnknown(known_hosts_path)` and provide an
 `Arc<dyn ConnectionHandler>`. Its `confirm_host_key` receives host, port, key
 algorithm and SHA-256 fingerprint and returns `Reject`, `AcceptOnce` or
-`AcceptAndStore`. A matching stored key proceeds without prompting. Changed keys,
-certificates and files with unsupported marker rules are rejected without asking
-or sending credentials. `HostKeyRejected.reason` distinguishes these cases.
+`AcceptAndStore`. A matching stored key proceeds without prompting. Changed or
+revoked keys, certificates and unreadable entries for this host are rejected
+without asking or sending credentials. `HostKeyRejected.reason` distinguishes
+these cases.
 
 `AcceptOnce` leaves the trust file untouched. `AcceptAndStore` rechecks it after
 confirmation and persists the actual handshake key before authentication. Core
 serializes its own file check/append operations and preserves existing entries;
-each inspection evaluates keys and marker rules from one file snapshot. A host
+this does not lock out external programs editing that file. Each inspection
+evaluates keys and marker rules from one file snapshot. A host
 with stored keys but no matching presented key is Changed even when the algorithm
-differs. Spaces/tabs and OpenSSH hashed hostnames are supported; files containing
-glob/negated host patterns are conservatively rejected alongside unsupported markers.
-this does not lock out external programs editing that file. File I/O runs on
+differs. Spaces/tabs, OpenSSH hashed hostnames, `*`/`?` wildcards and `!`
+negations follow OpenSSH: a matching negation excludes its line. A matching
+`@revoked` entry rejects that key (`Revoked`). `@cert-authority` entries (host
+certificates are refused anyway), unknown markers and malformed lines are
+skipped, so lines for other hosts never block a connection. A line that matches
+this host but whose key cannot be parsed fails closed (`UnsupportedKnownHosts`)
+instead of becoming first use. File I/O runs on
 Tokio's blocking pool and explicitly reports write/flush errors. Cancellation
 closes TCP and drops pending interaction, although an already-started blocking
 file operation may finish afterward. There is no automatic acceptance or key
@@ -345,6 +351,13 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
   upstream file API keep send-time deadlines. A server's
   subsystem rejection returns `SshError::RequestRejected("sftp")`; handshake
   protocol failures retain the underlying `SshError::Sftp` error.
+- A connection keeps at most `CHANNELS_PER_CONNECTION` (10, OpenSSH's default
+  `MaxSessions`) terminal and SFTP channels open. A terminal beyond it fails at
+  once with `SshError::ChannelLimit`; an SFTP or upload channel waits in FIFO
+  order for a free slot before its setup deadline starts. A slot is released when
+  its terminal is retired or its SFTP channel's bridge ends.
+  `SshConnection::available_channels()` reports the remaining room, and
+  `SessionManager` reuses a connection only while it has at least two free.
 - Each call creates an independent channel. Closing/dropping an SFTP client, or
   cancelling/timing out its setup, does not disconnect the terminal or another
   SFTP channel. Cleanup is best-effort asynchronous work; keep the runtime alive
@@ -428,11 +441,9 @@ uploading/downloading them does **not** require a local SFTP server.
 - `HostKeyPolicy::KnownHosts(path)` requires an existing matching OpenSSH
   known_hosts entry. Host and port are both checked, including `[host]:port`
   entries for nonstandard ports and hashed hostnames supported by russh. The core
-  does not add a key under this policy. Unknown or changed keys fail before authentication. Files
-  containing marker entries such as `@revoked` or `@cert-authority` are rejected
-  in full: russh's matcher does not enforce those markers. Use a marker-free
-  trust file or an independently verified fingerprint instead.
-  Glob and negated hostname patterns are likewise rejected conservatively.
+  does not add a key under this policy. Unknown, changed or revoked keys fail
+  before authentication. Wildcard/negated patterns, `@revoked` and skipped lines
+  behave as described under first-use trust above.
 - `HostKeyPolicy::Sha256Fingerprint(value)` requires the exact canonical
   `SHA256:…` public-key fingerprint. MD5 fingerprints and certificates are
   rejected. There is no accept-all policy.
