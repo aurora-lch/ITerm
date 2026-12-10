@@ -266,9 +266,9 @@ async fn slow_large_download_keeps_making_progress_across_request_deadlines() {
     let channel = ssh
         .open_sftp_with_options(SftpOptions {
             request_timeout_secs: 1,
-            // The fixture answers one READ per 125 ms in order; keep the
-            // read-ahead's queueing delay inside the 1 s request deadline.
-            max_concurrent_reads: 4,
+            // The fixture answers one READ per 125 ms in order, so the default
+            // 16-request read-ahead queues each READ for 2 s: twice the request
+            // deadline. Only the wait at the head of the queue may count.
             ..Default::default()
         })
         .await
@@ -637,4 +637,77 @@ async fn regression_remote_open_timeout_retires_channel_without_dropping_ssh() {
     server.allow_file_open.notify_one();
     terminal_roundtrip(&mut ssh).await;
     ssh.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_upload_keeps_making_progress_across_request_deadlines() {
+    // One WRITE acknowledgement per 125 ms: a full 16-request window queues
+    // each WRITE for 2 s, twice the request deadline.
+    let server = TestServer::start(Behavior::SlowWrite).await;
+    let ssh = server.connect().await;
+    let sftp = ssh
+        .open_sftp_with_options(SftpOptions {
+            request_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source");
+    let bytes: Vec<u8> = (0..768 * 1024 + 5).map(|i| (i % 251) as u8).collect();
+    tokio::fs::write(&input, &bytes).await.unwrap();
+    assert_eq!(
+        upload_file(&sftp, &input, "/slow-upload", Overwrite::Deny)
+            .await
+            .unwrap(),
+        bytes.len() as u64
+    );
+    assert_eq!(server.files.lock().unwrap()["/slow-upload"], bytes);
+    // Once streaming ends, ordinary requests use the short deadline again.
+    assert!(sftp.metadata("/slow-upload").await.is_ok());
+}
+
+#[tokio::test]
+async fn slow_resumable_download_keeps_making_progress_across_request_deadlines() {
+    let server = TestServer::start(Behavior::SlowRead).await;
+    let bytes: Vec<u8> = (0..6 * 1024 * 1024 + 17).map(|i| (i % 241) as u8).collect();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/slow".into(), bytes.clone());
+    let ssh = server.connect().await;
+    let channel = ssh
+        .open_sftp_with_options(SftpOptions {
+            request_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial");
+    let mut partial = tokio::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+        .unwrap();
+    let (_pause, paused) = tokio::sync::watch::channel(false);
+    let outcome = iterm_core::sftp::download_resumable(
+        channel,
+        "/slow",
+        &mut partial,
+        iterm_core::sftp::DownloadStart::Create,
+        paused,
+        |_, _| {},
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        iterm_core::sftp::DownloadOutcome::Complete(bytes.len() as u64)
+    );
+    assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
 }

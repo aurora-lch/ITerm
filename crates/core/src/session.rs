@@ -413,16 +413,26 @@ impl SessionManager {
             None
         };
         if reuse == ConnectionReuse::Reuse {
-            let registry = locked(&self.inner.registry);
-            registry.ensure_running()?;
-            if let Some(connection) = registry
-                .reuse
-                .get(&key)
-                .and_then(|slot| slot.connection.upgrade())
-                .map(SshConnection::from_inner)
-                .filter(SshConnection::is_open)
-            {
-                return Ok(connection);
+            let cached = {
+                let registry = locked(&self.inner.registry);
+                registry.ensure_running()?;
+                registry
+                    .reuse
+                    .get(&key)
+                    .and_then(|slot| slot.connection.upgrade())
+                    .map(SshConnection::from_inner)
+                    .filter(SshConnection::is_open)
+            };
+            if let Some(connection) = cached {
+                // A half-open transport still reports Connected until keepalives
+                // expire. Only a transport that answers now is reused; otherwise
+                // a fresh connection replaces it in the reuse slot. The stale one
+                // is left to its keepalive so sibling channels are not cut early.
+                match self.until_shutdown(connection.probe()).await {
+                    Ok(()) => return Ok(connection),
+                    Err(SessionError::ShuttingDown) => return Err(SessionError::ShuttingDown),
+                    Err(_) => {}
+                }
             }
         }
         let connection = self

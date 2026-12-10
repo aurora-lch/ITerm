@@ -326,6 +326,25 @@ impl Relay {
             async move {
                 let (mut client, _) = listener.accept().await.unwrap();
                 let mut upstream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                // Only the first connection can be paused. Later ones, such as a
+                // replacement transport, pass straight through.
+                struct AbortOnDrop(JoinHandle<()>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
+                }
+                let _later = AbortOnDrop(tokio::spawn(async move {
+                    while let Ok((mut client, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            if let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", port)).await
+                            {
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                            }
+                        });
+                    }
+                }));
                 tokio::select! {
                     _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => return,
                     _ = pause.notified() => {},
@@ -626,5 +645,56 @@ async fn keepalive_detects_blackhole_and_invalidates_every_channel_without_recon
     ));
     assert!(timeout(DEADLINE, reading).await.unwrap().is_err());
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    manager.shutdown().await;
+}
+
+#[test]
+fn keepalive_is_enabled_by_default() {
+    let config = iterm_core::ssh::SshConfig::new(
+        "example.com",
+        "user",
+        HostKeyPolicy::Sha256Fingerprint("SHA256:unused".into()),
+    );
+    assert_eq!(config.keepalive, Some(KeepaliveConfig::default()));
+    assert_eq!(
+        KeepaliveConfig::default(),
+        KeepaliveConfig {
+            interval: Duration::from_secs(15),
+            max_missed: 3,
+        }
+    );
+}
+
+#[tokio::test]
+async fn reuse_replaces_a_half_open_transport_that_no_longer_answers() {
+    let server = TestServer::start(Mode::Password).await;
+    let mut config = server.config();
+    let relay = Relay::start(config.port).await;
+    config.port = relay.port;
+    // Bound the liveness probe (min of this and 5 s) to keep the test short.
+    config.connect_timeout = Duration::from_secs(2);
+    let manager = SessionManager::new();
+    let stale = manager.connect(config.clone(), password()).await.unwrap();
+    relay.pause.notify_one();
+    timeout(DEADLINE, relay.paused.notified()).await.unwrap();
+
+    let fresh = timeout(DEADLINE, manager.connect(config.clone(), password()))
+        .await
+        .expect("reuse waited on a transport that stopped answering")
+        .unwrap();
+    assert_ne!(fresh.id(), stale.id());
+    // The stale transport is left to its keepalive, not closed by reuse.
+    assert_eq!(stale.state(), ConnectionState::Connected);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+
+    let again = manager.connect(config, password()).await.unwrap();
+    assert_eq!(again.id(), fresh.id());
+    again
+        .open_terminal(TerminalOptions::default())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     manager.shutdown().await;
 }

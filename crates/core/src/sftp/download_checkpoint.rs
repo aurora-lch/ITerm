@@ -10,7 +10,7 @@ use tokio::{
 };
 
 use super::{
-    SftpSession, TransferError,
+    Pipeline, SftpSession, TransferError,
     download::{check_metadata, initial_attributes, source_changed},
     fs,
     protocol::FileAttributes,
@@ -85,8 +85,16 @@ pub async fn download_resumable(
         let opened = until_pause(&mut paused, async {
             let mut source = session.open(remote_path).await?;
             let attributes = initial_attributes(&source).await?;
-            let (record, hash) =
-                verify_start(start, partial, &mut source, &attributes, &mut buffer).await?;
+            let pipeline = session.pipeline();
+            let (record, hash) = verify_start(
+                start,
+                partial,
+                &mut source,
+                &attributes,
+                &mut buffer,
+                &pipeline,
+            )
+            .await?;
             Ok::<_, TransferError>((source, attributes, record, hash))
         })
         .await;
@@ -103,8 +111,9 @@ pub async fn download_resumable(
         save(partial, done, &hash, &mut record, &mut checkpoint).await?;
         progress(done, total);
 
+        let pipeline = session.pipeline();
         loop {
-            let read = until_pause(&mut paused, source.read(&mut buffer)).await;
+            let read = until_pause(&mut paused, pipeline.read(&mut source, &mut buffer)).await;
             let count = match read {
                 None => break,
                 Some(Err(error)) => {
@@ -112,7 +121,7 @@ pub async fn download_resumable(
                     if done > record.completed {
                         save(partial, done, &hash, &mut record, &mut checkpoint).await?;
                     }
-                    return Err(error.into());
+                    return Err(error);
                 }
                 Some(Ok(0)) => {
                     if total.is_some_and(|size| done != size) {
@@ -122,8 +131,11 @@ pub async fn download_resumable(
                         )
                         .into());
                     }
-                    let Some(checked) =
-                        until_pause(&mut paused, check_metadata(&source, &attributes)).await
+                    let Some(checked) = until_pause(
+                        &mut paused,
+                        pipeline.wait(check_metadata(&source, &attributes)),
+                    )
+                    .await
                     else {
                         break;
                     };
@@ -131,7 +143,10 @@ pub async fn download_resumable(
                     if done > record.completed {
                         save(partial, done, &hash, &mut record, &mut checkpoint).await?;
                     }
-                    let Some(closed) = until_pause(&mut paused, source.close()).await else {
+                    // Discarded read-ahead requests can still precede CLOSE.
+                    let Some(closed) =
+                        until_pause(&mut paused, pipeline.wait(source.close())).await
+                    else {
                         break;
                     };
                     closed?;
@@ -203,15 +218,16 @@ async fn verify_start(
     source: &mut fs::File,
     attributes: &FileAttributes,
     buffer: &mut [u8],
-) -> io::Result<(DownloadCheckpoint, Sha256)> {
+    pipeline: &Pipeline<'_>,
+) -> Result<(DownloadCheckpoint, Sha256), TransferError> {
     let meta = partial.metadata().await?;
     if !meta.is_file() {
-        return Err(invalid_partial());
+        return Err(invalid_partial().into());
     }
     let mut hash = Sha256::new();
     let DownloadStart::Resume { checkpoint, strict } = start else {
         if meta.len() != 0 {
-            return Err(invalid_partial());
+            return Err(invalid_partial().into());
         }
         return Ok((
             DownloadCheckpoint {
@@ -233,10 +249,10 @@ async fn verify_start(
             .or(checkpoint.size)
             .is_some_and(|len| offset > len)
     {
-        return Err(source_changed());
+        return Err(source_changed().into());
     }
     if offset > meta.len() {
-        return Err(invalid_partial());
+        return Err(invalid_partial().into());
     }
     partial.seek(SeekFrom::Start(0)).await?;
     let mut remaining = offset;
@@ -247,10 +263,10 @@ async fn verify_start(
         remaining -= count as u64;
     }
     if <[u8; 32]>::from(hash.clone().finalize()) != checkpoint.sha256 {
-        return Err(invalid_partial());
+        return Err(invalid_partial().into());
     }
     if strict || size.is_none() || time.is_none() {
-        verify_prefix(source, buffer, offset, &hash).await?;
+        verify_prefix(source, buffer, offset, &hash, pipeline).await?;
     } else if offset > 0 {
         let first = if offset <= 2 * SAMPLE_BYTES {
             offset
@@ -266,9 +282,9 @@ async fn verify_start(
             let len = length as usize;
             partial.seek(SeekFrom::Start(start)).await?;
             partial.read_exact(&mut local[..len]).await?;
-            read_sample(source, start, &mut remote[..len]).await?;
+            read_sample(source, start, &mut remote[..len], pipeline).await?;
             if local[..len] != remote[..len] {
-                return Err(source_changed());
+                return Err(source_changed().into());
             }
         }
     }
@@ -281,12 +297,13 @@ async fn read_sample(
     source: &mut fs::File,
     mut offset: u64,
     mut bytes: &mut [u8],
-) -> io::Result<()> {
+    pipeline: &Pipeline<'_>,
+) -> Result<(), TransferError> {
     while !bytes.is_empty() {
         source.seek(SeekFrom::Start(offset)).await?;
-        let count = source.read(bytes).await?;
+        let count = pipeline.read(source, bytes).await?;
         if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         offset += count as u64;
         bytes = &mut bytes[count..];
@@ -299,16 +316,20 @@ async fn verify_prefix(
     buffer: &mut [u8],
     mut remaining: u64,
     expected: &Sha256,
-) -> io::Result<()> {
+    pipeline: &Pipeline<'_>,
+) -> Result<(), TransferError> {
     let mut actual = Sha256::new();
     while remaining > 0 {
-        let count = remaining.min(buffer.len() as u64) as usize;
-        source.read_exact(&mut buffer[..count]).await?;
+        let wanted = remaining.min(buffer.len() as u64) as usize;
+        let count = pipeline.read(source, &mut buffer[..wanted]).await?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
         actual.update(&buffer[..count]);
         remaining -= count as u64;
     }
     if actual.finalize() != expected.clone().finalize() {
-        return Err(source_changed());
+        return Err(source_changed().into());
     }
     Ok(())
 }

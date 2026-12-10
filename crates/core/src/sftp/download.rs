@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{self, AsyncWriteExt};
 
 use super::{
     BUFFER_SIZE, SftpError, SftpSession, TransferError, fs,
@@ -19,6 +19,9 @@ pub(super) async fn download_with_destination(
 ) -> Result<u64, TransferError> {
     transfer(&session.transport, async {
         let mut source = session.open(remote_path).await?;
+        // Requests discarded after a short read or EOF stay queued on the server,
+        // so the EOF check and CLOSE also wait under stall deadlines.
+        let mut pipeline = None;
         let copied = async {
             let original = initial_attributes(&source).await?;
             let total = original.size;
@@ -27,7 +30,16 @@ pub(super) async fn download_with_destination(
                 report(0, total);
             }
             let mut buffer = vec![0u8; BUFFER_SIZE];
-            let mut read = read_chunk(&mut source, &mut buffer, &original, done).await?;
+            let pipeline = pipeline.insert(session.pipeline());
+            let mut read = pipeline.read(&mut source, &mut buffer).await?;
+            check_bounds(&original, done, read)?;
+            if read == 0 {
+                // Validate an empty source before the destination can be truncated.
+                pipeline.wait(check_eof(&source, &original, done)).await?;
+                let mut destination = destination.await?;
+                destination.flush().await?;
+                return Ok(0);
+            }
             let mut destination = destination.await?;
             while read > 0 {
                 destination.write_all(&buffer[..read]).await?;
@@ -36,13 +48,18 @@ pub(super) async fn download_with_destination(
                     destination.flush().await?;
                     report(done, total);
                 }
-                read = read_chunk(&mut source, &mut buffer, &original, done).await?;
+                read = pipeline.read(&mut source, &mut buffer).await?;
+                check_bounds(&original, done, read)?;
             }
+            pipeline.wait(check_eof(&source, &original, done)).await?;
             destination.flush().await?;
-            Ok::<u64, io::Error>(done)
+            Ok::<u64, TransferError>(done)
         }
         .await;
-        let closed = source.close().await;
+        let closed = match &pipeline {
+            Some(pipeline) => pipeline.wait(source.close()).await,
+            None => source.close().await.map_err(TransferError::from),
+        };
         let bytes = copied?;
         closed?;
         Ok(bytes)
@@ -65,31 +82,27 @@ pub(super) async fn initial_attributes(source: &fs::File) -> io::Result<FileAttr
     }
 }
 
-/// Read the next chunk after `done` bytes, checking it against the size and
-/// modification time observed when the file was opened.
-async fn read_chunk(
-    source: &mut fs::File,
-    buffer: &mut [u8],
-    original: &FileAttributes,
-    done: u64,
-) -> io::Result<usize> {
-    let count = source.read(buffer).await?;
-    if count == 0 {
-        check_metadata(source, original).await?;
+/// Reject a chunk that extends past the size observed when the file was opened.
+fn check_bounds(original: &FileAttributes, done: u64, count: usize) -> io::Result<()> {
+    if original
+        .size
+        .is_some_and(|total| done + count as u64 > total)
+    {
+        return Err(source_changed());
     }
-    if let Some(total) = original.size {
-        let end = done + count as u64;
-        if end > total {
-            return Err(source_changed());
-        }
-        if count == 0 && end < total {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "download ended before the reported source size",
-            ));
-        }
+    Ok(())
+}
+
+/// At EOF, the source must be unchanged and as long as it was when opened.
+async fn check_eof(source: &fs::File, original: &FileAttributes, done: u64) -> io::Result<()> {
+    check_metadata(source, original).await?;
+    if original.size.is_some_and(|size| done < size) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "download ended before the reported source size",
+        ));
     }
-    Ok(count)
+    Ok(())
 }
 
 pub(super) async fn check_metadata(source: &fs::File, original: &FileAttributes) -> io::Result<()> {

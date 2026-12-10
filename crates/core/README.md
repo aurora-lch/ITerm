@@ -104,9 +104,11 @@ file operation may finish afterward. There is no automatic acceptance or key
 replacement. Without a handler, unknown-host confirmation returns
 `InteractionRequired`.
 
-Enable SSH-level keepalive with `config.keepalive = Some(KeepaliveConfig {
-interval, max_missed })`; both values must be nonzero. The default is `None`.
-These settings drive russh's keepalive/no-response detection and participate in
+SSH-level keepalive is enabled by default (`KeepaliveConfig::default()`: a probe
+after 15 seconds of silence, failure after 3 unanswered probes), so half-open TCP
+connections left by sleep, network changes or NAT expiry are detected. Override it
+with `config.keepalive = Some(KeepaliveConfig { interval, max_missed })`; both
+values must be nonzero. Set `None` to disable it. These settings drive russh's keepalive/no-response detection and participate in
 connection reuse identity. Incoming traffic counts as liveness. Failure uses the
 existing connection/channel failure path and never reconnects or restores a shell.
 Once authentication completes, a continuously blocked TCP write is also bounded by
@@ -184,7 +186,7 @@ identity uses the supplied profile label; method order is significant. Live
 connections do not recheck changed agent contents or key/trust files. Disconnect
 or request an independent connection to apply those changes. Existing constructors
 remain available; code using a full SshConfig struct literal must supply the new
-`keepalive` field (normally `None`).
+`keepalive` field (normally `Some(KeepaliveConfig::default())`).
 
 ## Session ownership and connection reuse
 
@@ -195,7 +197,10 @@ required. Typed `ConnectionId`, `TerminalId` and `TransferId` identify resources
 - `connect(config, auth)` reuses a live connection with identical configuration
   and authentication identity, including username, trust policy and credentials.
   Concurrent requests for that identity serialize setup and share a successful
-  connection. `connect_with_reuse(..., ConnectionReuse::Independent)` explicitly
+  connection. Before reuse, the transport must answer an SSH ping within
+  `min(connect_timeout, 5s)`; otherwise a fresh connection replaces it in the
+  reuse slot and the stale one is left to its keepalive.
+  `connect_with_reuse(..., ConnectionReuse::Independent)` explicitly
   creates another transport. Terminal size/type are per channel.
 - Reuse is based on exact configured values, not DNS aliases. File paths are
   made absolute. Private-key identity uses the configured key path and passphrase;
@@ -328,9 +333,16 @@ opens require the appropriate upstream API, such as `sftp.create(path)`.
 
 - `open_sftp()` defaults to a 15-second total deadline for channel opening,
   subsystem acknowledgement and protocol initialization, and 10 seconds for each
-  SFTP request. A shorter request timeout reduces read-ahead proportionally
-  so a sequential server has fewer speculative requests queued. Use `open_sftp_with_options(SftpOptions { setup_timeout,
-  request_timeout_secs })` to override them; neither may be zero. A server's
+  SFTP request. Use `open_sftp_with_options(SftpOptions { setup_timeout,
+  request_timeout_secs, max_concurrent_reads })` to override them; none may be zero.
+  The upstream client starts each request timer when the request is sent. The
+  transfer helpers (`upload_file`, `download_file`, `download_to_file*`,
+  `download_resumable`) instead fail when the channel receives nothing for
+  `request_timeout_secs`, so a slow link is not failed by read-ahead queueing.
+  While a helper streams, its requests and any other requests on the same
+  session use the extended backstop `request_timeout_secs * (window + 1)`,
+  which also bounds a single lost reply amid other traffic. Direct reads through the
+  upstream file API keep send-time deadlines. A server's
   subsystem rejection returns `SshError::RequestRejected("sftp")`; handshake
   protocol failures retain the underlying `SshError::Sftp` error.
 - Each call creates an independent channel. Closing/dropping an SFTP client, or

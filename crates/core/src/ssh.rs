@@ -42,12 +42,24 @@ use tokio::{
 
 const SETUP_OUTPUT_LIMIT: usize = 1024 * 1024;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for confirming that an idle transport still answers.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// SSH-level silent-peer detection. Incoming traffic also proves liveness.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeepaliveConfig {
     pub interval: Duration,
     pub max_missed: usize,
+}
+
+impl Default for KeepaliveConfig {
+    /// Probe after 15 seconds of silence; fail after three unanswered probes.
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(15),
+            max_missed: 3,
+        }
+    }
 }
 
 impl KeepaliveConfig {
@@ -81,13 +93,14 @@ pub struct SshConfig {
     /// Bounds connection setup (DNS through authentication), and separately each
     /// terminal's PTY/shell setup. Legacy SshSession uses one combined deadline.
     pub connect_timeout: Duration,
-    /// Disabled by default. SSH keepalives detect a silent/unresponsive peer;
+    /// [`KeepaliveConfig::default`] unless set to `None`. SSH keepalives detect a
+    /// silent peer or half-open TCP connection (sleep, network change, NAT expiry);
     /// failure ends this connection and never triggers reconnection.
     pub keepalive: Option<KeepaliveConfig>,
 }
 
 impl SshConfig {
-    /// Use port 22 and a 15-second total setup deadline.
+    /// Use port 22, a 15-second total setup deadline and default keepalives.
     pub fn new(
         host: impl Into<String>,
         username: impl Into<String>,
@@ -99,7 +112,7 @@ impl SshConfig {
             username: username.into(),
             host_key,
             connect_timeout: Duration::from_secs(15),
-            keepalive: None,
+            keepalive: Some(KeepaliveConfig::default()),
         }
     }
 
@@ -687,6 +700,21 @@ impl SshConnection {
         })
         .await
         .map_err(|_| SshError::Timeout)?
+    }
+
+    /// Confirm the peer still answers before handing out an idle transport.
+    /// Keepalives detect a dead peer only after several intervals.
+    pub(crate) async fn probe(&self) -> Result<(), SshError> {
+        let limit = self.inner.setup_timeout.min(PROBE_TIMEOUT);
+        timeout(limit, self.inner.connection.send_ping())
+            .await
+            .map_err(|_| SshError::Timeout)??;
+        // A closed transport also completes the ping without a reply.
+        if self.is_open() {
+            Ok(())
+        } else {
+            Err(SshError::Closed)
+        }
     }
 
     pub(crate) fn close_now(&self) {

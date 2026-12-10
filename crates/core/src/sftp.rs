@@ -5,16 +5,27 @@
 //! application owns the Tokio runtime. The legacy [`crate::ssh::SshSession`]
 //! wrapper still disconnects all channels when it is dropped.
 
-use std::{future::Future, ops::Deref, path::Path, time::Duration};
+use std::{
+    future::Future,
+    ops::Deref,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use russh::ChannelMsg;
 use tokio::{
     fs::OpenOptions,
-    io,
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     task::{AbortHandle, JoinHandle},
 };
 
-use crate::ssh::{ConnectionId, ConnectionLease, SshConnection, SshError};
+use crate::ssh::{ConnectionId, ConnectionLease, SshConnection, SshError, locked};
 
 mod download;
 use download::download_with_destination;
@@ -40,6 +51,7 @@ pub use russh_sftp::{
 pub struct SftpSession {
     inner: russh_sftp::client::SftpSession,
     transport: Transport,
+    deadlines: Deadlines,
 }
 
 impl Deref for SftpSession {
@@ -55,13 +67,29 @@ impl SftpSession {
         connection: &SshConnection,
         options: &SftpOptions,
     ) -> Result<Self, SshError> {
+        let deadlines = Deadlines::new(options);
         options
             .open_client(connection, |stream, config, transport| async move {
                 let inner =
                     russh_sftp::client::SftpSession::new_with_config(stream, config).await?;
-                Ok(Self { inner, transport })
+                Ok(Self {
+                    inner,
+                    transport,
+                    deadlines,
+                })
             })
             .await
+    }
+
+    /// Stream with stall deadlines. While the guard lives, requests sent on
+    /// this session use the upstream backstop rather than a send-time timer.
+    fn pipeline(&self) -> Pipeline<'_> {
+        let mut active = locked(&self.deadlines.active);
+        if *active == 0 {
+            self.inner.set_timeout(self.deadlines.backstop_secs);
+        }
+        *active += 1;
+        Pipeline(self)
     }
 
     pub fn connection_id(&self) -> ConnectionId {
@@ -77,6 +105,111 @@ impl SftpSession {
     }
 }
 
+/// Request deadlines for a filesystem session. russh-sftp starts each timer
+/// when the request is sent, so a READ or WRITE queued behind a full window on
+/// a slow link would expire although replies keep arriving. Streaming helpers
+/// instead fail only when the channel delivers nothing for a whole request
+/// deadline, keeping the upstream per-request timer as a backstop.
+struct Deadlines {
+    request: Duration,
+    request_secs: u64,
+    backstop_secs: u64,
+    active: StdMutex<usize>,
+}
+
+impl Deadlines {
+    fn new(options: &SftpOptions) -> Self {
+        let depth = options
+            .max_concurrent_reads
+            .max(russh_sftp::client::Config::default().max_concurrent_writes);
+        Self {
+            request: Duration::from_secs(options.request_timeout_secs),
+            request_secs: options.request_timeout_secs,
+            backstop_secs: options
+                .request_timeout_secs
+                .saturating_mul(depth as u64 + 1),
+            active: StdMutex::new(0),
+        }
+    }
+}
+
+/// Restores the per-request deadline when the last streaming helper ends.
+struct Pipeline<'a>(&'a SftpSession);
+
+impl Pipeline<'_> {
+    /// Wait for a pipelined operation while the channel keeps receiving data.
+    /// Replies to requests that the client already discarded (after a short
+    /// read or EOF) still count: the server is answering in order.
+    async fn wait<T>(
+        &self,
+        operation: impl Future<Output = io::Result<T>>,
+    ) -> Result<T, TransferError> {
+        let received = &self.0.transport.received;
+        let mut operation = std::pin::pin!(operation);
+        loop {
+            let seen = received.load(Ordering::Relaxed);
+            match tokio::time::timeout(self.0.deadlines.request, &mut operation).await {
+                Ok(result) => return Ok(result?),
+                Err(_) if received.load(Ordering::Relaxed) != seen => {}
+                Err(_) => return Err(SftpError::Timeout.into()),
+            }
+        }
+    }
+
+    async fn read(&self, source: &mut fs::File, buffer: &mut [u8]) -> Result<usize, TransferError> {
+        self.wait(source.read(buffer)).await
+    }
+}
+
+impl Drop for Pipeline<'_> {
+    fn drop(&mut self) {
+        let session = self.0;
+        let mut active = locked(&session.deadlines.active);
+        *active -= 1;
+        if *active == 0 {
+            session.inner.set_timeout(session.deadlines.request_secs);
+        }
+    }
+}
+
+/// Counts bytes the bridge receives from the server on one SFTP channel.
+struct Counted<S> {
+    stream: S,
+    received: Arc<AtomicU64>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buffer);
+        let count = buffer.filled().len() - before;
+        if count > 0 {
+            self.received.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// How long a dropped channel may spend delivering its EOF before the bridge
 /// is aborted. A peer that stopped reading cannot hold the connection lease.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -87,6 +220,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 pub(crate) struct Transport {
     bridge: Option<JoinHandle<()>>,
     lease: ConnectionLease,
+    received: Arc<AtomicU64>,
 }
 
 impl Transport {
@@ -241,7 +375,32 @@ pub async fn upload_file(
                 Overwrite::Allow => russh_sftp::protocol::OpenFlags::TRUNCATE,
             };
         let mut destination = session.open_with_flags(remote_path, flags).await?;
-        let copied = io::copy(&mut source, &mut destination).await;
+        let copied = async {
+            let pipeline = session.pipeline();
+            let mut buffer = vec![0u8; BUFFER_SIZE];
+            let mut bytes = 0u64;
+            loop {
+                let count = source.read(&mut buffer).await?;
+                if count == 0 {
+                    break;
+                }
+                let mut written = 0;
+                while written < count {
+                    // A full window waits only for its oldest acknowledgement.
+                    let accepted = pipeline
+                        .wait(destination.write(&buffer[written..count]))
+                        .await?;
+                    if accepted == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                    }
+                    written += accepted;
+                }
+                bytes += count as u64;
+            }
+            pipeline.wait(destination.flush()).await?;
+            Ok::<u64, TransferError>(bytes)
+        }
+        .await;
         // Attempt handle cleanup even on copy failure; the primary error wins.
         let closed = destination.close().await;
         let bytes = copied?;
@@ -321,12 +480,16 @@ pub struct SftpOptions {
     /// Bounds channel opening, the subsystem acknowledgement, and SFTP init.
     pub setup_timeout: Duration,
     /// Nonzero timeout for each SFTP protocol request, in whole seconds.
-    /// The deadline starts when the request is sent, as in russh-sftp.
+    /// Ordinary requests count from when they are sent, as in russh-sftp. The
+    /// streaming transfer helpers instead fail when the channel receives nothing
+    /// for this long, so a slow link is not limited by read-ahead depth. A single
+    /// lost reply amid other traffic is then caught by the upstream backstop,
+    /// `request_timeout_secs * (window + 1)`.
     pub request_timeout_secs: u64,
     /// Nonzero number of READ requests a filesystem session prefetches per file.
-    /// Prefetched requests wait behind earlier ones on a sequential server, so
-    /// keep `max_concurrent_reads` times the server's per-READ service time
-    /// below `request_timeout_secs`.
+    /// Direct reads through the russh-sftp API still use send-time deadlines, so
+    /// keep `max_concurrent_reads` times the per-READ service time below
+    /// `request_timeout_secs` when reading files without the transfer helpers.
     pub max_concurrent_reads: usize,
 }
 
@@ -408,7 +571,11 @@ async fn subsystem_stream(
     // Keep an independently abortable transport through initialization. Unlike
     // the SDK's queued shutdown sentinel, abort interrupts a zero-window write.
     let (client_stream, mut bridge_stream) = io::duplex(64 * 1024);
-    let mut ssh_stream = channel.into_stream();
+    let received = Arc::new(AtomicU64::new(0));
+    let mut ssh_stream = Counted {
+        stream: channel.into_stream(),
+        received: received.clone(),
+    };
     struct RetireLease(ConnectionLease);
     impl Drop for RetireLease {
         fn drop(&mut self) {
@@ -423,6 +590,7 @@ async fn subsystem_stream(
     let transport = Transport {
         bridge: Some(bridge),
         lease,
+        received,
     };
     Ok((client_stream, transport))
 }
