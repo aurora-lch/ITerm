@@ -56,13 +56,15 @@ disk image (`ITerm-macOS-dmg`).
 ## Interface language
 
 At startup the client picks the first supported language in the system's preferred
-language list. English and Simplified Chinese are available. If neither matches,
-the client uses English. Restart the app after changing your language preferences.
+language list. It supports English, French, German, Japanese, Korean, Spanish,
+Simplified Chinese, and Traditional Chinese. If none matches, the client uses
+English. Restart the app after changing your language preferences.
 
 ITerm loads Fluent (`.ftl`) translations from `ITerm.app/Contents/Resources/locales/`
 on macOS and from `locales` next to the executable on Windows. During development,
 `cargo run` can read the package's `locales` directory directly. Restart ITerm to
-load updated translations. Missing messages in the selected language fall back to English.
+load updated translations. Missing translations in ITerm and in built-in GPUI
+controls fall back to English.
 When adding a shared SSH message, add its ID to the check in `tests/localization.rs`.
 
 ## Open a local terminal

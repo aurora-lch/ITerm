@@ -95,12 +95,23 @@ fn message_arguments(source: &str) -> BTreeMap<&str, BTreeSet<&str>> {
     messages
 }
 
+fn desktop_locales() -> BTreeSet<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect()
+}
+
 #[test]
 fn desktop_translations_preserve_all_message_ids_and_arguments() {
-    assert_eq!(
-        message_arguments(&source("en")),
-        message_arguments(&source("zh-Hans"))
-    );
+    let english = source("en");
+    let expected = message_arguments(&english);
+    for locale in desktop_locales() {
+        assert_eq!(message_arguments(&source(&locale)), expected, "{locale}");
+    }
 }
 
 #[test]
@@ -111,6 +122,15 @@ fn transfer_messages_preserve_filenames_and_format_byte_counts() {
         ("en", 2, "2 bytes)"),
         ("zh-Hans", 1, "1 字节"),
         ("zh-Hans", 2, "2 字节"),
+        ("zh-Hant", 2, "2 位元組"),
+        ("de", 2, "2 Byte)"),
+        ("es", 1, "1 byte)"),
+        ("es", 2, "2 bytes)"),
+        ("fr", 0, "0 octet)"),
+        ("fr", 1, "1 octet)"),
+        ("fr", 2, "2 octets)"),
+        ("ja", 2, "2 バイト"),
+        ("ko", 2, "2바이트"),
     ] {
         let messages = bundle(locale);
         let mut args = FluentArgs::new();

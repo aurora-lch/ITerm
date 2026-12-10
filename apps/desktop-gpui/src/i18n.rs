@@ -5,7 +5,6 @@ use std::{
 };
 
 use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
-use unic_langid::LanguageIdentifier;
 
 mod locale_files;
 
@@ -31,48 +30,19 @@ fn locales_dir() -> PathBuf {
     packaged
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
-    English,
-    SimplifiedChinese,
-}
-
-impl Language {
-    fn select(preferences: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-        preferences
-            .into_iter()
-            .find_map(|tag| {
-                // Unicode and private-use extensions do not affect the UI script.
-                let subtags: Vec<_> = tag
-                    .as_ref()
-                    .split(['-', '_'])
-                    .take_while(|s| s.len() != 1)
-                    .collect();
-                let mut locale: LanguageIdentifier = subtags.join("-").parse().ok()?;
-                let language = locale.language;
-                locale.maximize();
-                match (language.as_str(), locale.script?.as_str()) {
-                    ("en", "Latn") => Some(Self::English),
-                    ("zh", "Hans") => Some(Self::SimplifiedChinese),
-                    _ => None,
-                }
-            })
-            .unwrap_or(Self::English)
-    }
-}
-
-static LANGUAGE: LazyLock<Language> = LazyLock::new(|| {
+fn locale() -> &'static str {
     if cfg!(test) {
-        Language::English
+        "en"
     } else {
-        Language::select(sys_locale::get_locales())
+        iterm_files::ui_locale()
     }
-});
+}
 
 pub(crate) fn component_locale() -> &'static str {
-    match *LANGUAGE {
-        Language::English => "en",
-        Language::SimplifiedChinese => "zh-CN",
+    match locale() {
+        "zh-Hans" => "zh-CN",
+        "zh-Hant" => "zh-TW",
+        tag => tag,
     }
 }
 
@@ -80,7 +50,7 @@ type Bundle = FluentBundle<FluentResource>;
 
 fn load_bundle(locales: &Path, tag: &str) -> Bundle {
     let mut bundle = Bundle::new_concurrent(vec![tag.parse().expect("valid bundled language tag")]);
-    // Both UI languages are LTR. Keep interpolated paths, fingerprints and diagnostics verbatim.
+    // All supported UI languages are LTR. Keep interpolated paths, fingerprints and diagnostics verbatim.
     bundle.set_use_isolating(false);
     let directory = locales.join(tag);
     for name in locale_files::CATALOG_FILES {
@@ -107,11 +77,10 @@ struct Catalogs {
 }
 
 impl Catalogs {
-    fn load(locales: &Path, language: Language) -> Self {
+    fn load(locales: &Path, tag: &str) -> Self {
         Self {
             english: load_bundle(locales, "en"),
-            selected: (language == Language::SimplifiedChinese)
-                .then(|| load_bundle(locales, "zh-Hans")),
+            selected: (tag != "en").then(|| load_bundle(locales, tag)),
         }
     }
 
@@ -129,7 +98,7 @@ impl Catalogs {
     }
 }
 
-static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| Catalogs::load(&locales_dir(), *LANGUAGE));
+static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| Catalogs::load(&locales_dir(), locale()));
 
 pub(crate) fn tr(id: &str) -> String {
     CATALOGS.format(id, None)
@@ -150,32 +119,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_the_first_supported_language_and_script() {
-        for (preferences, expected) in [
-            (vec!["fr-FR", "zh-CN", "en-GB"], Language::SimplifiedChinese),
-            (vec!["zh-SG"], Language::SimplifiedChinese),
-            (vec!["zh-Hans-TW"], Language::SimplifiedChinese),
-            (vec!["zh"], Language::SimplifiedChinese),
-            (vec!["zh-CN-u-nu-latn"], Language::SimplifiedChinese),
-            (
-                vec!["zh-Hant-CN", "zh-TW", "zh-HK", "zh-MO"],
-                Language::English,
-            ),
-            (vec!["zh-TW", "zh-Hans"], Language::SimplifiedChinese),
-            (vec!["en-AU", "zh-CN"], Language::English),
-            (vec!["en-Shaw", "zh-CN"], Language::SimplifiedChinese),
-            (vec!["unknown!", "ja-JP"], Language::English),
-            (vec![], Language::English),
-        ] {
-            assert_eq!(
-                Language::select(preferences.iter().copied()),
-                expected,
-                "{preferences:?}"
-            );
-        }
-    }
-
-    #[test]
     fn missing_translation_uses_english_with_original_arguments() {
         let app = tempfile::tempdir().unwrap();
         let (executable, locales) = if cfg!(target_os = "macos") {
@@ -191,7 +134,7 @@ mod tests {
         }
         fs::write(locales.join("en/files.ftl"), "open = Open { $path }").unwrap();
         fs::write(locales.join("zh-Hans/main.ftl"), "close = 关闭").unwrap();
-        let catalogs = Catalogs::load(&packaged_locales(&executable), Language::SimplifiedChinese);
+        let catalogs = Catalogs::load(&packaged_locales(&executable), "zh-Hans");
         let args = FluentArgs::from_iter([("path", "/资料/{a}.txt")]);
         assert_eq!(catalogs.format("open", Some(&args)), "Open /资料/{a}.txt");
         assert_eq!(catalogs.format("close", None), "关闭");
@@ -200,7 +143,7 @@ mod tests {
     #[test]
     fn upload_counts_and_filenames_are_formatted_in_the_selected_language() {
         let locales = locales_dir();
-        let english = Catalogs::load(&locales, Language::English);
+        let english = Catalogs::load(&locales, "en");
         let mut args = FluentArgs::new();
         args.set("name", "资料/{a}.bin");
         args.set("count", 1);
@@ -214,7 +157,7 @@ mod tests {
             "Uploaded 资料/{a}.bin (2 bytes)."
         );
 
-        let chinese = Catalogs::load(&locales, Language::SimplifiedChinese);
+        let chinese = Catalogs::load(&locales, "zh-Hans");
         assert_eq!(
             chinese.format("files-uploaded", Some(&args)),
             "已上传 资料/{a}.bin（2 字节）。"
