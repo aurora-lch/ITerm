@@ -446,8 +446,11 @@ impl SplitLayout {
                         Placement::Bottom => style.border_b(bounds.size.height / 2.),
                     }
                 });
-        div()
-            .id(("session-pane", id as usize))
+        let pane = match area {
+            Area::Terminal => crate::ui::content_surface(cx).p_2(),
+            Area::Files => div(),
+        };
+        pane.id(("session-pane", id as usize))
             .test_support()
             .relative()
             .size_full()

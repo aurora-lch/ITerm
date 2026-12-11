@@ -17,30 +17,30 @@ pub(super) struct TerminalPalette {
 }
 
 pub(super) static DARK: TerminalPalette = TerminalPalette {
-    foreground: 0xe4e7ef,
-    background: 0x15181e,
-    cursor: 0xa5b4fc,
+    foreground: 0xedf0fa,
+    background: 0x0c1424,
+    cursor: 0xaea2ff,
     selection_foreground: 0xffffff,
-    selection_background: 0x394e70,
-    composition_background: 0x282d40,
+    selection_background: 0x443d78,
+    composition_background: 0x292944,
     dim_target: 0x000000,
     ansi: [
-        0x24273a, 0xed8796, 0xa6da95, 0xeed49f, 0x8aadf4, 0xc6a0f6, 0x8bd5ca, 0xcad3f5, 0x6e738d,
+        0x24273a, 0xed8796, 0x8fd49f, 0xe9c481, 0xa59aff, 0xd4a2f5, 0x8bd5ca, 0xcad3f5, 0x6e738d,
         0xf5a9b8, 0xb8e6a7, 0xf5e0b5, 0xa6bff7, 0xd4b8fa, 0xa5e3d9, 0xffffff,
     ],
 };
 
 static LIGHT: TerminalPalette = TerminalPalette {
-    foreground: 0x242938,
-    background: 0xf7f8fc,
-    cursor: 0x374b99,
-    selection_foreground: 0x18263a,
-    selection_background: 0xc8dafa,
-    composition_background: 0xe2e7f5,
-    dim_target: 0xf7f8fc,
+    foreground: 0x202139,
+    background: 0xfcfcff,
+    cursor: 0x5545cb,
+    selection_foreground: 0x231e43,
+    selection_background: 0xd9d3fa,
+    composition_background: 0xeae7f5,
+    dim_target: 0xfcfcff,
     ansi: [
-        0x141821, 0xa52736, 0x276239, 0x775600, 0x2455a4, 0x773f8d, 0x17616c, 0xcdd4e0, 0x535b69,
-        0xc12742, 0x227441, 0x886000, 0x295ed0, 0x943e9a, 0x0a707a, 0xffffff,
+        0x141821, 0xa52736, 0x246739, 0x775600, 0x473cbb, 0x773f8d, 0x17616c, 0xcdd4e0, 0x535b69,
+        0xc12742, 0x227441, 0x886000, 0x5849c8, 0x943e9a, 0x0a707a, 0xffffff,
     ],
 };
 

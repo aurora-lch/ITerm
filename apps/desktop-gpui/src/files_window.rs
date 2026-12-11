@@ -535,6 +535,7 @@ fn file_row(
         .sample(RowHighlight(target), policy, window, cx)
         .value;
     let inset = window.rem_size() * 0.375;
+    let theme = cx.theme();
     div()
         .id(id)
         .cursor(crate::ui::action_cursor(enabled))
@@ -546,9 +547,25 @@ fn file_row(
                 .bottom_0()
                 .left(inset)
                 .right(Scrollbar::width() + inset)
-                .rounded(cx.theme().radius)
-                .bg(color),
+                .rounded(theme.radius)
+                .bg(color)
+                .when(selected, |highlight| {
+                    highlight
+                        .border_1()
+                        .border_color(theme.list_active_border.opacity(0.45))
+                }),
         )
+        .when(!selected, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(inset)
+                    .right(Scrollbar::width() + inset)
+                    .bottom_0()
+                    .h_px()
+                    .bg(theme.border.opacity(0.45)),
+            )
+        })
         .on_hover(move |hovered, _, cx| {
             state.update(cx, |(over, _), cx| {
                 *over = *hovered;
@@ -613,6 +630,7 @@ fn entry_columns(
                 div()
                     .id("modified-column")
                     .w_32()
+                    .when(width_in_rems >= 40., |col| col.w(gpui_kit::relative(0.24)))
                     .flex_shrink_0()
                     .child(modified)
                     .test_support(),
@@ -621,6 +639,7 @@ fn entry_columns(
                 div()
                     .id("permissions-column")
                     .w_24()
+                    .when(width_in_rems >= 40., |col| col.w(gpui_kit::relative(0.17)))
                     .flex_shrink_0()
                     .child(permissions)
                     .test_support(),
@@ -676,18 +695,21 @@ impl FilesWindow {
         let ready = self.ready();
         let has_parent = self.parent_directory().is_some();
         let listing = matches!(self.operation, Some(Operation::Listing { .. }));
+        let narrow = width_in_rems < 24.;
+        let show_upload_label = width_in_rems >= 34.;
         let icon_button = |id: &'static str, icon, enabled| {
             let label = tr(id);
             crate::ui::button(id, enabled)
-                .ghost()
                 .icon(icon)
                 .accessibility_label(label.clone())
                 .tooltip(label)
         };
         let navigation = div()
             .flex()
+            .min_w_0()
             .items_center()
             .gap_2()
+            .when(!narrow, |row| row.flex_1())
             .child(
                 icon_button("files-up", IconName::ArrowUp, ready && has_parent)
                     .on_click(cx.listener(|this, _, window, cx| this.open_row(None, window, cx))),
@@ -697,6 +719,9 @@ impl FilesWindow {
                     Input::new(&self.path_input)
                         .id("files-path")
                         .aria_label(tr("files-path"))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .bg(cx.theme().background.opacity(0.84))
+                        .shadow_sm()
                         .disabled(!ready),
                 ),
             );
@@ -704,6 +729,7 @@ impl FilesWindow {
             .flex()
             .items_center()
             .gap_2()
+            .flex_shrink_0()
             .child(
                 icon_button("files-refresh", IconName::RefreshCw, ready).on_click(cx.listener(
                     |this, _, window, cx| {
@@ -717,16 +743,20 @@ impl FilesWindow {
                 )),
             )
             .child(
-                icon_button("files-upload", IconName::Upload, self.can_choose_upload())
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
-            )
-            .child(
                 icon_button(
                     "files-download",
                     IconName::Download,
                     ready && self.selected_file().is_some(),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
+            )
+            .child(
+                icon_button("files-upload", IconName::Upload, self.can_choose_upload())
+                    .primary()
+                    .when(show_upload_label, |button| {
+                        button.label(tr("files-picker-upload"))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             );
 
         let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;
@@ -784,7 +814,7 @@ impl FilesWindow {
                         };
                         let entry = &this.entries[index];
                         let (icon, kind, tint) = if entry.kind.is_dir() {
-                            (IconName::Folder, "files-kind-folder", cx.theme().foreground)
+                            (IconName::Folder, "files-kind-folder", cx.theme().primary)
                         } else if entry.kind.is_file() {
                             (
                                 IconName::File,
@@ -883,39 +913,19 @@ impl FilesWindow {
                 )
             });
 
-        div()
-            .size_full()
-            .map(|panel| Self::upload_drop_target(panel, cx.weak_entity()))
+        let table = crate::ui::content_surface(cx)
             .flex()
             .flex_col()
-            .pt_3()
-            .gap_2()
-            .font_family(cx.theme().font_family.clone())
-            .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .child(div().flex_1().min_w_0().truncate().child(tr_args(
-                        "files-panel-title",
-                        &[("host", &self.backend.host)],
-                    )))
-                    .when(listing && !self.entries.is_empty(), |header| {
-                        header.child(directory_progress(cx))
-                    })
-                    .child(toolbar.flex_shrink_0()),
-            )
-            .child(navigation.px_3())
+            .flex_1()
+            .py_1()
             .child(
                 div()
                     .id("files-header")
                     .pl_5()
                     .pr(column_right_padding)
-                    .py_1()
+                    .py_1p5()
                     .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(cx.theme().muted_foreground)
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -928,7 +938,50 @@ impl FilesWindow {
                     ))
                     .test_support(),
             )
-            .child(self.file_menu_surface(surface, window, cx))
+            .child(self.file_menu_surface(surface, window, cx));
+
+        div()
+            .size_full()
+            .map(|panel| Self::upload_drop_target(panel, cx.weak_entity()))
+            .flex()
+            .flex_col()
+            .pt_2()
+            .gap_2()
+            .font_family(cx.theme().font_family.clone())
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().flex_1().min_w_0().truncate().child(tr_args(
+                        "files-panel-title",
+                        &[("host", &self.backend.host)],
+                    )))
+                    .when(listing && !self.entries.is_empty(), |header| {
+                        header.child(directory_progress(cx))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .px_1()
+                    .map(|row| {
+                        if narrow {
+                            row.flex_col()
+                        } else {
+                            row.items_center()
+                        }
+                    })
+                    .child(navigation)
+                    .child(toolbar),
+            )
+            .child(table)
             .children(ContextPopup::overlay(&mut self.file_menu, window, cx))
             .when(!self.status.is_empty(), |view| {
                 view.child(
@@ -1105,7 +1158,11 @@ mod tests {
                         let button = window.find(id);
                         assert_eq!(button.label(), Some(tr(id).as_str()));
                         let size = button.bounds().size;
-                        assert_eq!(size.width, size.height, "{id} should be an icon button");
+                        if id == "files-upload" && width / base_font >= 34. {
+                            assert!(size.width > size.height, "room for the upload label");
+                        } else {
+                            assert_eq!(size.width, size.height, "{id} should be an icon button");
+                        }
                     }
                     let header = window.find("files-header").bounds();
                     for index in 0..count {

@@ -4,7 +4,8 @@ pub(crate) use context_popup::{ContextPopup, menu_long_press};
 pub(crate) use destructive_prompt::confirm_destructive;
 
 use gpui_kit::{
-    Action, App, CursorStyle, ElementId, FocusHandle, Role, SharedString, TestSupportExt, Window,
+    Action, App, CursorStyle, Div, ElementId, FocusHandle, Role, SharedString, TestSupportExt,
+    Window,
     assets::IconName,
     base::LogicalStyledExt,
     component::{
@@ -31,6 +32,17 @@ pub(crate) fn button(id: impl Into<ElementId>, enabled: bool) -> Button {
     Button::new(id)
         .disabled(!enabled)
         .cursor(action_cursor(enabled))
+}
+
+pub(crate) fn content_surface(cx: &App) -> Div {
+    div()
+        .min_w_0()
+        .min_h_0()
+        .rounded(cx.theme().radius_lg)
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .shadow_sm()
 }
 
 pub(crate) fn dialog_footer<E: IntoElement>(actions: impl IntoIterator<Item = E>) -> DialogFooter {

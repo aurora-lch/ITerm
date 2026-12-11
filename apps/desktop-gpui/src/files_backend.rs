@@ -33,7 +33,7 @@ pub(crate) mod transfer_tests {
     pub(super) async fn open(server: &TestServer, manager: &SessionManager) -> super::FilesBackend {
         let pending = FilesSession::start(&Handle::current(), manager.clone(), request(server));
         match pending.events.recv().await.unwrap() {
-            FilesSessionEvent::Ready(backend) => backend,
+            FilesSessionEvent::Ready(backend) => *backend,
             FilesSessionEvent::Failed(error) => panic!("{error}"),
             _ => panic!("unexpected key prompt"),
         }

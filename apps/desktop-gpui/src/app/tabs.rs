@@ -1,14 +1,13 @@
 use super::*;
 use crate::ui::confirm_destructive;
 use gpui_kit::{
-    Action, AnyElement, KeyDownEvent,
+    AnyElement, KeyDownEvent,
     assets::IconName,
     component::{
-        Icon, Placement, Selectable, Sizable,
+        Sizable,
         button::ButtonVariants,
         tab::{Tab, TabBar},
     },
-    rems,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,7 +156,7 @@ impl Desktop {
         self.show_section(area, false, window, cx);
     }
 
-    fn show_section(
+    pub(super) fn show_section(
         &mut self,
         area: Option<Area>,
         transfers: bool,
@@ -220,13 +219,12 @@ impl Desktop {
         }
     }
 
-    pub(super) fn update_title(&self, window: &mut Window, cx: &App) {
+    fn window_title(&self, cx: &App) -> String {
         if self.showing_transfers {
-            window.set_window_title(&tr_args(
+            return tr_args(
                 "terminal-window-title",
                 &[("title", &tr("sidebar-transfers"))],
-            ));
-            return;
+            );
         }
         let title = self
             .area
@@ -236,7 +234,11 @@ impl Desktop {
                 TabView::Files(_) => &tab.name,
             })
             .unwrap_or("SSH");
-        window.set_window_title(&tr_args("terminal-window-title", &[("title", title)]));
+        tr_args("terminal-window-title", &[("title", title)])
+    }
+
+    pub(super) fn update_title(&self, window: &mut Window, cx: &App) {
+        window.set_window_title(&self.window_title(cx));
     }
 
     pub(super) fn remove(
@@ -382,6 +384,7 @@ impl Desktop {
         let active = group.split.active(pane);
         let mut bar = TabBar::new(("session-tabs", pane as usize))
             .folder()
+            .bg(cx.theme().transparent)
             .menu(true)
             .max_width(px(240.));
         let mut targets = Vec::new();
@@ -424,6 +427,13 @@ impl Desktop {
                     .cursor_pointer()
                     .label(tab.name.clone())
                     .aria_label(label)
+                    .when(area == Area::Files, |tab| {
+                        tab.prefix(div().size_2().rounded_full().bg(if online {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        }))
+                    })
                     .suffix(suffix)
                     .map(|element| match &tab.view {
                         TabView::Files(panel) => {
@@ -491,7 +501,9 @@ impl Desktop {
                             crate::ui::button("new-local-terminal", true)
                                 .small()
                                 .ghost()
-                                .label(tr("local-terminal-new"))
+                                .icon(IconName::SquareTerminal)
+                                .accessibility_label(tr("local-terminal-new"))
+                                .tooltip(tr("local-terminal-new"))
                                 .on_click(cx.listener(move |desktop, _, window, cx| {
                                     desktop.open_local_terminal(pane, window, cx);
                                 })),
@@ -533,69 +545,6 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = |id: &'static str,
-                   label: String,
-                   icon: Icon,
-                   area: Option<Area>,
-                   transfers: bool,
-                   action: &dyn Action| {
-            crate::ui::button(id, true)
-                .ghost()
-                .icon(icon)
-                .selected(self.area == area && self.showing_transfers == transfers)
-                .toggled(self.area == area && self.showing_transfers == transfers)
-                .accessibility_label(label.clone())
-                .tooltip_with_action(label, action, Some("SshWorkspace"))
-                .tooltip_placement(Placement::Right)
-                .on_click(cx.listener(move |desktop, _, window, cx| {
-                    desktop.show_section(area, transfers, window, cx)
-                }))
-        };
-        let sidebar = div()
-            .w(rems(3.25))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .py_2()
-            .gap_1()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .child(nav(
-                "ssh-view",
-                tr("sidebar-terminal"),
-                Icon::default().data(include_bytes!("../../assets/icons/ssh.svg")),
-                Some(Area::Terminal),
-                false,
-                &ShowTerminal,
-            ))
-            .child(nav(
-                "remote-files",
-                tr("sidebar-files"),
-                Icon::default().data(include_bytes!("../../assets/icons/sftp.svg")),
-                Some(Area::Files),
-                false,
-                &ShowFiles,
-            ))
-            .child(nav(
-                "transfer-tasks",
-                tr("sidebar-transfers"),
-                Icon::new(IconName::ArrowUpDown),
-                Some(Area::Files),
-                true,
-                &ShowTransfers,
-            ))
-            .child(div().flex_1())
-            .child(nav(
-                "settings-view",
-                tr("settings-title"),
-                Icon::new(IconName::Settings),
-                None,
-                false,
-                &ShowSettings,
-            ));
         let content = match self.area {
             _ if self.showing_transfers => {
                 let panels = self.groups[Area::Files as usize]
@@ -619,7 +568,7 @@ impl Render for Desktop {
             .flex()
             .flex_col()
             .font_family(cx.theme().font_family.clone())
-            .bg(cx.theme().background)
+            .bg(cx.theme().tokens.sidebar)
             .text_color(cx.theme().foreground)
             .key_context("SshWorkspace")
             .capture_key_down(cx.listener(|desktop, event: &KeyDownEvent, window, cx| {
@@ -647,11 +596,23 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &ShowSettings, window, cx| this.show(None, window, cx)),
             )
+            .child(
+                TitleBar::new().bg(cx.theme().tokens.title_bar).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_center()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(self.window_title(cx)),
+                ),
+            )
             .children(self.menu_bar.iter().map(|bar| {
                 div()
                     .h_8()
                     .flex_shrink_0()
-                    .bg(cx.theme().background)
+                    .bg(cx.theme().tokens.title_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(bar.clone())
@@ -661,8 +622,21 @@ impl Render for Desktop {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(sidebar)
-                    .child(div().flex_1().min_w_0().h_full().child(content)),
+                    .child(self.sidebar(window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .my_2()
+                            .mr_2()
+                            .p_1p5()
+                            .rounded(cx.theme().radius_lg)
+                            .border_1()
+                            .border_color(cx.theme().sidebar_border)
+                            .bg(cx.theme().tokens.tab_bar)
+                            .shadow_sm()
+                            .child(content),
+                    ),
             )
     }
 }
