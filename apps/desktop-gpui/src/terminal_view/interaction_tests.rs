@@ -119,10 +119,10 @@ fn terminal_tracks_theme_for_existing_cells_and_color_replies(cx: &mut TestAppCo
         .unwrap()
     });
     for (label, background, red, reply) in [
-        ("Dark", 0x15181e, 0xed8796, "1515/1818/1e1e"),
+        ("Dark", 0x0c1424, 0xed8796, "0c0c/1414/2424"),
         ("Nord", 0x2e3440, 0xbf616a, "2e2e/3434/4040"),
-        ("Dark", 0x15181e, 0xed8796, "1515/1818/1e1e"),
-        ("Light", 0xf7f8fc, 0xa52736, "f7f7/f8f8/fcfc"),
+        ("Dark", 0x0c1424, 0xed8796, "0c0c/1414/2424"),
+        ("Light", 0xfcfcff, 0xa52736, "fcfc/fcfc/ffff"),
     ] {
         settings
             .update(cx, |_, window, cx| {

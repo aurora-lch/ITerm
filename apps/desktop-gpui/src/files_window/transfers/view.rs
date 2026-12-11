@@ -78,12 +78,11 @@ impl RenderOnce for TransferList {
                 sections.push((id, name, section));
             }
         }
-        div()
+        crate::ui::content_surface(cx)
             .id("files-transfers")
             .test_support()
             .track_focus(&self.focus)
             .size_full()
-            .min_h_0()
             .flex()
             .flex_col()
             .text_sm()

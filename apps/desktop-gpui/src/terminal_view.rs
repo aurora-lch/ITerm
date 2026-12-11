@@ -507,7 +507,7 @@ impl TerminalView {
                     this.opening_files = None;
                     match event {
                         Ok(FilesSessionEvent::Ready(backend)) => {
-                            cx.emit(Notice::FilesOpened(Box::new(backend), directory))
+                            cx.emit(Notice::FilesOpened(backend, directory))
                         }
                         Ok(FilesSessionEvent::Failed(error)) => {
                             let _answer = window.prompt(

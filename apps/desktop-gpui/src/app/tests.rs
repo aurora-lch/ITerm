@@ -1242,17 +1242,41 @@ fn vertical_divider_commits_the_mouse_up_position(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn resizing_the_sidebar_keeps_navigation_labels_accessible(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    for (width, expanded) in [(1080., true), (640., false), (1080., true)] {
+        cx.simulate_window_resize(app.window, size(px(width), px(600.)));
+        cx.run_until_parked();
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let button = window.find("remote-files");
+                let label = tr("sidebar-files");
+                assert_eq!(button.label(), Some(label.as_str()));
+                assert_eq!(
+                    button.bounds().size.width > window.rem_size() * 4.,
+                    expanded
+                );
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn appearance_changes_restore_the_desktop_palette(cx: &mut TestAppContext) {
     use gpui_kit::component::{Theme, ThemeMode};
     let assert_palette = |cx: &App, mode| {
         let (background, primary) = match mode {
-            ThemeMode::Light => (0xf8f5fc, 0x6941a5),
-            ThemeMode::Dark => (0x211c2b, 0xc5a6f4),
+            ThemeMode::Light => (0xfcfcff, 0x5243cc),
+            ThemeMode::Dark => (0x0c1424, 0xada1ff),
         };
         let theme = cx.theme();
         assert_eq!(theme.mode, mode);
         assert_eq!(theme.background, gpui_kit::rgb(background).into());
         assert_eq!(theme.primary, gpui_kit::rgb(primary).into());
+        assert!(theme.tokens.sidebar.background.as_solid().is_none());
+        assert!(theme.sidebar.a > 0. && theme.sidebar.a < 1.);
+        assert!(theme.tab_bar.a > 0. && theme.tab_bar.a < 1.);
     };
 
     cx.update(init_app);

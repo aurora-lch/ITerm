@@ -275,12 +275,9 @@ impl Render for SettingsPage {
                             .on_click(cx.listener(|this, _, _, cx| this.choose_directory(cx))),
                     ),
             );
-        div()
+        crate::ui::content_surface(cx)
             .size_full()
-            .min_w_0()
-            .min_h_0()
             .overflow_y_scrollbar()
-            .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
                 div()

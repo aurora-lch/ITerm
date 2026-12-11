@@ -1,4 +1,5 @@
 mod divider;
+mod sidebar;
 mod split;
 mod tabs;
 #[cfg(test)]
@@ -10,8 +11,9 @@ use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use gpui_kit::{
     App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription, Task,
-    TitlebarOptions, Window, WindowOptions, actions,
-    component::{ActiveTheme, WindowExt},
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowOptions, actions,
+    base::Root,
+    component::{ActiveTheme, TitleBar, WindowExt},
     div,
     prelude::*,
     px,
@@ -184,20 +186,20 @@ pub fn run() {
             .detach();
             let (display_id, bounds) =
                 window_state::placement(cx.global::<DesktopState>().window(), cx);
-            gpui_kit::open_window(
+            cx.open_window(
                 WindowOptions {
                     display_id,
                     window_bounds: Some(bounds),
                     window_min_size: Some(window_state::MIN_SIZE),
+                    window_background: WindowBackgroundAppearance::Blurred,
                     titlebar: Some(TitlebarOptions {
                         title: Some(tr_args("terminal-window-title", &[("title", "SSH")]).into()),
-                        ..Default::default()
+                        ..TitleBar::title_bar_options()
                     }),
-                    ..Default::default()
+                    ..TitleBar::window_options()
                 },
-                cx,
                 |window, cx| {
-                    cx.new(|cx| {
+                    let desktop = cx.new(|cx| {
                         window_state::track(window, cx);
                         Desktop::with_manager(
                             handle.clone(),
@@ -206,7 +208,9 @@ pub fn run() {
                             window,
                             cx,
                         )
-                    })
+                    });
+                    // The kit normally paints an opaque surface behind the application.
+                    cx.new(|cx| Root::new(desktop, window, cx).bg(gpui_kit::transparent_black()))
                 },
             )
             .expect("failed to open ITerm window");
@@ -418,7 +422,7 @@ impl Desktop {
                                     if let Some(p) = desktop.pending.remove(&id) {
                                         let panel = cx.new(|cx| {
                                             FilesWindow::new(
-                                                backend,
+                                                *backend,
                                                 InitialDirectory::Default,
                                                 window,
                                                 cx,

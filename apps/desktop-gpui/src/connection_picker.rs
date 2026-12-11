@@ -399,14 +399,12 @@ impl Render for ConnectionPicker {
         let preparing = self.preparing.is_some();
         let pending = self.busy || preparing;
         let can_cancel = self.cancellable || self.selected.is_some();
-        let mut view = div()
+        let mut view = crate::ui::content_surface(cx)
             .id("connection-picker")
             .test_support()
             .track_focus(&self.focus)
             .aria_label(tr("picker-title"))
             .size_full()
-            .min_h_0()
-            .min_w_0()
             .flex()
             .flex_col()
             .p_4()
