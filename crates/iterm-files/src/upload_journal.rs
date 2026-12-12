@@ -467,7 +467,12 @@ pub struct UploadLease {
 }
 
 impl UploadLease {
-    pub(super) fn claim(mut self) -> Result<Self, String> {
+    pub(super) fn claim(mut self, endpoint: &Endpoint) -> Result<Self, String> {
+        // Check both queued and already locked jobs before changing queue ownership.
+        // Reconnecting to the same account and host key is allowed.
+        if self.record.endpoint != *endpoint {
+            return Err(tr("files-endpoint-mismatch"));
+        }
         if let LeaseLock::Queued(owner) = &self.lock {
             let _catalog = self.journal.catalog()?;
             let job = self.journal.job_lock(self.record.id)?;
@@ -665,14 +670,22 @@ mod tests {
             .unwrap();
         let owner_id = owner.id;
         let marker = journal.root().unwrap().join(format!("{owner_id}.batch"));
-        let jobs = ["a", "b", "c"].map(|name| {
+        let jobs = ["a", "b", "c", "d"].map(|name| {
             let local = temp.path().join(name);
             fs::write(&local, b"contents").unwrap();
             journal
                 .reserve(local, "/".into(), name.into(), false, Some(&owner))
                 .unwrap()
         });
-        let [a, b, c] = jobs;
+        let [a, b, c, d] = jobs;
+        // A rejected claim must not release one job from a still-active batch.
+        let changed_key = Endpoint {
+            host_key: "replacement".into(),
+            ..journal.endpoint.clone()
+        };
+        let d_id = d.record.id;
+        assert!(d.claim(&changed_key).is_err());
+        assert!(other.find(d_id).is_err());
         assert!(other.find(b.record.id).is_err());
         assert!(
             other
@@ -681,7 +694,7 @@ mod tests {
         );
         assert!(marker.exists());
 
-        let active = a.claim().unwrap();
+        let active = a.claim(&journal.endpoint).unwrap();
         let a_id = active.record.id;
         assert!(other.find(a_id).is_err());
         drop(active);
@@ -696,6 +709,7 @@ mod tests {
         assert!(!other.batch_active(owner_id).unwrap());
         assert!(!marker.exists());
         drop(catalog);
+        assert!(other.find(d_id).unwrap().is_some());
 
         let b = other
             .prepare(temp.path().join("b"), "/".into(), "b".into())

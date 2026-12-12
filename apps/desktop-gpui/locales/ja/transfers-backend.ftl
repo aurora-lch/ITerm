@@ -1,6 +1,7 @@
 files-upload-regular = アップロードする通常のファイルを選択してください。
 files-upload-journal-failed = 保存済みのアップロード進捗を読み取れませんでした
 files-upload-invalid-record = 保存済みのアップロード記録に無効な識別子があります。
+files-endpoint-mismatch = サーバーまたはアカウントが現在の SSH 接続と一致しません。
 files-upload-already-active = 別の転送がすでにこのアップロードを使用しています。
 files-upload-source-changed = 選択したファイルが記録されたアップロード元と異なります。最初からやり直すにはアップロード記録を削除してください。
 files-upload-commit-unknown = 一時ファイルが見つからず、{ $name } が存在します。記録を削除する前にリモートファイルを確認してください。

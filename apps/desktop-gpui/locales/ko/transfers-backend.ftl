@@ -1,6 +1,7 @@
 files-upload-regular = 업로드할 일반 파일을 선택하세요.
 files-upload-journal-failed = 저장된 업로드 진행 상태에 접근할 수 없습니다
 files-upload-invalid-record = 저장된 업로드 기록의 식별자가 잘못되었습니다.
+files-endpoint-mismatch = 서버 또는 계정이 현재 SSH 연결과 일치하지 않습니다.
 files-upload-already-active = 다른 전송이 이미 이 업로드를 사용 중입니다.
 files-upload-source-changed = 선택한 파일이 기록된 업로드 원본과 다릅니다. 처음부터 다시 시작하려면 저장된 업로드 기록을 삭제하세요.
 files-upload-commit-unknown = 임시 파일은 사라졌고 { $name } 파일이 있습니다. 업로드 기록을 삭제하기 전에 원격 파일을 확인하세요.

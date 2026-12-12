@@ -1,6 +1,7 @@
 files-upload-regular = 請選擇一般檔案進行上傳。
 files-upload-journal-failed = 無法存取已儲存的上傳進度
 files-upload-invalid-record = 已儲存的上傳記錄包含無效的識別符號。
+files-endpoint-mismatch = 伺服器或帳號與目前的 SSH 連線不符。
 files-upload-already-active = 另一項傳輸正在使用此上傳工作。
 files-upload-source-changed = 所選檔案與已儲存的上傳來源檔案不同。請先移除已儲存的上傳工作，再重新上傳。
 files-upload-commit-unknown = 暫存檔案已不存在，且遠端目錄中已有 { $name }。請先檢查遠端檔案，再移除此上傳工作。

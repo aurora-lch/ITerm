@@ -284,8 +284,6 @@ impl SshError {
 }
 
 struct ClientHandler {
-    host: String,
-    port: u16,
     policy: HostKeyPolicy,
     signals: Arc<ConnectionSignals>,
     interaction: Option<Arc<dyn ConnectionHandler>>,
@@ -306,7 +304,7 @@ impl client::Handler for ClientHandler {
         tokio::select! {
             biased;
             _ = state.wait_for(|state| !matches!(state, ConnectionState::Connecting | ConnectionState::Connected)) => Err(SshError::Closed),
-            result = trust::verify(&self.host, self.port, &self.policy, server_key, interaction.as_ref()) => {
+            result = trust::verify(&self.signals.host, self.signals.port, &self.policy, server_key, interaction.as_ref()) => {
                 if matches!(result, Ok(true)) {
                     self.signals.verified_fingerprint.get_or_init(||
                         server_key.public_key().fingerprint(HashAlg::Sha256).to_string()
@@ -392,6 +390,9 @@ pub(crate) fn locked<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 struct ConnectionSignals {
+    host: String,
+    port: u16,
+    username: String,
     verified_fingerprint: OnceLock<String>,
     state: watch::Sender<ConnectionState>,
     closing: AtomicBool,
@@ -529,12 +530,15 @@ impl SshConnection {
         interaction: Option<Arc<dyn ConnectionHandler>>,
     ) -> Result<Self, SshError> {
         let signals = Arc::new(ConnectionSignals {
+            host: config.host,
+            port: config.port,
+            username: config.username,
             verified_fingerprint: OnceLock::new(),
             state: watch::channel(ConnectionState::Connecting).0,
             closing: AtomicBool::new(false),
             terminals: StdMutex::new(HashMap::new()),
         });
-        let stream = TcpStream::connect((config.host.as_str(), config.port)).await?;
+        let stream = TcpStream::connect((signals.host.as_str(), signals.port)).await?;
         // Interactive keystrokes are small packets; Nagle's algorithm would hold
         // each one until the previous is acknowledged. russh sets this only in
         // `client::connect`, which cannot hand back the socket used below.
@@ -556,8 +560,6 @@ impl SshConnection {
             write_timeout,
         );
         let handler = ClientHandler {
-            host: config.host,
-            port: config.port,
             policy: config.host_key,
             signals: signals.clone(),
             interaction: interaction.clone(),
@@ -571,7 +573,7 @@ impl SshConnection {
             client::connect_stream(Arc::new(client_config), stream, handler).await?;
         auth::authenticate(
             &mut connection,
-            &config.username,
+            &signals.username,
             auth,
             interaction.as_ref(),
         )
@@ -599,6 +601,13 @@ impl SshConnection {
                 channels: Arc::new(Semaphore::new(CHANNELS_PER_CONNECTION)),
             }),
         })
+    }
+
+    /// Match the exact host, port and account used to establish this transport.
+    /// Use `server_fingerprint` for the verified host key.
+    pub fn matches_endpoint(&self, host: &str, port: u16, username: &str) -> bool {
+        let signals = &self.inner.signals;
+        signals.host == host && signals.port == port && signals.username == username
     }
 
     /// SHA-256 fingerprint accepted during this connection's initial key exchange.

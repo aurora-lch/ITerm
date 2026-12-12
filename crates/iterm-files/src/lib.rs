@@ -70,6 +70,9 @@ impl FilesBackend {
         connection: SshConnection,
         manager: &iterm_core::session::SessionManager,
     ) -> Result<Self, String> {
+        if !connection.matches_endpoint(&host, port, &username) {
+            return Err(tr("files-endpoint-mismatch"));
+        }
         let endpoint = Endpoint {
             host: host.clone(),
             port,
