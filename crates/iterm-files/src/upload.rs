@@ -133,7 +133,7 @@ impl FilesBackend {
             let mut lease = tokio::task::spawn_blocking(move || match prepared {
                 None => backend.reserve_upload(job_local, &directory, relay_name.as_deref()),
                 Some(lease) => {
-                    let lease = lease.claim()?;
+                    let lease = lease.claim(&backend.uploads.endpoint)?;
                     let source = SourceVersion::read(&job_local)
                         .map_err(|e| operation_error("files-upload-failed", e))?;
                     if source != lease.record.source {

@@ -1,6 +1,7 @@
 files-upload-regular = Sélectionnez un fichier ordinaire à téléverser.
 files-upload-journal-failed = Impossible d’accéder à la progression enregistrée du téléversement
 files-upload-invalid-record = Un téléversement enregistré possède un identifiant non valide.
+files-endpoint-mismatch = Le serveur ou le compte ne correspond pas à cette connexion SSH.
 files-upload-already-active = Un autre transfert utilise déjà ce téléversement.
 files-upload-source-changed = Le fichier sélectionné diffère de la source du téléversement enregistré. Oubliez cet enregistrement pour recommencer.
 files-upload-commit-unknown = Le fichier temporaire a disparu et { $name } existe. Vérifiez le fichier distant avant d’oublier ce téléversement.

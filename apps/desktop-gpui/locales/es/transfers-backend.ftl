@@ -1,6 +1,7 @@
 files-upload-regular = Seleccione un archivo normal para subirlo.
 files-upload-journal-failed = No se pudo acceder al progreso guardado de la subida
 files-upload-invalid-record = Un registro de subida guardado contiene un identificador no válido.
+files-endpoint-mismatch = El servidor o la cuenta no coinciden con esta conexión SSH.
 files-upload-already-active = Otra transferencia ya está usando esta subida.
 files-upload-source-changed = El archivo seleccionado no coincide con el origen de la subida guardada. Olvide el registro de la subida para empezar de nuevo.
 files-upload-commit-unknown = El archivo temporal ya no está y { $name } existe. Compruebe el archivo remoto antes de olvidar esta subida.

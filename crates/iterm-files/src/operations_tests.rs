@@ -33,6 +33,69 @@ fn assert_tree(root: &Path) {
 }
 
 #[tokio::test]
+async fn deleting_a_stale_selection_preserves_the_replacement_until_refreshed() {
+    let disk = tempfile::tempdir().unwrap();
+    let path = disk.path().join("data");
+    fs::write(&path, b"old").unwrap();
+    let server = TestServer::start_filesystem(disk.path()).await;
+    let (_session, files) = start(&server).await;
+    let selected = entry(&files, "/", "data").await;
+
+    fs::write(&path, b"replacement").unwrap();
+    // Isolate the size change even on a one-second timestamp boundary.
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH + Duration::from_secs(selected.modified.unwrap().into()),
+        )
+        .unwrap();
+    let error = files.delete_entry(selected).await.unwrap_err();
+    assert!(error.contains("/data"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    files
+        .delete_entry(entry(&files, "/", "data").await)
+        .await
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn rename_and_cut_reject_same_size_replacements_with_a_new_mtime() {
+    let disk = tempfile::tempdir().unwrap();
+    let path = disk.path().join("data");
+    fs::create_dir(disk.path().join("dst")).unwrap();
+    fs::write(&path, b"old").unwrap();
+    let server = TestServer::start_filesystem(disk.path()).await;
+    let (_session, files) = start(&server).await;
+    let selected = entry(&files, "/", "data").await;
+    fs::write(&path, b"new").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+
+    assert!(
+        files
+            .rename_entry(selected.clone(), "other".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        files
+            .paste_entry(selected, "/dst".into(), true)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert!(!disk.path().join("other").exists());
+    assert!(!disk.path().join("dst/data").exists());
+}
+
+#[tokio::test]
 async fn creates_renames_and_recursively_deletes_remote_folders() {
     timeout(DEADLINE, async {
         let disk = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 files-upload-regular = Wählen Sie zum Hochladen eine reguläre Datei.
 files-upload-journal-failed = Auf den gespeicherten Uploadfortschritt konnte nicht zugegriffen werden
 files-upload-invalid-record = Ein gespeicherter Upload hat eine ungültige Kennung.
+files-endpoint-mismatch = Der Server oder das Konto stimmt nicht mit dieser SSH-Verbindung überein.
 files-upload-already-active = Eine andere Übertragung verwendet diesen Upload bereits.
 files-upload-source-changed = Die ausgewählte Datei unterscheidet sich von der gespeicherten Uploadquelle. Entfernen Sie den gespeicherten Uploadeintrag, um neu zu beginnen.
 files-upload-commit-unknown = Die temporäre Datei fehlt und { $name } ist vorhanden. Prüfen Sie die Datei auf dem Server, bevor Sie den Uploadeintrag entfernen.

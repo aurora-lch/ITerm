@@ -7,6 +7,79 @@ use super::{
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn prepared_uploads_cannot_be_claimed_by_another_server() {
+    let local = tempfile::tempdir().unwrap();
+    let a = TestServer::start(super::server::Behavior::Normal).await;
+    let b = TestServer::start(super::server::Behavior::Normal).await;
+    let (_session_a, origin) = start(&a).await;
+    let (_session_b, other) = start(&b).await;
+    let (_second_session, same_account) = start(&a).await;
+
+    for (name, queued) in [("single", false), ("queued", true)] {
+        let source = local.path().join(name);
+        fs::write(&source, b"original").unwrap();
+        let lease = if queued {
+            origin
+                .reserve_batch(vec![source.clone()], "/")
+                .pop()
+                .unwrap()
+                .unwrap()
+        } else {
+            origin.reserve_upload(source.clone(), "/", None).unwrap()
+        };
+        let id = lease.pending().id;
+        let (_tx, command) = tokio::sync::oneshot::channel();
+        let result = other
+            .upload_task(
+                source.clone(),
+                "/".into(),
+                None,
+                |_, _| {},
+                command,
+                Some(lease),
+            )
+            .await;
+        assert!(result.is_err(), "wrong server accepted upload: {result:?}");
+        let path = format!("/{name}");
+        assert!(!b.files.lock().unwrap().contains_key(&path));
+        assert!(other.pending_uploads().await.unwrap().is_empty());
+        let saved = origin.claim_upload(id).unwrap();
+        assert_eq!(saved.pending().completed, 0);
+        let (_tx, command) = tokio::sync::oneshot::channel();
+        same_account
+            .upload_task(source, "/".into(), None, |_, _| {}, command, Some(saved))
+            .await
+            .unwrap();
+        assert_eq!(a.files.lock().unwrap()[&path], b"original");
+        assert!(origin.pending_uploads().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn files_reject_an_endpoint_that_does_not_match_the_authenticated_connection() {
+    let server = TestServer::start(super::server::Behavior::Normal).await;
+    let (manager, files) = start(&server).await;
+    let config = server.config();
+    for (host, port, username) in [
+        ("other", config.port, "tester"),
+        ("127.0.0.1", config.port - 1, "tester"),
+        ("127.0.0.1", config.port, "other"),
+    ] {
+        assert!(
+            super::FilesBackend::open(
+                host.into(),
+                port,
+                username.into(),
+                files.connection.clone(),
+                &manager
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn stopping_an_upload_during_publication_reports_its_final_outcome() {
     for command in [super::UploadCommand::Remove, super::UploadCommand::Pause] {
         timeout(DEADLINE, async {

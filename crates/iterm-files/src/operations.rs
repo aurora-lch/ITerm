@@ -158,7 +158,19 @@ pub(super) async fn inspect(
         .symlink_metadata(remote_path_bytes(path)?)
         .await
         .map_err(|e| operation_error("files-fs-inspect-failed", e))?;
-    if path == selected.path && attributes.file_type() != selected.kind {
+    // READDIR and LSTAT may each omit optional attributes. Only compare the
+    // selected row with its own path, never with a descendant in a tree walk.
+    if path == selected.path
+        && (attributes.file_type() != selected.kind
+            || selected
+                .size
+                .zip(attributes.size)
+                .is_some_and(|(old, new)| old != new)
+            || selected
+                .modified
+                .zip(attributes.mtime)
+                .is_some_and(|(old, new)| old != new))
+    {
         return Err(tr_args(
             "files-fs-path-changed",
             &[("path", &display_remote_path(path))],
