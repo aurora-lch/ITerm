@@ -1,12 +1,13 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::OnceLock,
 };
 
 use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 
 mod locale_files;
+pub(crate) use locale_files::LANGUAGES;
 
 fn packaged_locales(executable: &Path) -> PathBuf {
     let dir = executable
@@ -30,16 +31,8 @@ fn locales_dir() -> PathBuf {
     packaged
 }
 
-fn locale() -> &'static str {
-    if cfg!(test) {
-        "en"
-    } else {
-        iterm_files::ui_locale()
-    }
-}
-
 pub(crate) fn component_locale() -> &'static str {
-    match locale() {
+    match catalogs().tag {
         "zh-Hans" => "zh-CN",
         "zh-Hant" => "zh-TW",
         tag => tag,
@@ -72,13 +65,15 @@ fn add_file(bundle: &mut Bundle, path: &Path) -> io::Result<()> {
 }
 
 struct Catalogs {
+    tag: &'static str,
     english: Bundle,
     selected: Option<Bundle>,
 }
 
 impl Catalogs {
-    fn load(locales: &Path, tag: &str) -> Self {
+    fn load(locales: &Path, tag: &'static str) -> Self {
         Self {
+            tag,
             english: load_bundle(locales, "en"),
             selected: (tag != "en").then(|| load_bundle(locales, tag)),
         }
@@ -98,20 +93,32 @@ impl Catalogs {
     }
 }
 
-static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| Catalogs::load(&locales_dir(), locale()));
+static CATALOGS: OnceLock<Catalogs> = OnceLock::new();
+
+pub(crate) fn init(language: Option<&'static str>) {
+    let tag = language.unwrap_or_else(iterm_files::ui_locale);
+    CATALOGS.get_or_init(|| Catalogs::load(&locales_dir(), tag));
+    iterm_files::set_file_localizer(tr_args);
+}
+
+fn catalogs() -> &'static Catalogs {
+    #[cfg(test)]
+    CATALOGS.get_or_init(|| Catalogs::load(&locales_dir(), "en"));
+    CATALOGS.get().expect("UI language initialized at startup")
+}
 
 pub(crate) fn tr(id: &str) -> String {
-    CATALOGS.format(id, None)
+    catalogs().format(id, None)
 }
 
 pub(crate) fn tr_args(id: &str, args: &[(&str, &str)]) -> String {
-    CATALOGS.format(id, Some(&FluentArgs::from_iter(args.iter().copied())))
+    catalogs().format(id, Some(&FluentArgs::from_iter(args.iter().copied())))
 }
 
 pub(crate) fn tr_count(id: &str, count: u64, args: &[(&str, &str)]) -> String {
     let mut args = FluentArgs::from_iter(args.iter().copied());
     args.set("count", count);
-    CATALOGS.format(id, Some(&args))
+    catalogs().format(id, Some(&args))
 }
 
 #[cfg(test)]

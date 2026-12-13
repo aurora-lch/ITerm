@@ -6,7 +6,7 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{settings::write_json, theme::ThemePreference};
+use crate::{i18n::LANGUAGES, settings::write_json, theme::ThemePreference};
 
 const FILE_NAME: &str = "state.json";
 const DEFAULT_SIZE: Size<Pixels> = size(px(1080.), px(720.));
@@ -24,6 +24,22 @@ struct SavedState {
     window: Option<WindowState>,
     #[serde(default)]
     theme: ThemePreference,
+    #[serde(default)]
+    language: LanguagePreference,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+struct LanguagePreference(Option<&'static str>);
+
+impl<'de> Deserialize<'de> for LanguagePreference {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Only known tags can be used as catalog directory names.
+        let language = Option::<String>::deserialize(deserializer)?;
+        let tag = LANGUAGES
+            .iter()
+            .find_map(|&(tag, _)| (Some(tag) == language.as_deref()).then_some(tag));
+        Ok(Self(tag))
+    }
 }
 
 #[derive(Default)]
@@ -56,22 +72,32 @@ impl DesktopState {
         self.saved.get().theme
     }
 
+    pub(crate) fn language(&self) -> Option<&'static str> {
+        self.saved.get().language.0
+    }
+
     fn save(&self, state: SavedState) -> io::Result<()> {
         let directory = self
             .directory
             .as_deref()
             .ok_or_else(|| io::Error::other(crate::i18n::tr("settings-no-home")))?;
-        write_json(directory, FILE_NAME, &state)
+        write_json(directory, FILE_NAME, &state)?;
+        self.saved.set(state);
+        Ok(())
     }
 
     pub(crate) fn save_theme(&self, theme: ThemePreference) -> io::Result<()> {
-        let state = SavedState {
+        self.save(SavedState {
             theme,
             ..self.saved.get()
-        };
-        self.save(state)?;
-        self.saved.set(state);
-        Ok(())
+        })
+    }
+
+    pub(crate) fn save_language(&self, language: Option<&'static str>) -> io::Result<()> {
+        self.save(SavedState {
+            language: LanguagePreference(language),
+            ..self.saved.get()
+        })
     }
 }
 
@@ -183,11 +209,14 @@ mod tests {
         write_json(path, FILE_NAME, &state).unwrap();
         assert_eq!(load().window(), Some(state));
         assert_eq!(load().theme(), ThemePreference::System);
+        assert_eq!(load().language(), None);
         let mut future = serde_json::to_value(state).unwrap();
         future["theme"] = "future-preset".into();
+        future["language"] = "../../unknown".into();
         write_json(path, FILE_NAME, &future).unwrap();
         assert_eq!(load().window(), Some(state));
         assert_eq!(load().theme(), ThemePreference::System);
+        assert_eq!(load().language(), None);
         let mut invalid = state;
         invalid.bounds.size.height = px(0.);
         write_json(path, FILE_NAME, &invalid).unwrap();

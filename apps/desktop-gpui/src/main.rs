@@ -24,12 +24,16 @@ mod windows_menu;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    iterm_files::set_file_localizer(i18n::tr_args);
+    let directory = dirs::home_dir()
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".ITerm"));
+    let state = app::DesktopState::load(directory);
+    i18n::init(state.language());
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         eprintln!("{}", i18n::tr("desktop-platform-required"));
         return ExitCode::FAILURE;
     }
 
-    app::run();
+    app::run(state);
     ExitCode::SUCCESS
 }

@@ -9,6 +9,17 @@ identifier = "com.aurora-lch.ITerm.desktop"
 icon = ["assets/app-icon/ITerm.icns"]
 resources = ["locales"]
 
+# Register the Fluent languages with macOS through localized InfoPlist.strings.
+[package.metadata.bundle.osx.localizations]
+de = { CFBundleName = "ITerm" }
+en = { CFBundleName = "ITerm" }
+es = { CFBundleName = "ITerm" }
+fr = { CFBundleName = "ITerm" }
+ja = { CFBundleName = "ITerm" }
+ko = { CFBundleName = "ITerm" }
+zh-Hans = { CFBundleName = "ITerm" }
+zh-Hant = { CFBundleName = "ITerm" }
+
 [build-dependencies]
 embed-resource = "3"
 
