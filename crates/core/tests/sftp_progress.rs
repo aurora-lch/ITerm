@@ -1,7 +1,7 @@
 #[path = "support/sftp_server.rs"]
 mod support;
 
-use iterm_core::sftp::download_to_file_with_progress;
+use iterm_core::sftp::{UploadLayout, download_to_file_with_progress};
 use std::{fs, io};
 use support::{Behavior, TestServer};
 
@@ -19,14 +19,21 @@ async fn interrupted_upload_resumes_on_another_connection_with_the_confirmed_off
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(input.path(), "/.partial", "/final", false, |n, total| {
-                assert_eq!(total, Some(body.len() as u64));
-                first.push(n);
-                if n > 0 {
-                    return Err(io::Error::other("stop this attempt").into());
+            .upload_resumable(
+                input.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                false,
+                |n, total| {
+                    assert_eq!(total, Some(body.len() as u64));
+                    first.push(n);
+                    if n > 0 {
+                        return Err(io::Error::other("stop this attempt").into());
+                    }
+                    Ok(())
                 }
-                Ok(())
-            })
+            )
             .await
             .is_err()
     );
@@ -47,11 +54,18 @@ async fn interrupted_upload_resumes_on_another_connection_with_the_confirmed_off
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(input.path(), "/.partial", "/final", true, |n, total| {
-                assert_eq!(total, Some(body.len() as u64));
-                resumed.push(n);
-                Ok(())
-            })
+            .upload_resumable(
+                input.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                true,
+                |n, total| {
+                    assert_eq!(total, Some(body.len() as u64));
+                    resumed.push(n);
+                    Ok(())
+                }
+            )
             .await
             .unwrap(),
         body.len() as u64
@@ -94,9 +108,14 @@ async fn new_upload_refuses_an_existing_partial_and_resume_rejects_invalid_bound
             ssh.open_upload()
                 .await
                 .unwrap()
-                .upload_resumable(input.path(), "/.partial", "/final", resume, |_, _| panic!(
-                    "unverified partial adopted"
-                ))
+                .upload_resumable(
+                    input.path(),
+                    "/.partial",
+                    "/final",
+                    UploadLayout::CURRENT,
+                    resume,
+                    |_, _| panic!("unverified partial adopted")
+                )
                 .await
                 .is_err()
         );
@@ -115,14 +134,21 @@ async fn final_publication_preserves_a_destination_created_during_upload() {
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(input.path(), "/.partial", "/final", false, |_, _| {
-                server
-                    .files
-                    .lock()
-                    .unwrap()
-                    .insert("/final".into(), b"other writer".to_vec());
-                Ok(())
-            })
+            .upload_resumable(
+                input.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                false,
+                |_, _| {
+                    server
+                        .files
+                        .lock()
+                        .unwrap()
+                        .insert("/final".into(), b"other writer".to_vec());
+                    Ok(())
+                }
+            )
             .await
             .is_err()
     );
@@ -141,7 +167,14 @@ async fn unacknowledged_writes_and_close_leave_final_name_unpublished() {
             ssh.open_upload()
                 .await
                 .unwrap()
-                .upload_resumable(input.path(), "/.partial", "/final", false, |_, _| Ok(()))
+                .upload_resumable(
+                    input.path(),
+                    "/.partial",
+                    "/final",
+                    UploadLayout::CURRENT,
+                    false,
+                    |_, _| Ok(())
+                )
                 .await
                 .is_err()
         );
@@ -163,9 +196,14 @@ async fn resume_rejects_a_symlink_even_if_its_target_matches() {
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(input.path(), "/.partial", "/final", true, |_, _| panic!(
-                "symlink adopted"
-            ))
+            .upload_resumable(
+                input.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                true,
+                |_, _| panic!("symlink adopted")
+            )
             .await
             .is_err()
     );
@@ -213,10 +251,17 @@ async fn complete_partial_is_published_and_missing_partial_cannot_claim_a_final_
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(source.path(), "/.ready", "/final", true, |n, _| {
-                progress.push(n);
-                Ok(())
-            })
+            .upload_resumable(
+                source.path(),
+                "/.ready",
+                "/final",
+                UploadLayout::CURRENT,
+                true,
+                |n, _| {
+                    progress.push(n);
+                    Ok(())
+                }
+            )
             .await
             .unwrap(),
         5
@@ -226,9 +271,14 @@ async fn complete_partial_is_published_and_missing_partial_cannot_claim_a_final_
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(source.path(), "/.ready", "/final", true, |_, _| panic!(
-                "claimed uncertain publication"
-            ))
+            .upload_resumable(
+                source.path(),
+                "/.ready",
+                "/final",
+                UploadLayout::CURRENT,
+                true,
+                |_, _| panic!("claimed uncertain publication")
+            )
             .await
             .is_err()
     );
@@ -246,12 +296,19 @@ async fn changed_source_after_last_acknowledgement_is_never_published() {
         ssh.open_upload()
             .await
             .unwrap()
-            .upload_resumable(source.path(), "/.partial", "/final", false, |done, _| {
-                if done > 0 {
-                    fs::write(source.path(), b"changed length")?;
+            .upload_resumable(
+                source.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                false,
+                |done, _| {
+                    if done > 0 {
+                        fs::write(source.path(), b"changed length")?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            })
+            )
             .await
             .is_err()
     );
@@ -272,7 +329,7 @@ async fn explicit_discard_only_removes_a_matching_regular_partial() {
         ssh.open_upload()
             .await
             .unwrap()
-            .verify_and_remove_partial(source.path(), "/.partial", 8, None)
+            .verify_and_remove_partial(source.path(), "/.partial", UploadLayout::CURRENT, 8, None)
             .await
             .is_err()
     );
@@ -281,7 +338,7 @@ async fn explicit_discard_only_removes_a_matching_regular_partial() {
     ssh.open_upload()
         .await
         .unwrap()
-        .verify_and_remove_partial(source.path(), "/.partial", 8, None)
+        .verify_and_remove_partial(source.path(), "/.partial", UploadLayout::CURRENT, 8, None)
         .await
         .unwrap();
     assert!(!staged.exists());
@@ -301,12 +358,19 @@ async fn upload_reports_write_acks_and_syncs_once_before_publication() {
             .open_upload()
             .await
             .unwrap()
-            .upload_resumable(source.path(), "/.partial", "/final", false, |done, _| {
-                assert_eq!(server.fsyncs.load(Ordering::Relaxed), 0);
-                assert!(server.files.lock().unwrap()["/.partial"].len() >= done as usize);
-                reports.push(done);
-                Ok(())
-            })
+            .upload_resumable(
+                source.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                false,
+                |done, _| {
+                    assert_eq!(server.fsyncs.load(Ordering::Relaxed), 0);
+                    assert!(server.files.lock().unwrap()["/.partial"].len() >= done as usize);
+                    reports.push(done);
+                    Ok(())
+                },
+            )
             .await;
         assert_eq!(reports.first(), Some(&0));
         assert_eq!(reports.last(), Some(&(data.len() as u64)));

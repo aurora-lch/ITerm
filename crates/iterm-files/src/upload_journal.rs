@@ -13,6 +13,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+use iterm_core::sftp::UploadLayout;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -108,9 +109,29 @@ pub(super) struct Record {
     queue_owner: Option<Uuid>,
     pub owned: bool,
     pub completed: u64,
+    /// WRITE layout of the owned partial. Records from earlier versions have
+    /// none: their partials were written with [`UploadLayout::V1`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<UploadLayout>,
 }
 
 impl Record {
+    /// The layout for the next attempt. An owned partial keeps the layout it was
+    /// written with; a partial about to be created records the current one,
+    /// which the first checkpoint persists together with ownership.
+    pub fn attempt_layout(&mut self) -> UploadLayout {
+        if self.owned {
+            self.partial_layout()
+        } else {
+            *self.layout.insert(UploadLayout::CURRENT)
+        }
+    }
+
+    /// The layout an owned partial was written with.
+    pub fn partial_layout(&self) -> UploadLayout {
+        self.layout.unwrap_or(UploadLayout::V1)
+    }
+
     pub fn pending(&self) -> PendingUpload {
         PendingUpload {
             id: self.id,
@@ -354,6 +375,7 @@ impl UploadJournal {
                 queue_owner: None,
                 owned: false,
                 completed: 0,
+                layout: None,
             };
             let lock = self.job_lock(record.id)?;
             (record, lock)
@@ -650,6 +672,41 @@ mod tests {
         let (locked, _job) = journal.lock_existing(discovered).unwrap();
         assert!(locked.owned);
         assert_eq!(locked.completed, 6);
+    }
+
+    #[test]
+    fn records_keep_the_layout_their_partial_was_written_with() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = UploadJournal {
+            directory: Some(temp.path().join("uploads")),
+            endpoint: Endpoint {
+                host: "example".into(),
+                port: 22,
+                username: "user".into(),
+                host_key: "key".into(),
+            },
+        };
+        let local = temp.path().join("a");
+        fs::write(&local, b"contents").unwrap();
+        let mut writer = journal.prepare(local, "/".into(), "a".into()).unwrap();
+
+        // Earlier versions saved owned records without a layout field.
+        writer.record.owned = true;
+        let legacy = serde_json::to_value(&writer.record).unwrap();
+        assert!(legacy.get("layout").is_none());
+        let mut record: Record = serde_json::from_value(legacy).unwrap();
+        assert_eq!(record.attempt_layout(), UploadLayout::V1);
+        assert_eq!(record.partial_layout(), UploadLayout::V1);
+
+        // A partial about to be created takes the current layout, which
+        // persists with ownership and outlives later attempts.
+        record.owned = false;
+        assert_eq!(record.attempt_layout(), UploadLayout::CURRENT);
+        record.owned = true;
+        let mut saved: Record =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert_eq!(saved.partial_layout(), UploadLayout::CURRENT);
+        assert_eq!(saved.attempt_layout(), UploadLayout::CURRENT);
     }
 
     #[tokio::test]

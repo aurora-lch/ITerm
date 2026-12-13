@@ -21,7 +21,7 @@ use std::{error::Error, path::Path, process, time::Duration};
 
 use iterm_core::{
     session::SessionManager,
-    sftp::{self, DownloadOutcome, DownloadStart, Overwrite, UploadStart},
+    sftp::{self, DownloadOutcome, DownloadStart, Overwrite, UploadLayout, UploadStart},
     ssh::{Authentication, SshConfig, SshConnection},
 };
 use support::{Behavior, TestServer};
@@ -46,6 +46,7 @@ Usage: cargo bench -p core --bench sftp_latency -- [OPTIONS]
   --size-mib N     Transfer size in MiB (default 8)
   --runs N         Runs per measurement; the median is reported (default 3)
   --mbit N         Link rate in Mbit/s in each direction (default: unlimited)
+  --layout NAME    Resumable upload layout: v1 or v2 (default: current)
   --ops LIST       Subset of: connect,reuse,open_sftp,upload_resumable,
                    upload_file,download_resumable,download_file (default: all)";
 
@@ -97,6 +98,7 @@ struct Options {
     runs: usize,
     mbit: Option<f64>,
     operations: Vec<Operation>,
+    layout: UploadLayout,
 }
 
 impl Options {
@@ -107,6 +109,7 @@ impl Options {
             runs: 3,
             mbit: None,
             operations: Operation::ALL.to_vec(),
+            layout: UploadLayout::CURRENT,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -127,6 +130,13 @@ impl Options {
                 "--size-mib" => options.size = value()?.parse::<usize>()? << 20,
                 "--runs" => options.runs = value()?.parse()?,
                 "--mbit" => options.mbit = Some(value()?.parse()?),
+                "--layout" => {
+                    options.layout = match value()?.as_str() {
+                        "v1" => UploadLayout::V1,
+                        "v2" => UploadLayout::V2,
+                        other => return Err(format!("unknown layout {other:?}").into()),
+                    };
+                }
                 "--ops" => {
                     options.operations = value()?
                         .split(',')
@@ -266,6 +276,7 @@ struct Bench<'a> {
     server: &'a TestServer,
     config: SshConfig,
     scratch: &'a Path,
+    layout: UploadLayout,
 }
 
 impl Bench<'_> {
@@ -327,6 +338,7 @@ impl Bench<'_> {
                         payload.local,
                         format!("/.partial-{tag}"),
                         &remote,
+                        self.layout,
                         UploadStart::Create,
                         |_, _| Ok(()),
                     )
@@ -486,6 +498,7 @@ fn measure(
         server,
         config,
         scratch,
+        layout: options.layout,
     };
     let size = payloads[1].data.len();
     client.block_on(async {
@@ -610,9 +623,11 @@ fn main() -> BenchResult<()> {
         .mbit
         .map_or_else(|| "unlimited".into(), |rate| format!("{rate} Mbit/s"));
     println!(
-        "SFTP latency benchmark: {} MiB files, median of {} runs, link rate {rate}",
+        "SFTP latency benchmark: {} MiB files, median of {} runs, link rate {rate}, \
+         resumable upload layout {:?}",
         options.size >> 20,
-        options.runs
+        options.runs,
+        options.layout
     );
     println!(
         "MB/s is 10^6 bytes per second. \"Per file\" is the time for a 64 KiB file, about the \

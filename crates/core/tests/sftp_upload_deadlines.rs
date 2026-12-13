@@ -1,7 +1,7 @@
 #[path = "support/sftp_server.rs"]
 mod support;
 
-use iterm_core::sftp::{SftpOptions, protocol::OpenFlags};
+use iterm_core::sftp::{SftpOptions, UploadLayout, protocol::OpenFlags};
 use std::{fs, io::ErrorKind, time::Duration};
 use support::{Behavior, TestServer};
 use tokio::io::AsyncWriteExt;
@@ -24,7 +24,14 @@ async fn queued_write_replies_can_span_multiple_request_deadlines() {
     ssh.open_upload_with_options(short_deadline())
         .await
         .unwrap()
-        .upload_resumable(source.path(), "/.partial", "/final", false, |_, _| Ok(()))
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadLayout::CURRENT,
+            false,
+            |_, _| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(server.files.lock().unwrap()["/final"], data);
@@ -67,7 +74,14 @@ async fn resume_verification_does_not_queue_extra_reads_ahead_of_lstat() {
     ssh.open_upload_with_options(short_deadline())
         .await
         .unwrap()
-        .upload_resumable(source.path(), "/.partial", "/final", true, |_, _| Ok(()))
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadLayout::CURRENT,
+            true,
+            |_, _| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(server.files.lock().unwrap()["/final"], data);
@@ -89,10 +103,17 @@ async fn upload_resume_verifies_short_read_replies_before_appending() {
     ssh.open_upload()
         .await
         .unwrap()
-        .upload_resumable(source.path(), "/.partial", "/final", true, |done, _| {
-            reports.push(done);
-            Ok(())
-        })
+        .upload_resumable(
+            source.path(),
+            "/.partial",
+            "/final",
+            UploadLayout::CURRENT,
+            true,
+            |done, _| {
+                reports.push(done);
+                Ok(())
+            },
+        )
         .await
         .unwrap();
     assert_eq!(reports, [7, 10]);
@@ -101,33 +122,43 @@ async fn upload_resume_verifies_short_read_replies_before_appending() {
 
 #[tokio::test]
 async fn missing_window_reply_never_counts_later_writes_or_publishes() {
-    let server = TestServer::start(Behavior::LostWindowWriteReply).await;
-    let ssh = server.connect().await;
-    let source = tempfile::NamedTempFile::new().unwrap();
-    fs::write(source.path(), vec![42; 256 * 1024]).unwrap();
-    let mut confirmed = 0;
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        ssh.open_upload_with_options(short_deadline())
-            .await
-            .unwrap()
-            .upload_resumable(source.path(), "/.partial", "/final", false, |done, _| {
-                confirmed = done;
-                Ok(())
-            }),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        result,
-        Err(iterm_core::sftp::TransferError::Sftp(
-            iterm_core::sftp::SftpError::Timeout
-        ))
-    ));
-    assert_eq!(confirmed, 8192);
-    let files = server.files.lock().unwrap();
-    assert!(files["/.partial"].len() > confirmed as usize);
-    assert!(!files.contains_key("/final"));
+    // The server drops the reply to the second WRITE of either layout.
+    for (layout, block) in [(UploadLayout::V1, 8192), (UploadLayout::V2, 32 * 1024)] {
+        let server = TestServer::start(Behavior::LostWindowWriteReply).await;
+        let ssh = server.connect().await;
+        let source = tempfile::NamedTempFile::new().unwrap();
+        fs::write(source.path(), vec![42; 256 * 1024]).unwrap();
+        let mut confirmed = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            ssh.open_upload_with_options(short_deadline())
+                .await
+                .unwrap()
+                .upload_resumable(
+                    source.path(),
+                    "/.partial",
+                    "/final",
+                    layout,
+                    false,
+                    |done, _| {
+                        confirmed = done;
+                        Ok(())
+                    },
+                ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(iterm_core::sftp::TransferError::Sftp(
+                iterm_core::sftp::SftpError::Timeout
+            ))
+        ));
+        assert_eq!(confirmed, block, "{layout:?}");
+        let files = server.files.lock().unwrap();
+        assert!(files["/.partial"].len() > confirmed as usize);
+        assert!(!files.contains_key("/final"));
+    }
 }
 
 #[tokio::test]
@@ -137,10 +168,14 @@ async fn cancelling_an_upload_retires_its_channel_and_never_publishes() {
     let session = ssh.open_upload().await.unwrap();
     let source = tempfile::NamedTempFile::new().unwrap();
     fs::write(source.path(), b"data").unwrap();
-    let mut upload =
-        Box::pin(
-            session.upload_resumable(source.path(), "/.partial", "/final", false, |_, _| Ok(())),
-        );
+    let mut upload = Box::pin(session.upload_resumable(
+        source.path(),
+        "/.partial",
+        "/final",
+        UploadLayout::CURRENT,
+        false,
+        |_, _| Ok(()),
+    ));
     tokio::select! {
         result = &mut upload => panic!("upload returned before OPEN reply: {result:?}"),
         () = server.file_open_started.notified() => {}

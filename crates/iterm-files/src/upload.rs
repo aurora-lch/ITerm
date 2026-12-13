@@ -70,6 +70,7 @@ impl FilesBackend {
                 .verify_and_remove_partial(
                     &pending.local,
                     &remote_path_bytes(&partial)?,
+                    lease.record.partial_layout(),
                     pending.total,
                     Some(pending.completed),
                 )
@@ -182,6 +183,7 @@ impl FilesBackend {
                 } else {
                     sftp::UploadStart::Create
                 };
+                let layout = lease.record.attempt_layout();
                 let mut first = true;
                 let mut last_save = Instant::now();
                 let count = channel
@@ -189,6 +191,7 @@ impl FilesBackend {
                         &local,
                         remote_path_bytes(&partial)?,
                         remote_path_bytes(&final_path)?,
+                        layout,
                         resume,
                         |completed, total| {
                             if (first || total == Some(completed))

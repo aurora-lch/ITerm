@@ -874,7 +874,9 @@ impl russh_sftp::server::Handler for Protocol {
         }
         contents[offset..offset + data.len()].copy_from_slice(&data);
         if matches!(self.behavior, Behavior::LostFirstWriteReply) && offset == 0
-            || matches!(self.behavior, Behavior::LostWindowWriteReply) && offset == 8192
+            // The second WRITE of an 8 KiB or a 32 KiB upload layout.
+            || matches!(self.behavior, Behavior::LostWindowWriteReply)
+                && matches!(offset, 8192 | 32768)
         {
             // Reply to an unknown ID so this WRITE stays unacknowledged while later replies arrive.
             return Ok(success(0));

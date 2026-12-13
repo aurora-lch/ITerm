@@ -399,16 +399,24 @@ connection for the lifetime of the operation. The caller owns task persistence,
 local file identity and reconnection.
 
 Progress advances as each consecutive WRITE receives a successful server reply.
-The client keeps up to 16 writes in flight after the first acknowledged block.
+`upload_resumable` takes an `UploadLayout`, which fixes the WRITE size and the
+number of writes in flight after the first acknowledged block.
+`UploadLayout::V2` (the current layout) sends 32 KiB writes, up to 32 at a time
+(1 MiB in flight). `UploadLayout::V1` sends 8 KiB writes, up to 16 at a time
+(128 KiB in flight). Persist the layout with the partial: recovery of a partial
+needs the layout that wrote it, and a partial written by an earlier version
+uses `V1`. A mismatched layout makes recovery fail verification instead of
+adopting a hole.
 If the server advertises `fsync@openssh.com`, the client syncs once after the
 last acknowledgement. Publication requires successful CLOSE and RENAME.
 Save the initial progress count of every attempt before returning from the
 callback. Save later acknowledged counts as desired and pass
 `UploadStart::FromCheckpoint(count)` on retry. Recovery checks up to 256 KiB
-before that count and all subsequent bytes. A whole zero-filled 8 KiB write
-followed by matching data in the final in-flight window or a legacy interrupted
-group can be replayed. The same check applies to explicit discard.
-Servers with WRITE payloads below 8 KiB
+before that count and all subsequent bytes. A whole zero-filled write block of
+the layout, followed by matching data in the final in-flight window or (for
+`V1`) a legacy interrupted group, can be replayed. The same check applies to
+explicit discard, which takes the same layout.
+Servers with WRITE payloads below the layout's block size
 receive one acknowledged fragment at a time, so disconnects leave a contiguous
 prefix. Recovery first truncates a verified sparse partial to the restart offset
 when the server requires smaller writes or a replayed write would cross the old

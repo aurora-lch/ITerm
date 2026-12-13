@@ -8,7 +8,7 @@ use russh_sftp::{
 };
 use tokio::io;
 
-use super::{SftpError, SftpOptions, Transport};
+use super::{SftpError, SftpOptions, Transport, UploadLayout};
 use crate::ssh::{SshConnection, SshError};
 
 /// WRITE payload used when the server does not advertise `limits@openssh.com`.
@@ -27,7 +27,6 @@ pub struct UploadSession {
     pub(super) client: RawSftpSession,
     pub(super) transport: Transport,
     pub(super) timeout: Duration,
-    pub(super) window: usize,
     pub(super) fsync: bool,
     limits: Limits,
     max_packet: usize,
@@ -39,13 +38,13 @@ impl UploadSession {
         options
             .open_client(connection, |stream, config, transport| async move {
                 let max_packet = config.max_packet_len as usize;
-                let window = config.max_concurrent_writes;
                 // Deadlines are enforced here (see `timed` and the WRITE queue).
                 // The upstream per-request timer starts on send, which a full
-                // window of queued WRITEs could exceed; leave it as a backstop.
+                // window of queued WRITEs could exceed; leave it as a backstop
+                // sized for the deepest upload layout.
                 let backstop = options
                     .request_timeout_secs
-                    .saturating_mul(window as u64 + 1);
+                    .saturating_mul(UploadLayout::MAX_WINDOW as u64 + 1);
                 let config = russh_sftp::client::Config {
                     request_timeout_secs: backstop,
                     ..config
@@ -67,7 +66,6 @@ impl UploadSession {
                     limits,
                     fsync: supports(extensions::FSYNC),
                     max_packet,
-                    window,
                     timeout,
                 })
             })
