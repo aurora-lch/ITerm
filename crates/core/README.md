@@ -409,6 +409,12 @@ uses `V1`. A mismatched layout makes recovery fail verification instead of
 adopting a hole.
 If the server advertises `fsync@openssh.com`, the client syncs once after the
 last acknowledgement. Publication requires successful CLOSE and RENAME.
+To save round trips, the destination check goes out with the partial's first
+request, and FSYNC, CLOSE and the partial's size check go out together. SFTP
+servers process requests on one file in order, and RENAME is sent only after
+all three succeed. An existing destination fails with
+`io::ErrorKind::AlreadyExists` before the first progress report; a partial that
+the refused attempt created is removed again.
 Save the initial progress count of every attempt before returning from the
 callback. Save later acknowledged counts as desired and pass
 `UploadStart::FromCheckpoint(count)` on retry. Recovery checks up to 256 KiB

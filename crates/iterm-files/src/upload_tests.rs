@@ -562,3 +562,39 @@ async fn relay_keeps_local_file_when_destination_rejects_close_after_all_bytes()
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_new_upload_to_an_existing_name_leaves_no_job_or_partial() {
+    timeout(DEADLINE, async {
+        let server = TestServer::start(super::server::Behavior::Normal).await;
+        let (_session, mut files) = start(&server).await;
+        let local = tempfile::tempdir().unwrap();
+        files.uploads.directory = Some(local.path().join("journal"));
+        let source = local.path().join("taken.bin");
+        fs::write(&source, b"new").unwrap();
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("/taken.bin".into(), b"existing".to_vec());
+        let (_tx, command) = tokio::sync::oneshot::channel();
+        let error = files
+            .upload_task(source, "/".into(), None, |_, _| {}, command, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            crate::i18n::tr_args("files-already-exists", &[("name", "taken.bin")])
+        );
+        assert!(files.pending_uploads().await.unwrap().is_empty());
+        let stored = server.files.lock().unwrap();
+        // The fixture starts with its own files; none of them is a partial.
+        assert!(
+            stored.keys().all(|path| !path.starts_with("/.")),
+            "{stored:?}"
+        );
+        assert_eq!(stored["/taken.bin"], b"existing");
+    })
+    .await
+    .unwrap();
+}

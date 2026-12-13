@@ -130,10 +130,10 @@ impl UploadSession {
             }
             let (mut source, original) = open_upload_source(local_path.as_ref()).await?;
             let total = original.len();
-            ensure_absent(session, final_path).await?;
             let (file, offset, partial_size) = open_upload_partial(
                 session,
                 partial_path,
+                final_path,
                 &mut source,
                 total,
                 resume.into(),
@@ -180,16 +180,33 @@ impl UploadSession {
                     plan,
                     &mut progress,
                 )
-                .await?;
-                if session.fsync {
-                    session.timed(session.client.fsync(&file)).await?;
-                }
-                Ok::<(), TransferError>(())
+                .await
             }
             .await;
             // On all errors, attempt CLOSE; preserve the original transfer failure.
-            let closed = session.timed(session.client.close(file)).await;
+            // After the last acknowledgement, FSYNC, CLOSE and the size check
+            // are sent together. Servers process requests on one file in order,
+            // so the results match sending them one at a time, and RENAME still
+            // waits for all three.
+            let (synced, closed, stored) = if copied.is_ok() {
+                let synced = async {
+                    if session.fsync {
+                        session.timed(session.client.fsync(&file)).await?;
+                    }
+                    Ok::<(), SftpError>(())
+                };
+                let (synced, closed, stored) = tokio::join!(
+                    synced,
+                    session.timed(session.client.close(&file)),
+                    session.symlink_metadata(partial_path),
+                );
+                (synced, closed, Some(stored))
+            } else {
+                let closed = session.timed(session.client.close(&file)).await;
+                (Ok(()), closed, None)
+            };
             copied?;
+            synced?;
             closed?;
             let current = source.metadata().await?;
             if current.len() != total || original.modified()? != current.modified()? {
@@ -199,7 +216,7 @@ impl UploadSession {
                 )
                 .into());
             }
-            check_size(session.symlink_metadata(partial_path).await?, total)?;
+            check_size(stored.expect("checked after every complete copy")?, total)?;
             // Standard v3 RENAME is no-replace, including if the final name is
             // acquired after the earlier check. The POSIX extension overwrites.
             session
@@ -302,15 +319,19 @@ impl UploadSession {
             let (file, _, size) = validated_partial(
                 session,
                 partial_path,
+                None,
                 &mut source,
                 total,
                 checkpoint,
-                OpenFlags::READ,
                 layout,
             )
             .await?;
-            session.timed(session.client.close(file)).await?;
-            check_size(session.symlink_metadata(partial_path).await?, size)?;
+            let (closed, stored) = tokio::join!(
+                session.timed(session.client.close(&file)),
+                session.symlink_metadata(partial_path),
+            );
+            closed?;
+            check_size(stored?, size)?;
             session.timed(session.client.remove(partial_path)).await?;
             Ok(())
         })
@@ -318,9 +339,11 @@ impl UploadSession {
     }
 }
 
+/// Open the partial, checking at the same time that the destination is absent.
 async fn open_upload_partial(
     session: &UploadSession,
     path: &[u8],
+    final_path: &[u8],
     source: &mut tokio::fs::File,
     total: u64,
     start: UploadStart,
@@ -328,15 +351,28 @@ async fn open_upload_partial(
 ) -> Result<(SftpHandle, u64, u64), TransferError> {
     let checkpoint = match start {
         UploadStart::Create => {
-            let file = session
-                .timed(session.client.open(
+            let (absent, opened) = tokio::join!(
+                ensure_absent(session, final_path),
+                session.timed(session.client.open(
                     path,
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                     FileAttributes::empty(),
-                ))
-                .await?
-                .handle;
-            return Ok((file, 0, 0));
+                )),
+            );
+            return match (absent, opened) {
+                (Ok(()), opened) => Ok((opened?.handle, 0, 0)),
+                (Err(error), Ok(opened)) => {
+                    // This attempt created the partial and reported no
+                    // progress, so the caller has no record of it.
+                    let file = opened.handle;
+                    let _ = tokio::join!(
+                        session.timed(session.client.close(&file)),
+                        session.timed(session.client.remove(path)),
+                    );
+                    Err(error)
+                }
+                (Err(error), Err(_)) => Err(error),
+            };
         }
         UploadStart::Resume => None,
         UploadStart::FromCheckpoint(offset) => Some(offset),
@@ -344,25 +380,36 @@ async fn open_upload_partial(
     validated_partial(
         session,
         path,
+        Some(final_path),
         source,
         total,
         checkpoint,
-        OpenFlags::READ | OpenFlags::WRITE,
         layout,
     )
     .await
 }
 
+/// Open and verify an existing partial. With an upload `destination`, which
+/// must be absent, the partial opens for writing; without one, read-only.
 async fn validated_partial(
     session: &UploadSession,
     path: &[u8],
+    destination: Option<&[u8]>,
     source: &mut tokio::fs::File,
     total: u64,
     checkpoint: Option<u64>,
-    flags: OpenFlags,
     layout: UploadLayout,
 ) -> Result<(SftpHandle, u64, u64), TransferError> {
-    let size = partial_size(session.symlink_metadata(path).await?)?;
+    let attributes = session.symlink_metadata(path);
+    let (attributes, flags) = match destination {
+        Some(final_path) => {
+            let (absent, attributes) = tokio::join!(ensure_absent(session, final_path), attributes);
+            absent?;
+            (attributes?, OpenFlags::READ | OpenFlags::WRITE)
+        }
+        None => (attributes.await?, OpenFlags::READ),
+    };
+    let size = partial_size(attributes)?;
     if size > total {
         return Err(
             io::Error::new(io::ErrorKind::InvalidData, "partial exceeds source length").into(),

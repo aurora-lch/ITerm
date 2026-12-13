@@ -157,6 +157,58 @@ async fn final_publication_preserves_a_destination_created_during_upload() {
 }
 
 #[tokio::test]
+async fn an_existing_destination_is_refused_before_any_progress() {
+    use iterm_core::sftp::{TransferError, UploadStart};
+    let server = TestServer::start(Behavior::Normal).await;
+    let ssh = server.connect().await;
+    let input = tempfile::NamedTempFile::new().unwrap();
+    fs::write(input.path(), b"payload").unwrap();
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/final".into(), b"existing".to_vec());
+    for start in [
+        UploadStart::Create,
+        UploadStart::Resume,
+        UploadStart::FromCheckpoint(3),
+    ] {
+        if !matches!(start, UploadStart::Create) {
+            server
+                .files
+                .lock()
+                .unwrap()
+                .insert("/.partial".into(), b"pay".to_vec());
+        }
+        let result = ssh
+            .open_upload()
+            .await
+            .unwrap()
+            .upload_resumable(
+                input.path(),
+                "/.partial",
+                "/final",
+                UploadLayout::CURRENT,
+                start,
+                |_, _| panic!("no progress may be reported for an existing destination"),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(TransferError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists),
+            "{start:?}: {result:?}"
+        );
+        let files = server.files.lock().unwrap();
+        assert_eq!(files["/final"], b"existing");
+        // A partial created by the refused attempt is removed again; an
+        // existing partial is left for its task.
+        match start {
+            UploadStart::Create => assert!(!files.contains_key("/.partial")),
+            _ => assert_eq!(files["/.partial"], b"pay"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn unacknowledged_writes_and_close_leave_final_name_unpublished() {
     for behavior in [Behavior::RejectWrite, Behavior::RejectClose] {
         let server = TestServer::start(behavior).await;
