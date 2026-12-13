@@ -1,5 +1,6 @@
 use std::{collections::VecDeque, io::SeekFrom, path::Path};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{self, AsyncReadExt, AsyncSeekExt, BufReader};
 
 use super::{
@@ -8,10 +9,62 @@ use super::{
     transfer,
 };
 
-// On-disk recovery records predate the sliding pipeline. Keep their block alignment
-// and recognize holes left by both the old groups and the current in-flight writes.
+/// Bytes verified before a saved checkpoint, and the group size that clients
+/// before the sliding pipeline drained between writes.
 const LEGACY_WINDOW: u64 = 256 * 1024;
-const WRITE_BLOCK: usize = 8 * 1024;
+
+/// The WRITE requests that a resumable upload sends into its partial file.
+///
+/// Recovery relies on the layout of the attempts that wrote the partial: holes
+/// left by unacknowledged writes are whole requests within the final in-flight
+/// window. Store the layout with the task's partial when the task first creates
+/// it, and pass the same value to every attempt and to
+/// [`UploadSession::verify_and_remove_partial`]. A partial recorded without a
+/// layout was written by an earlier client and uses [`UploadLayout::V1`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UploadLayout {
+    /// 8 KiB writes, up to 16 in flight (128 KiB). Clients before the sliding
+    /// pipeline also waited for each 256 KiB group to drain.
+    V1,
+    /// 32 KiB writes, up to 32 in flight (1 MiB). 32 KiB is the WRITE payload
+    /// used when a server advertises no limit.
+    #[default]
+    V2,
+}
+
+impl UploadLayout {
+    /// The layout for partials that a task creates now.
+    pub const CURRENT: Self = Self::V2;
+    /// The deepest pipeline of any layout, which bounds upstream backstop timers.
+    pub(super) const MAX_WINDOW: usize = 32;
+
+    /// Payload of each pipelined WRITE.
+    const fn block(self) -> usize {
+        match self {
+            Self::V1 => 8 * 1024,
+            Self::V2 => 32 * 1024,
+        }
+    }
+
+    /// WRITE requests kept in flight once the first one is acknowledged.
+    const fn window(self) -> usize {
+        match self {
+            Self::V1 => 16,
+            Self::V2 => Self::MAX_WINDOW,
+        }
+    }
+
+    fn in_flight(self) -> u64 {
+        (self.block() * self.window()) as u64
+    }
+
+    /// Whether earlier clients may have drained this layout in 256 KiB groups.
+    const fn grouped(self) -> bool {
+        matches!(self, Self::V1)
+    }
+}
 
 /// How to open the task's partial file for a resumable upload.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +99,10 @@ impl UploadSession {
     /// requires a matching final window. Callback errors leave the partial available
     /// for a later attempt.
     ///
+    /// `layout` selects the WRITE requests. Use [`UploadLayout::CURRENT`] when
+    /// creating a partial and record it with the task; every later attempt on
+    /// that partial must pass the recorded layout.
+    ///
     /// Progress is cumulative and includes only contiguous acknowledged writes. A full byte
     /// count can precede a CLOSE or RENAME error. Only `Ok` confirms publication.
     ///
@@ -56,6 +113,7 @@ impl UploadSession {
         local_path: impl AsRef<Path>,
         partial_path: impl AsRef<[u8]>,
         final_path: impl AsRef<[u8]>,
+        layout: UploadLayout,
         resume: impl Into<UploadStart>,
         mut progress: impl FnMut(u64, Option<u64>) -> Result<(), TransferError>,
     ) -> Result<u64, TransferError> {
@@ -72,15 +130,22 @@ impl UploadSession {
             }
             let (mut source, original) = open_upload_source(local_path.as_ref()).await?;
             let total = original.len();
-            ensure_absent(session, final_path).await?;
-            let (file, offset, partial_size) =
-                open_upload_partial(session, partial_path, &mut source, total, resume.into())
-                    .await?;
+            let (file, offset, partial_size) = open_upload_partial(
+                session,
+                partial_path,
+                final_path,
+                &mut source,
+                total,
+                resume.into(),
+                layout,
+            )
+            .await?;
 
             let copied = async {
                 progress(offset, Some(total))?;
-                let write_size = session.write_size(&file).min(WRITE_BLOCK);
-                if write_size == 0 {
+                let block = layout.block();
+                let plan = WritePlan::new(session.write_size(&file), layout);
+                if plan.size == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "server packet limit too small for WRITE",
@@ -89,8 +154,8 @@ impl UploadSession {
                 }
                 let replay_bytes = partial_size - offset;
                 let crosses_eof =
-                    partial_size < total && !replay_bytes.is_multiple_of(WRITE_BLOCK as u64);
-                if replay_bytes > 0 && (write_size < WRITE_BLOCK || crosses_eof) {
+                    partial_size < total && !replay_bytes.is_multiple_of(block as u64);
+                if replay_bytes > 0 && (plan.size < block || crosses_eof) {
                     // A smaller packet could rewrite only part of an old hole. A
                     // rejected WRITE spanning the old EOF could also leave a mix of
                     // old data and a new hole when a later packet extends the file.
@@ -112,19 +177,36 @@ impl UploadSession {
                     &mut source,
                     offset,
                     total,
-                    write_size,
+                    plan,
                     &mut progress,
                 )
-                .await?;
-                if session.fsync {
-                    session.timed(session.client.fsync(&file)).await?;
-                }
-                Ok::<(), TransferError>(())
+                .await
             }
             .await;
             // On all errors, attempt CLOSE; preserve the original transfer failure.
-            let closed = session.timed(session.client.close(file)).await;
+            // After the last acknowledgement, FSYNC, CLOSE and the size check
+            // are sent together. Servers process requests on one file in order,
+            // so the results match sending them one at a time, and RENAME still
+            // waits for all three.
+            let (synced, closed, stored) = if copied.is_ok() {
+                let synced = async {
+                    if session.fsync {
+                        session.timed(session.client.fsync(&file)).await?;
+                    }
+                    Ok::<(), SftpError>(())
+                };
+                let (synced, closed, stored) = tokio::join!(
+                    synced,
+                    session.timed(session.client.close(&file)),
+                    session.symlink_metadata(partial_path),
+                );
+                (synced, closed, Some(stored))
+            } else {
+                let closed = session.timed(session.client.close(&file)).await;
+                (Ok(()), closed, None)
+            };
             copied?;
+            synced?;
             closed?;
             let current = source.metadata().await?;
             if current.len() != total || original.modified()? != current.modified()? {
@@ -134,7 +216,7 @@ impl UploadSession {
                 )
                 .into());
             }
-            check_size(session.symlink_metadata(partial_path).await?, total)?;
+            check_size(stored.expect("checked after every complete copy")?, total)?;
             // Standard v3 RENAME is no-replace, including if the final name is
             // acquired after the earlier check. The POSIX extension overwrites.
             session
@@ -146,20 +228,39 @@ impl UploadSession {
     }
 }
 
+/// WRITE payload and pipeline depth of one attempt.
+#[derive(Clone, Copy)]
+struct WritePlan {
+    size: usize,
+    depth: usize,
+}
+
+impl WritePlan {
+    fn new(server_limit: usize, layout: UploadLayout) -> Self {
+        let size = server_limit.min(layout.block());
+        // Smaller server packets could leave holes that are not whole layout
+        // blocks, so they are sent one at a time and leave a contiguous prefix.
+        let depth = if size < layout.block() {
+            1
+        } else {
+            layout.window()
+        };
+        Self { size, depth }
+    }
+}
+
 async fn write_confirmed(
     session: &UploadSession,
     file: &SftpHandle,
     source: &mut tokio::fs::File,
     offset: u64,
     total: u64,
-    write_size: usize,
+    WritePlan {
+        size: write_size,
+        depth,
+    }: WritePlan,
     progress: &mut impl FnMut(u64, Option<u64>) -> Result<(), TransferError>,
 ) -> Result<(), TransferError> {
-    let depth = if write_size < WRITE_BLOCK {
-        1
-    } else {
-        session.window
-    };
     // Each WRITE's deadline starts once it heads the acknowledgement queue. The
     // upstream send-time timer is only a backstop sized for a full window.
     let mut source = BufReader::with_capacity(LEGACY_WINDOW as usize, source);
@@ -192,12 +293,13 @@ impl UploadSession {
     /// Supply its saved byte count, or `None` to require a matching final window.
     /// The caller must verify the endpoint and source identity, hold the upload
     /// lock and supply the recorded partial path. Any missing-path or other
-    /// server status is returned to the caller. Consumes the session like
-    /// [`Self::upload_resumable`].
+    /// server status is returned to the caller. Pass the partial's recorded
+    /// [`UploadLayout`]. Consumes the session like [`Self::upload_resumable`].
     pub async fn verify_and_remove_partial(
         self,
         local_path: impl AsRef<Path>,
         partial_path: impl AsRef<[u8]>,
+        layout: UploadLayout,
         total: u64,
         checkpoint: Option<u64>,
     ) -> Result<(), TransferError> {
@@ -217,14 +319,19 @@ impl UploadSession {
             let (file, _, size) = validated_partial(
                 session,
                 partial_path,
+                None,
                 &mut source,
                 total,
                 checkpoint,
-                OpenFlags::READ,
+                layout,
             )
             .await?;
-            session.timed(session.client.close(file)).await?;
-            check_size(session.symlink_metadata(partial_path).await?, size)?;
+            let (closed, stored) = tokio::join!(
+                session.timed(session.client.close(&file)),
+                session.symlink_metadata(partial_path),
+            );
+            closed?;
+            check_size(stored?, size)?;
             session.timed(session.client.remove(partial_path)).await?;
             Ok(())
         })
@@ -232,24 +339,40 @@ impl UploadSession {
     }
 }
 
+/// Open the partial, checking at the same time that the destination is absent.
 async fn open_upload_partial(
     session: &UploadSession,
     path: &[u8],
+    final_path: &[u8],
     source: &mut tokio::fs::File,
     total: u64,
     start: UploadStart,
+    layout: UploadLayout,
 ) -> Result<(SftpHandle, u64, u64), TransferError> {
     let checkpoint = match start {
         UploadStart::Create => {
-            let file = session
-                .timed(session.client.open(
+            let (absent, opened) = tokio::join!(
+                ensure_absent(session, final_path),
+                session.timed(session.client.open(
                     path,
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                     FileAttributes::empty(),
-                ))
-                .await?
-                .handle;
-            return Ok((file, 0, 0));
+                )),
+            );
+            return match (absent, opened) {
+                (Ok(()), opened) => Ok((opened?.handle, 0, 0)),
+                (Err(error), Ok(opened)) => {
+                    // This attempt created the partial and reported no
+                    // progress, so the caller has no record of it.
+                    let file = opened.handle;
+                    let _ = tokio::join!(
+                        session.timed(session.client.close(&file)),
+                        session.timed(session.client.remove(path)),
+                    );
+                    Err(error)
+                }
+                (Err(error), Err(_)) => Err(error),
+            };
         }
         UploadStart::Resume => None,
         UploadStart::FromCheckpoint(offset) => Some(offset),
@@ -257,23 +380,36 @@ async fn open_upload_partial(
     validated_partial(
         session,
         path,
+        Some(final_path),
         source,
         total,
         checkpoint,
-        OpenFlags::READ | OpenFlags::WRITE,
+        layout,
     )
     .await
 }
 
+/// Open and verify an existing partial. With an upload `destination`, which
+/// must be absent, the partial opens for writing; without one, read-only.
 async fn validated_partial(
     session: &UploadSession,
     path: &[u8],
+    destination: Option<&[u8]>,
     source: &mut tokio::fs::File,
     total: u64,
     checkpoint: Option<u64>,
-    flags: OpenFlags,
+    layout: UploadLayout,
 ) -> Result<(SftpHandle, u64, u64), TransferError> {
-    let size = partial_size(session.symlink_metadata(path).await?)?;
+    let attributes = session.symlink_metadata(path);
+    let (attributes, flags) = match destination {
+        Some(final_path) => {
+            let (absent, attributes) = tokio::join!(ensure_absent(session, final_path), attributes);
+            absent?;
+            (attributes?, OpenFlags::READ | OpenFlags::WRITE)
+        }
+        None => (attributes.await?, OpenFlags::READ),
+    };
+    let size = partial_size(attributes)?;
     if size > total {
         return Err(
             io::Error::new(io::ErrorKind::InvalidData, "partial exceeds source length").into(),
@@ -295,7 +431,7 @@ async fn validated_partial(
             session.timed(session.client.fstat(&file)).await?.attrs,
             size,
         )?;
-        let offset = verify_boundary(session, source, &file, size, checkpoint).await?;
+        let offset = verify_boundary(session, source, &file, size, checkpoint, layout).await?;
         check_size(session.symlink_metadata(path).await?, size)?;
         if flags.contains(OpenFlags::WRITE) {
             source.seek(SeekFrom::Start(offset)).await?;
@@ -367,39 +503,48 @@ async fn verify_boundary(
     partial: &SftpHandle,
     size: u64,
     checkpoint: Option<u64>,
+    layout: UploadLayout,
 ) -> io::Result<u64> {
     // A persisted count may lag behind the live acknowledgement stream.
     // Compare everything after it as well as the preceding boundary.
     let acknowledged = checkpoint.unwrap_or(size);
     let mut position = acknowledged.saturating_sub(LEGACY_WINDOW);
-    // Old clients drained each 256 KiB group. New clients can leave a hole
-    // across that boundary, but only within the final in-flight window.
+    // Holes left by unacknowledged writes lie within the final in-flight
+    // window. Old clients also drained each 256 KiB group, so a hole in their
+    // partials can start at the last group boundary instead.
     let tail = size - acknowledged;
-    let legacy_start = tail.saturating_sub(1) / LEGACY_WINDOW * LEGACY_WINDOW;
-    let in_flight = session.window as u64 * WRITE_BLOCK as u64;
-    let sliding_start =
-        tail.saturating_sub(in_flight).div_ceil(WRITE_BLOCK as u64) * WRITE_BLOCK as u64;
-    let repair_from = acknowledged + legacy_start.min(sliding_start);
+    let block = layout.block() as u64;
+    let sliding_start = tail.saturating_sub(layout.in_flight()).div_ceil(block) * block;
+    let repair_start = if layout.grouped() {
+        let group_start = tail.saturating_sub(1) / LEGACY_WINDOW * LEGACY_WINDOW;
+        group_start.min(sliding_start)
+    } else {
+        sliding_start
+    };
+    let repair_from = acknowledged + repair_start;
     source.seek(SeekFrom::Start(position)).await?;
-    let capacity = (size - position).min(LEGACY_WINDOW) as usize;
+    // The prefix is compared in bounded chunks; the repair region, at most one
+    // in-flight window or legacy group, is compared as a single buffer.
+    let capacity = (repair_from - position)
+        .min(LEGACY_WINDOW)
+        .max(size - repair_from) as usize;
     let mut local = vec![0u8; capacity];
     let mut remote = vec![0u8; capacity];
     while position < size {
-        // Read the possibly incomplete group as one buffer aligned to the
+        // Read the possibly incomplete window as one buffer aligned to the
         // original WRITE requests, even if the saved checkpoint was unaligned.
-        let end = if position < repair_from {
-            repair_from
+        let count = if position < repair_from {
+            (repair_from - position).min(LEGACY_WINDOW)
         } else {
-            size
-        };
-        let count = (end - position).min(LEGACY_WINDOW) as usize;
+            size - position
+        } as usize;
         let local = &mut local[..count];
         let remote = &mut remote[..count];
         source.read_exact(local).await?;
         session.read_exact_at(partial, position, remote).await?;
         if local != remote {
             if position == repair_from
-                && let Some(offset) = interrupted_write_offset(local, remote)
+                && let Some(offset) = interrupted_write_offset(local, remote, layout.block())
             {
                 return Ok(position + offset as u64);
             }
@@ -413,15 +558,15 @@ async fn verify_boundary(
     Ok(size)
 }
 
-// Old checkpoints contain no negotiated packet sizes. Accept only complete
-// missing application writes followed by an applied write that extended EOF.
-fn interrupted_write_offset(local: &[u8], remote: &[u8]) -> Option<usize> {
+// Accept only complete missing layout writes followed by an applied write that
+// extended EOF. Records carry no negotiated packet sizes, so smaller gaps fail.
+fn interrupted_write_offset(local: &[u8], remote: &[u8], block: usize) -> Option<usize> {
     let mut resume = remote.len();
-    for (index, block) in remote.chunks(WRITE_BLOCK).enumerate() {
-        let start = index * WRITE_BLOCK;
-        let end = start + block.len();
-        if block != &local[start..end] {
-            if end == remote.len() || block.iter().any(|&byte| byte != 0) {
+    for (index, written) in remote.chunks(block).enumerate() {
+        let start = index * block;
+        let end = start + written.len();
+        if written != &local[start..end] {
+            if end == remote.len() || written.iter().any(|&byte| byte != 0) {
                 return None;
             }
             resume = resume.min(start);

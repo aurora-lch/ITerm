@@ -70,6 +70,7 @@ impl FilesBackend {
                 .verify_and_remove_partial(
                     &pending.local,
                     &remote_path_bytes(&partial)?,
+                    lease.record.partial_layout(),
                     pending.total,
                     Some(pending.completed),
                 )
@@ -153,19 +154,22 @@ impl FilesBackend {
             let upload = async {
                 let channel = self.open_upload_channel(directory).await?;
                 let mut partial = partial_path(directory, lease.record.partial)?;
-                if exists(&channel, &final_path).await? {
-                    if lease.fresh {
-                        lease.remove()?;
-                    } else if lease.record.owned && !exists(&channel, &partial).await? {
+                let already_exists = || {
+                    tr_args(
+                        "files-already-exists",
+                        &[("name", &display_remote_path(&name))],
+                    )
+                };
+                // A fresh job has no partial yet; the upload itself refuses an
+                // existing destination before reporting progress.
+                if !lease.fresh && exists(&channel, &final_path).await? {
+                    if lease.record.owned && !exists(&channel, &partial).await? {
                         return Err(tr_args(
                             "files-upload-commit-unknown",
                             &[("name", &display_remote_path(&name))],
                         ));
                     }
-                    return Err(tr_args(
-                        "files-already-exists",
-                        &[("name", &display_remote_path(&name))],
-                    ));
+                    return Err(already_exists());
                 }
                 // An interrupted exclusive OPEN may have created a remote file without
                 // acknowledging it. Never adopt or delete such a path. A new attempt
@@ -182,6 +186,8 @@ impl FilesBackend {
                 } else {
                     sftp::UploadStart::Create
                 };
+                let layout = lease.record.attempt_layout();
+                let mut reported = false;
                 let mut first = true;
                 let mut last_save = Instant::now();
                 let count = channel
@@ -189,8 +195,10 @@ impl FilesBackend {
                         &local,
                         remote_path_bytes(&partial)?,
                         remote_path_bytes(&final_path)?,
+                        layout,
                         resume,
                         |completed, total| {
+                            reported = true;
                             if (first || total == Some(completed))
                                 && SourceVersion::read(&local)? != lease.record.source
                             {
@@ -221,8 +229,18 @@ impl FilesBackend {
                             Ok(())
                         },
                     )
-                    .await
-                    .map_err(|e| operation_error("files-upload-failed", e))?;
+                    .await;
+                let count = match count {
+                    Err(sftp::TransferError::Io(error))
+                        if !reported && error.kind() == io::ErrorKind::AlreadyExists =>
+                    {
+                        if lease.fresh {
+                            lease.remove()?;
+                        }
+                        return Err(already_exists());
+                    }
+                    count => count.map_err(|e| operation_error("files-upload-failed", e))?,
+                };
                 lease.remove().map_err(|error| {
                     tr_args(
                         "files-upload-cleanup-failed",

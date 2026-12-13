@@ -39,7 +39,7 @@ mod upload_session;
 pub use upload_session::UploadSession;
 
 mod resumable;
-pub use resumable::UploadStart;
+pub use resumable::{UploadLayout, UploadStart};
 
 pub use russh_sftp::{
     client::{error::Error as SftpError, fs},
@@ -335,6 +335,10 @@ pub enum TransferError {
 }
 
 const BUFFER_SIZE: usize = 8 * 1024;
+/// Local reads for [`upload_file`]. The upstream client splits each buffer into
+/// WRITEs of its preferred 32 KiB, so a smaller buffer would shrink every WRITE
+/// and the data its fixed request window keeps in flight.
+const UPLOAD_BUFFER_SIZE: usize = 256 * 1024;
 
 async fn open_upload_source(path: &Path) -> io::Result<(tokio::fs::File, std::fs::Metadata)> {
     let mut options = OpenOptions::new();
@@ -377,7 +381,7 @@ pub async fn upload_file(
         let mut destination = session.open_with_flags(remote_path, flags).await?;
         let copied = async {
             let pipeline = session.pipeline();
-            let mut buffer = vec![0u8; BUFFER_SIZE];
+            let mut buffer = vec![0u8; UPLOAD_BUFFER_SIZE];
             let mut bytes = 0u64;
             loop {
                 let count = source.read(&mut buffer).await?;

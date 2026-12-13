@@ -183,6 +183,9 @@ impl TestServer {
                         let socket = stream.into_std().unwrap();
                         socket_copy.lock().unwrap().push(socket.try_clone().unwrap());
                         let stream = tokio::net::TcpStream::from_std(socket).unwrap();
+                        // As in the client: without this, Nagle's algorithm and delayed
+                        // ACKs add a fixed ~40 ms to request/reply exchanges on Linux.
+                        stream.set_nodelay(true).unwrap();
                         let config = config.clone();
                         let handler = handler.fork();
                         let ended = ended.clone();
@@ -871,7 +874,9 @@ impl russh_sftp::server::Handler for Protocol {
         }
         contents[offset..offset + data.len()].copy_from_slice(&data);
         if matches!(self.behavior, Behavior::LostFirstWriteReply) && offset == 0
-            || matches!(self.behavior, Behavior::LostWindowWriteReply) && offset == 8192
+            // The second WRITE of an 8 KiB or a 32 KiB upload layout.
+            || matches!(self.behavior, Behavior::LostWindowWriteReply)
+                && matches!(offset, 8192 | 32768)
         {
             // Reply to an unknown ID so this WRITE stays unacknowledged while later replies arrive.
             return Ok(success(0));

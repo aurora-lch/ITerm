@@ -399,16 +399,30 @@ connection for the lifetime of the operation. The caller owns task persistence,
 local file identity and reconnection.
 
 Progress advances as each consecutive WRITE receives a successful server reply.
-The client keeps up to 16 writes in flight after the first acknowledged block.
+`upload_resumable` takes an `UploadLayout`, which fixes the WRITE size and the
+number of writes in flight after the first acknowledged block.
+`UploadLayout::V2` (the current layout) sends 32 KiB writes, up to 32 at a time
+(1 MiB in flight). `UploadLayout::V1` sends 8 KiB writes, up to 16 at a time
+(128 KiB in flight). Persist the layout with the partial: recovery of a partial
+needs the layout that wrote it, and a partial written by an earlier version
+uses `V1`. A mismatched layout makes recovery fail verification instead of
+adopting a hole.
 If the server advertises `fsync@openssh.com`, the client syncs once after the
 last acknowledgement. Publication requires successful CLOSE and RENAME.
+To save round trips, the destination check goes out with the partial's first
+request, and FSYNC, CLOSE and the partial's size check go out together. SFTP
+servers process requests on one file in order, and RENAME is sent only after
+all three succeed. An existing destination fails with
+`io::ErrorKind::AlreadyExists` before the first progress report; a partial that
+the refused attempt created is removed again.
 Save the initial progress count of every attempt before returning from the
 callback. Save later acknowledged counts as desired and pass
 `UploadStart::FromCheckpoint(count)` on retry. Recovery checks up to 256 KiB
-before that count and all subsequent bytes. A whole zero-filled 8 KiB write
-followed by matching data in the final in-flight window or a legacy interrupted
-group can be replayed. The same check applies to explicit discard.
-Servers with WRITE payloads below 8 KiB
+before that count and all subsequent bytes. A whole zero-filled write block of
+the layout, followed by matching data in the final in-flight window or (for
+`V1`) a legacy interrupted group, can be replayed. The same check applies to
+explicit discard, which takes the same layout.
+Servers with WRITE payloads below the layout's block size
 receive one acknowledged fragment at a time, so disconnects leave a contiguous
 prefix. Recovery first truncates a verified sparse partial to the restart offset
 when the server requires smaller writes or a replayed write would cross the old
@@ -494,3 +508,18 @@ macOS; the existing desktop workflow also tests the entire workspace on macOS.
 Unix agent tests additionally start an isolated foreground OpenSSH `ssh-agent`
 on a temporary socket and kill it afterward; the normal OpenSSH client tools must
 be installed. They never modify the user's agent or global SSH_AUTH_SOCK.
+
+## Latency benchmark
+
+`benches/sftp_latency.rs` measures connection setup and SFTP transfers through
+a loopback proxy that delays traffic by a configurable round-trip time. It uses
+the in-memory test server, so it needs no external host or credentials.
+
+```sh
+cargo bench -p core --bench sftp_latency -- --rtt 0,10,50,100 --size-mib 8 --runs 3
+cargo bench -p core --bench sftp_latency -- --help
+```
+
+For each transfer it reports the effective rate for the whole file, the steady
+streaming rate, the bytes kept in flight (steady rate × RTT), and the fixed
+time of a 64 KiB file, which approximates the round trips every transfer pays.
