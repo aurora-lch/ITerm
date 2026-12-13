@@ -277,6 +277,14 @@ impl Transfers {
 }
 
 impl FilesWindow {
+    pub(crate) fn active_transfers(&self) -> usize {
+        self.transfers
+            .rows
+            .iter()
+            .filter(|task| task.active())
+            .count()
+    }
+
     pub(crate) fn upload_drop_target<E: InteractiveElement>(
         element: E,
         panel: WeakEntity<Self>,

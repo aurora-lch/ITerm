@@ -17,34 +17,34 @@ pub(super) struct TerminalPalette {
 }
 
 pub(super) static DARK: TerminalPalette = TerminalPalette {
-    foreground: 0xedf0fa,
-    background: 0x0c1424,
-    cursor: 0xaea2ff,
+    foreground: 0xdedeea,
+    background: 0x101116,
+    cursor: 0xbea6ff,
     selection_foreground: 0xffffff,
     selection_background: 0x443d78,
-    composition_background: 0x292944,
+    composition_background: 0x343151,
     dim_target: 0x000000,
     ansi: [
-        0x24273a, 0xed8796, 0x8fd49f, 0xe9c481, 0xa59aff, 0xd4a2f5, 0x8bd5ca, 0xcad3f5, 0x6e738d,
-        0xf5a9b8, 0xb8e6a7, 0xf5e0b5, 0xa6bff7, 0xd4b8fa, 0xa5e3d9, 0xffffff,
+        0x292a35, 0xfa8faa, 0x67deb5, 0xf9c880, 0x88b6ff, 0xb29aff, 0x75dce7, 0xdedeea, 0x9799b0,
+        0xffa6b8, 0x98ebca, 0xffdaa0, 0xaacaff, 0xe5a6fd, 0x99eaf2, 0xffffff,
     ],
 };
 
-static LIGHT: TerminalPalette = TerminalPalette {
-    foreground: 0x202139,
-    background: 0xfcfcff,
-    cursor: 0x5545cb,
+pub(super) static LIGHT: TerminalPalette = TerminalPalette {
+    foreground: 0x333749,
+    background: 0xfefeff,
+    cursor: 0x7053cc,
     selection_foreground: 0x231e43,
     selection_background: 0xd9d3fa,
-    composition_background: 0xeae7f5,
-    dim_target: 0xfcfcff,
+    composition_background: 0xe4e0fc,
+    dim_target: 0xfefeff,
     ansi: [
-        0x141821, 0xa52736, 0x246739, 0x775600, 0x473cbb, 0x773f8d, 0x17616c, 0xcdd4e0, 0x535b69,
-        0xc12742, 0x227441, 0x886000, 0x5849c8, 0x943e9a, 0x0a707a, 0xffffff,
+        0x181b29, 0xbb305a, 0x09735a, 0x9c590e, 0x225ab4, 0x6641c0, 0x0c7084, 0xdcdfea, 0x696f84,
+        0xc12742, 0x087758, 0x93530c, 0x1b62ba, 0x973887, 0x0a707a, 0xffffff,
     ],
 };
 
-static NORD: TerminalPalette = TerminalPalette {
+pub(super) static NORD: TerminalPalette = TerminalPalette {
     foreground: 0xd8dee9,
     background: 0x2e3440,
     cursor: 0xeceff4,
@@ -71,6 +71,10 @@ impl TerminalPalette {
             ThemeMode::Light => &LIGHT,
             ThemeMode::Dark => &DARK,
         }
+    }
+
+    pub(super) fn sample(&self, name: NamedColor) -> gpui_kit::Rgba {
+        gpui_kit::rgb(self.resolve(Color::Named(name), &Colors::default()))
     }
 
     pub(super) fn dim(&self, color: u32) -> u32 {

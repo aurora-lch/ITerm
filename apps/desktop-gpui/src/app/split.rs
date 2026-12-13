@@ -246,7 +246,7 @@ impl SplitLayout {
         true
     }
 
-    fn place(&mut self, tab: u64, pane: u64, edge: Placement, cx: &mut App) -> bool {
+    pub(super) fn place(&mut self, tab: u64, pane: u64, edge: Placement, cx: &mut App) -> bool {
         let Some(target) = self.root.find(&|tabs| tabs.id == pane) else {
             return false;
         };
@@ -309,6 +309,10 @@ impl SplitLayout {
             && cx.stop_active_drag(window)
     }
 
+    pub(super) fn is_split(&self) -> bool {
+        matches!(self.root, Pane::Split { .. })
+    }
+
     pub(super) fn render(
         &self,
         area: Area,
@@ -323,10 +327,21 @@ impl SplitLayout {
                 Area::Terminal => "terminal-layout",
                 Area::Files => "sftp-layout",
             })
-            .child(self.render_pane(area, &self.root, desktop, window, cx))
-            .when(matches!(self.root, Pane::Split { .. }), |workspace| {
-                workspace.child(divider::track(area, self.resize.as_ref(), cx))
+            .map(|workspace| {
+                let group = &desktop.groups[area as usize];
+                if group.maximized
+                    && self.is_split()
+                    && let Some(leaf) = self.root.find(&|tabs| tabs.id == group.active_pane)
+                {
+                    workspace.child(self.render_leaf(area, leaf, desktop, window, cx))
+                } else {
+                    workspace.child(self.render_pane(area, &self.root, desktop, window, cx))
+                }
             })
+            .when(
+                self.is_split() && !desktop.groups[area as usize].maximized,
+                |workspace| workspace.child(divider::track(area, self.resize.as_ref(), cx)),
+            )
             .into_any_element()
     }
 
@@ -339,47 +354,7 @@ impl SplitLayout {
         cx: &mut Context<Desktop>,
     ) -> AnyElement {
         match pane {
-            Pane::Tabs(leaf) => {
-                let group = &desktop.groups[area as usize];
-                let sessions = leaf
-                    .tabs
-                    .iter()
-                    .filter_map(|id| group.tabs.iter().find(|tab| tab.id == *id));
-                let content = leaf
-                    .active
-                    .and_then(|id| group.tabs.iter().find(|tab| tab.id == id))
-                    .map(|tab| self.session(area, tab, leaf, group.active_pane, cx));
-                let pane = leaf.id;
-                let owner = cx.weak_entity();
-                let key = match area {
-                    Area::Terminal => "terminal-pane-focus",
-                    Area::Files => "sftp-pane-focus",
-                };
-                let scope = window.use_keyed_state((key, pane as usize), cx, |window, cx| {
-                    let focus = cx.focus_handle();
-                    let subscription = window.on_focus_in(&focus, cx, move |window, cx| {
-                        let _ = owner.update(cx, |desktop, cx| {
-                            if desktop.area == Some(area)
-                                && desktop.groups[area as usize].split.has_pane(pane)
-                            {
-                                desktop.remember_pane(area, pane, window, cx);
-                            }
-                        });
-                    });
-                    (focus, subscription)
-                });
-                div()
-                    .id(("session-leaf", leaf.id as usize))
-                    .track_focus(&scope.read(cx).0)
-                    .test_support()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(desktop.render_tab_group(area, leaf.id, sessions, content, cx))
-                    .into_any_element()
-            }
+            Pane::Tabs(leaf) => self.render_leaf(area, leaf, desktop, window, cx),
             Pane::Split {
                 axis,
                 sizes,
@@ -408,6 +383,55 @@ impl SplitLayout {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_leaf(
+        &self,
+        area: Area,
+        leaf: &PaneTabs,
+        desktop: &Desktop,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> AnyElement {
+        let group = &desktop.groups[area as usize];
+        let sessions = leaf
+            .tabs
+            .iter()
+            .filter_map(|id| group.tabs.iter().find(|tab| tab.id == *id));
+        let content = leaf
+            .active
+            .and_then(|id| group.tabs.iter().find(|tab| tab.id == id))
+            .map(|tab| self.session(area, tab, leaf, group.active_pane, cx));
+        let pane = leaf.id;
+        let owner = cx.weak_entity();
+        let key = match area {
+            Area::Terminal => "terminal-pane-focus",
+            Area::Files => "sftp-pane-focus",
+        };
+        let scope = window.use_keyed_state((key, pane as usize), cx, |window, cx| {
+            let focus = cx.focus_handle();
+            let subscription = window.on_focus_in(&focus, cx, move |window, cx| {
+                let _ = owner.update(cx, |desktop, cx| {
+                    if desktop.area == Some(area)
+                        && desktop.groups[area as usize].split.has_pane(pane)
+                    {
+                        desktop.remember_pane(area, pane, window, cx);
+                    }
+                });
+            });
+            (focus, subscription)
+        });
+        div()
+            .id(("session-leaf", leaf.id as usize))
+            .track_focus(&scope.read(cx).0)
+            .test_support()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .child(desktop.render_tab_group(area, leaf.id, sessions, content, cx))
+            .into_any_element()
     }
 
     fn session(
@@ -446,10 +470,7 @@ impl SplitLayout {
                         Placement::Bottom => style.border_b(bounds.size.height / 2.),
                     }
                 });
-        let pane = match area {
-            Area::Terminal => crate::ui::content_surface(cx).p_2(),
-            Area::Files => div(),
-        };
+        let pane = div();
         pane.id(("session-pane", id as usize))
             .test_support()
             .relative()
@@ -463,9 +484,9 @@ impl SplitLayout {
                 } else {
                     cx.theme().border
                 };
-                pane.border_1().border_color(color)
+                pane.border_t_1().border_color(color)
             })
-            .child(tab.view.element())
+            .child(tab.view.element(cx))
             .on_prepaint(move |size, _, _| measured.set(size))
             .child(indicator)
             .on_drop(

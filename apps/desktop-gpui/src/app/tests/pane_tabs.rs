@@ -47,6 +47,41 @@ fn assert_pane(
 }
 
 #[gpui_kit::test]
+fn split_expand_and_restore_keep_both_shells_and_the_divider(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    cx.simulate_window_resize(app.window, size(px(1160.), px(752.)));
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let first = app.add(Area::Terminal, "Editor", &server, cx);
+    let second = app.add(Area::Terminal, "Logs", &server, cx);
+    app.click_when_visible("split-right", cx);
+    cx.run_until_parked();
+    let right = cx.update(|cx| app.desktop.read(cx).groups[Area::Terminal as usize].active_pane);
+    let left_bounds = app.terminal_pane_bounds(first, cx);
+    let right_bounds = app.terminal_pane_bounds(second, cx);
+    assert!(left_bounds.right() <= right_bounds.left());
+    for expanded in [true, false] {
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.within(leaf(right)).click("pane-expand", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        app.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.try_find(pane_id(first)).is_none(), expanded);
+                assert!(window.find(pane_id(second)).visible());
+                assert!(window.within(leaf(right)).find("terminal-status").visible());
+            })
+            .unwrap();
+    }
+    assert_eq!(left_bounds, app.terminal_pane_bounds(first, cx));
+    assert_eq!(right_bounds, app.terminal_pane_bounds(second, cx));
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
 fn dragging_tabs_between_pane_bars_preserves_shells_and_collapses_the_empty_pane(
     cx: &mut TestAppContext,
 ) {

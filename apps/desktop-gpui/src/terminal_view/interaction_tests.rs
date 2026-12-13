@@ -119,10 +119,10 @@ fn terminal_tracks_theme_for_existing_cells_and_color_replies(cx: &mut TestAppCo
         .unwrap()
     });
     for (label, background, red, reply) in [
-        ("Dark", 0x0c1424, 0xed8796, "0c0c/1414/2424"),
+        ("Dark", 0x101116, 0xfa8faa, "1010/1111/1616"),
         ("Nord", 0x2e3440, 0xbf616a, "2e2e/3434/4040"),
-        ("Dark", 0x0c1424, 0xed8796, "0c0c/1414/2424"),
-        ("Light", 0xfcfcff, 0xa52736, "fcfc/fcfc/ffff"),
+        ("Dark", 0x101116, 0xfa8faa, "1010/1111/1616"),
+        ("Light", 0xfefeff, 0xbb305a, "fefe/fefe/ffff"),
     ] {
         settings
             .update(cx, |_, window, cx| {
@@ -287,15 +287,7 @@ fn context_menu_disables_copy_when_only_trailing_empty_cells_are_selected(cx: &m
 fn terminal_context_menu_fades_in_with_copy_and_paste_icons(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
     let (handle, view) = open_terminal(&runtime, None, OUTPUT, cx);
-    let icons = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
-    cx.update(|cx| {
-        cx.set_reduce_motion(false);
-        let icons = icons.clone();
-        gpui_kit::component::set_icon_resolver(cx, move |path, _| {
-            icons.borrow_mut().insert(path.to_owned());
-            None
-        });
-    });
+    cx.update(|cx| cx.set_reduce_motion(false));
     handle
         .update(cx, |_, window, cx| {
             right_click(cell_position(view.read(cx), 4.5, 3), window, cx);
@@ -326,9 +318,13 @@ fn terminal_context_menu_fades_in_with_copy_and_paste_icons(cx: &mut TestAppCont
     assert!(start < midway && midway < 1.);
     cx.executor().advance_clock(duration);
     assert_eq!(opacity(cx), 1.);
-    let icons = icons.borrow();
-    assert!(icons.contains("icons/copy.svg"));
-    assert!(icons.contains("icons/clipboard-paste.svg"));
+    handle
+        .update(cx, |_, window, _| {
+            let menu = window.within("popup-menu");
+            assert!(menu.find(Glyph::Copy.asset_name()).visible());
+            assert!(menu.find(Glyph::ClipboardPaste.asset_name()).visible());
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]

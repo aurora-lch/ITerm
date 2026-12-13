@@ -18,7 +18,6 @@ use gpui_kit::{
     MouseButton, PathPromptOptions, Pixels, PromptButton, PromptLevel, ScrollStrategy,
     SharedString, Size, StyledText, Subscription, Task, TestSupportExt, UniformListScrollHandle,
     Window,
-    assets::IconName,
     base::motion::{Interpolate, Transition, TransitionState},
     component::{
         ActiveTheme, Icon, Sizable,
@@ -41,6 +40,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::{
     files_backend::{FilesBackend, RemoteEntry},
     i18n::{tr, tr_args, tr_count},
+    icons::Glyph,
     scroll_area::with_vertical_scrollbar,
     ui::ContextPopup,
 };
@@ -65,6 +65,7 @@ pub enum InitialDirectory {
 }
 
 pub struct FilesWindow {
+    endpoint: String,
     backend: FilesBackend,
     directory: Option<String>,
     path_input: Entity<InputState>,
@@ -147,6 +148,7 @@ impl FilesWindow {
             ),
         });
         Self {
+            endpoint: backend.host.clone(),
             backend,
             directory: None,
             path_input,
@@ -164,6 +166,15 @@ impl FilesWindow {
             status: String::new(),
             _disconnect: disconnect,
         }
+    }
+
+    pub(crate) fn with_endpoint(mut self, endpoint: String) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub(crate) fn connected(&self) -> bool {
@@ -700,6 +711,7 @@ impl FilesWindow {
         let icon_button = |id: &'static str, icon, enabled| {
             let label = tr(id);
             crate::ui::button(id, enabled)
+                .ghost()
                 .icon(icon)
                 .accessibility_label(label.clone())
                 .tooltip(label)
@@ -711,8 +723,13 @@ impl FilesWindow {
             .gap_2()
             .when(!narrow, |row| row.flex_1())
             .child(
-                icon_button("files-up", IconName::ArrowUp, ready && has_parent)
+                icon_button("files-up", Glyph::ArrowUp, ready && has_parent)
                     .on_click(cx.listener(|this, _, window, cx| this.open_row(None, window, cx))),
+            )
+            .child(
+                icon_button("files-refresh", Glyph::RefreshCw, ready).on_click(cx.listener(
+                    |this, _, window, cx| this.command(file_actions::Command::Refresh, window, cx),
+                )),
             )
             .child(
                 div().flex_1().min_w_0().child(
@@ -720,8 +737,12 @@ impl FilesWindow {
                         .id("files-path")
                         .aria_label(tr("files-path"))
                         .font_family(cx.theme().mono_font_family.clone())
-                        .bg(cx.theme().background.opacity(0.84))
-                        .shadow_sm()
+                        .prefix(
+                            Icon::new(Glyph::Folder)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .bg(cx.theme().muted)
                         .disabled(!ready),
                 ),
             );
@@ -731,34 +752,59 @@ impl FilesWindow {
             .gap_2()
             .flex_shrink_0()
             .child(
-                icon_button("files-refresh", IconName::RefreshCw, ready).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.list(
-                            this.directory.clone().unwrap_or_else(|| ".".into()),
-                            None,
-                            window,
-                            cx,
-                        );
-                    },
-                )),
+                icon_button(
+                    "files-action-create",
+                    Glyph::FolderPlus,
+                    self.command_enabled(file_actions::Command::Create, cx),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.command(file_actions::Command::Create, window, cx)
+                })),
             )
             .child(
                 icon_button(
                     "files-download",
-                    IconName::Download,
+                    Glyph::Download,
                     ready && self.selected_file().is_some(),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             )
             .child(
-                icon_button("files-upload", IconName::Upload, self.can_choose_upload())
-                    .primary()
+                icon_button("files-upload", Glyph::Upload, self.can_choose_upload())
+                    .bg(cx.theme().accent)
+                    .text_color(cx.theme().accent_foreground)
                     .when(show_upload_label, |button| {
                         button.label(tr("files-picker-upload"))
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             );
 
+        let footer = crate::ui::status_bar(cx)
+            .id("files-session-status")
+            .test_support()
+            .child(crate::ui::endpoint_status(
+                "SFTP",
+                &self.endpoint,
+                self.connected(),
+                cx,
+            ))
+            .when(width_in_rems >= 21., |bar| {
+                bar.child(tr_count("files-count", self.entries.len() as u64, &[]))
+            })
+            .when(width_in_rems >= 31., |bar| {
+                bar.when_some(
+                    self.selected_file().and_then(|file| file.size),
+                    |bar, bytes| {
+                        bar.child(
+                            div()
+                                .pl_3()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .child(tr_args("files-selection", &[("size", &file_size(bytes))])),
+                        )
+                    },
+                )
+            });
         let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;
         let first_entry = usize::from(has_parent);
         let row_count = first_entry + self.entries.len();
@@ -787,7 +833,10 @@ impl FilesWindow {
                             .pr(column_right_padding)
                             .flex()
                             .items_center()
-                            .when(selected, |row| row.aria_active_descendant())
+                            .when(selected, |row| {
+                                row.aria_active_descendant()
+                                    .text_color(cx.theme().accent_foreground)
+                            })
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, _, cx| this.select_row(row_index, cx)),
@@ -805,7 +854,7 @@ impl FilesWindow {
                                 .aria_label(tr("files-parent-directory"))
                                 .gap_2()
                                 .child(
-                                    Icon::new(IconName::ArrowUp)
+                                    Icon::new(Glyph::ArrowUp)
                                         .small()
                                         .text_color(cx.theme().foreground),
                                 )
@@ -814,19 +863,32 @@ impl FilesWindow {
                         };
                         let entry = &this.entries[index];
                         let (icon, kind, tint) = if entry.kind.is_dir() {
-                            (IconName::Folder, "files-kind-folder", cx.theme().primary)
+                            (Glyph::Folder, "files-kind-folder", cx.theme().primary)
                         } else if entry.kind.is_file() {
-                            (
-                                IconName::File,
-                                "files-kind-file",
-                                cx.theme().muted_foreground,
-                            )
+                            let (glyph, color) = match entry
+                                .name
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "zip" | "gz" | "bz2" | "xz" | "tar" | "7z" | "tgz" | "zst" => {
+                                    (Glyph::Archive, cx.theme().warning)
+                                }
+                                "md" | "log" | "txt" | "rst" => (Glyph::Text, cx.theme().info),
+                                "rs" | "js" | "ts" | "go" | "py" | "swift" | "html" | "css"
+                                | "json" | "yaml" | "yml" => (Glyph::Code, cx.theme().primary),
+                                "sh" | "bash" | "ps1" => (Glyph::Terminal, cx.theme().success),
+                                "toml" | "ini" | "conf" => (Glyph::Settings, cx.theme().warning),
+                                "lock" | "pem" | "key" => {
+                                    (Glyph::Lock, cx.theme().muted_foreground)
+                                }
+                                _ => (Glyph::File, cx.theme().muted_foreground),
+                            };
+                            (glyph, "files-kind-file", color)
                         } else {
-                            (
-                                IconName::Info,
-                                "files-kind-other",
-                                cx.theme().muted_foreground,
-                            )
+                            (Glyph::Info, "files-kind-other", cx.theme().muted_foreground)
                         };
                         let name = div()
                             .flex()
@@ -903,7 +965,7 @@ impl FilesWindow {
                                     .media(
                                         EmptyMedia::new()
                                             .with_variant(EmptyMediaVariant::Icon)
-                                            .child(IconName::FolderOpen),
+                                            .child(Icon::new(Glyph::Folder)),
                                     )
                                     .title(EmptyTitle::new().child(
                                         Label::new(tr("files-empty")).id("files-empty-row"),
@@ -917,13 +979,13 @@ impl FilesWindow {
             .flex()
             .flex_col()
             .flex_1()
-            .py_1()
             .child(
                 div()
                     .id("files-header")
+                    .bg(cx.theme().list_head)
                     .pl_5()
                     .pr(column_right_padding)
-                    .py_1p5()
+                    .py_2()
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(cx.theme().muted_foreground)
@@ -945,32 +1007,18 @@ impl FilesWindow {
             .map(|panel| Self::upload_drop_target(panel, cx.weak_entity()))
             .flex()
             .flex_col()
-            .pt_2()
-            .gap_2()
+            .bg(cx.theme().background)
             .font_family(cx.theme().font_family.clone())
             .text_sm()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
                     .gap_2()
-                    .px_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().flex_1().min_w_0().truncate().child(tr_args(
-                        "files-panel-title",
-                        &[("host", &self.backend.host)],
-                    )))
-                    .when(listing && !self.entries.is_empty(), |header| {
-                        header.child(directory_progress(cx))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .px_1()
+                    .px_3()
+                    .py_3()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .map(|row| {
                         if narrow {
                             row.flex_col()
@@ -979,9 +1027,13 @@ impl FilesWindow {
                         }
                     })
                     .child(navigation)
-                    .child(toolbar),
+                    .child(toolbar)
+                    .when(listing && !self.entries.is_empty(), |bar| {
+                        bar.child(directory_progress(cx))
+                    }),
             )
             .child(table)
+            .child(footer)
             .children(ContextPopup::overlay(&mut self.file_menu, window, cx))
             .when(!self.status.is_empty(), |view| {
                 view.child(

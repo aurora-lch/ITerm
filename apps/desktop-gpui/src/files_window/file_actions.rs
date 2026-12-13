@@ -35,16 +35,16 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) fn presentation(self) -> (&'static str, IconName) {
+    pub(super) fn presentation(self) -> (&'static str, Glyph) {
         match self {
-            Self::Download => ("files-download", IconName::Download),
-            Self::Refresh => ("files-refresh", IconName::RefreshCw),
-            Self::Create => ("files-action-create", IconName::FolderPlus),
-            Self::Rename => ("files-action-rename", IconName::Pencil),
-            Self::Delete => ("files-action-delete", IconName::Trash),
-            Self::Copy => ("files-action-copy", IconName::Copy),
-            Self::Cut => ("files-action-cut", IconName::Scissors),
-            Self::Paste | Self::MoveHere => ("files-action-paste", IconName::ClipboardPaste),
+            Self::Download => ("files-download", Glyph::Download),
+            Self::Refresh => ("files-refresh", Glyph::RefreshCw),
+            Self::Create => ("files-action-create", Glyph::FolderPlus),
+            Self::Rename => ("files-action-rename", Glyph::Pencil),
+            Self::Delete => ("files-action-delete", Glyph::Trash),
+            Self::Copy => ("files-action-copy", Glyph::Copy),
+            Self::Cut => ("files-action-cut", Glyph::Scissors),
+            Self::Paste | Self::MoveHere => ("files-action-paste", Glyph::ClipboardPaste),
         }
     }
 }

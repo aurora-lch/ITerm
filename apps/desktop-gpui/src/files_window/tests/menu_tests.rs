@@ -284,44 +284,32 @@ fn arrows_reveal_selected_rows_beyond_the_viewport_and_stop_at_the_edges(cx: &mu
 
 #[gpui_kit::test]
 fn opening_the_menu_draws_each_file_action_icon(cx: &mut TestAppContext) {
-    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
-
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let (_server, _session, handle, _view) = open(Behavior::Nested, &runtime, cx);
-    let paths = Rc::new(RefCell::new(BTreeMap::<String, usize>::new()));
-    cx.update(|cx| {
-        let paths = paths.clone();
-        gpui_kit::component::set_icon_resolver(cx, move |path, _| {
-            *paths.borrow_mut().entry(path.to_owned()).or_default() += 1;
-            None
-        });
-    });
-    let icons_in_frame = |cx: &mut TestAppContext| {
-        paths.borrow_mut().clear();
-        handle
-            .update(cx, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        paths.take()
-    };
-    let closed = icons_in_frame(cx);
     right_click(handle, row(handle, "File hello.bin", cx), cx);
-    let open = icons_in_frame(cx);
-    for icon in [
-        IconName::Download,
-        IconName::RefreshCw,
-        IconName::FolderPlus,
-        IconName::Copy,
-        IconName::Scissors,
-        IconName::ClipboardPaste,
-        IconName::Pencil,
-        IconName::Trash,
-    ] {
-        let path = icon.path();
-        assert!(
-            open.get(path.as_ref()) > closed.get(path.as_ref()),
-            "menu icon: {path}"
-        );
-    }
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            // Embedded SVG data bypasses GPUI's path resolver. Check the rendered slots.
+            for glyph in [
+                Glyph::Download,
+                Glyph::RefreshCw,
+                Glyph::FolderPlus,
+                Glyph::Copy,
+                Glyph::Scissors,
+                Glyph::ClipboardPaste,
+                Glyph::Pencil,
+                Glyph::Trash,
+            ] {
+                assert!(
+                    menu.find(glyph.asset_name()).visible(),
+                    "{}",
+                    glyph.asset_name()
+                );
+            }
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]
@@ -490,6 +478,10 @@ fn folder_name_dialogs_and_delete_confirmation_apply_to_the_right_clicked_folder
     assert!(!root.join("reports").exists());
 
     fs::write(root.join("reports 2026/inside.txt"), b"report").unwrap();
+    // The external write can change the directory mtime. Delete checks that the
+    // selected entry still matches the last listing before touching its contents.
+    click(handle, "files-refresh", cx);
+    wait_for_directory("/", &view, &runtime, cx);
     for answer in ["Cancel", "Delete"] {
         right_click(handle, row(handle, "Folder reports 2026", cx), cx);
         click_item(handle, "Delete…", cx);

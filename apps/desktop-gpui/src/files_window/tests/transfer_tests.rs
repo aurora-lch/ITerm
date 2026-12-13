@@ -150,6 +150,15 @@ fn pausing_the_second_upload_admits_the_next_file_and_resumes_the_selected_row(
         assert!(files.contains_key("/first") && files.contains_key("/third"));
         assert!(!files.contains_key("/second"));
     }
+    click(handle, "files-task-paused", cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("files-task", 0usize)).is_none());
+            assert!(window.try_find(("files-task", 2usize)).is_none());
+            assert!(window.find(("files-task", 1usize)).visible());
+        })
+        .unwrap();
     click(handle, ("files-task-resume", 1usize), cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert_eq!(
@@ -868,7 +877,9 @@ fn completed_upload_and_download_records_can_be_removed_offline_without_deleting
             assert!(window.try_find(("files-task", 1usize)).is_none());
         })
         .unwrap();
-    click(handle, ("files-task-remove", 0usize), cx);
+    click(handle, "files-task-completed", cx);
+    click(handle, "clear-completed", cx);
+    click(handle, "transfers-all", cx);
     handle
         .update(cx, |_, window, cx| {
             window.render_frame(cx);

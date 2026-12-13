@@ -1,7 +1,6 @@
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role, Subscription,
     Task, TestSupportExt, Window,
-    assets::IconName,
     component::{
         ActiveTheme, Icon, IndexPath, Sizable, StyledExt,
         button::ButtonVariants,
@@ -15,16 +14,17 @@ use gpui_kit::{
 };
 
 use crate::{
-    app::NewConnection,
+    app::{EditConnection, NewConnection, NewLocalTerminal},
     connection::{ConnectRequest, known_hosts},
     connection_dialog::{DialogEvent, host_key_actions, host_key_details},
     i18n::tr,
+    icons::Glyph,
     saved_connections::{ConnectionStore, SavedConnection},
     session::HostKeyConfirmation,
 };
 
-const CARD_HEIGHT_REM: f32 = 4.25;
-const CARD_GAP_REM: f32 = 0.5;
+const CARD_HEIGHT_REM: f32 = 4.;
+const CARD_GAP_REM: f32 = 0.125;
 
 #[derive(Default)]
 struct Profiles {
@@ -112,6 +112,8 @@ impl ListDelegate for Profiles {
     ) -> Option<ListItem> {
         let theme = cx.theme();
         let profile = self.profile(ix.row)?;
+        let id = profile.id;
+        let uses_key = profile.private_key.is_some();
         let address = profile.address();
         let name = profile.name.trim();
         let named = !name.is_empty() && name != address;
@@ -127,7 +129,10 @@ impl ListDelegate for Profiles {
                 div()
                     .truncate()
                     .when(named, |address| {
-                        address.text_sm().text_color(theme.muted_foreground)
+                        address
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
                     })
                     .child(address),
             );
@@ -137,16 +142,14 @@ impl ListDelegate for Profiles {
                 .cursor_pointer()
                 .h(rems(CARD_HEIGHT_REM))
                 .my(rems(CARD_GAP_REM / 2.))
-                .px_4()
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.group_box)
+                .px_3()
+                .text_sm()
+                .rounded(theme.radius)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .gap_2()
                         .child(
                             div()
                                 .size_9()
@@ -156,11 +159,40 @@ impl ListDelegate for Profiles {
                                 .justify_center()
                                 .rounded(theme.radius)
                                 .bg(theme.muted)
-                                .child(Icon::new(IconName::Server).small()),
+                                .child(Icon::new(Glyph::for_profile(name)).small()),
                         )
                         .child(details)
                         .child(
-                            Icon::new(IconName::ChevronRight)
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    Icon::new(if uses_key { Glyph::Key } else { Glyph::Lock })
+                                        .xsmall(),
+                                )
+                                .child(tr(if uses_key {
+                                    "connection-key-label"
+                                } else {
+                                    "connection-password"
+                                })),
+                        )
+                        .child(
+                            crate::ui::button(format!("edit-{id}"), true)
+                                .ghost()
+                                .small()
+                                .icon(Glyph::Pencil)
+                                .accessibility_label(tr("connection-edit"))
+                                .tooltip(tr("connection-edit"))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.dispatch_action(Box::new(EditConnection(id)), cx);
+                                }),
+                        )
+                        .child(
+                            Icon::new(Glyph::ChevronRight)
                                 .xsmall()
                                 .text_color(theme.muted_foreground),
                         ),
@@ -170,6 +202,8 @@ impl ListDelegate for Profiles {
 }
 
 pub(crate) struct ConnectionPicker {
+    allow_local: bool,
+    queued_profile: Option<uuid::Uuid>,
     list: Entity<ListState<Profiles>>,
     secret: Entity<InputState>,
     store: Result<ConnectionStore, String>,
@@ -178,6 +212,7 @@ pub(crate) struct ConnectionPicker {
     preparing: Option<Task<()>>,
     storage_error: Option<String>,
     cancellable: bool,
+    pub(crate) reject_focus: FocusHandle,
     focus: FocusHandle,
     create_focus: FocusHandle,
     pub request: Option<ConnectRequest>,
@@ -211,6 +246,8 @@ impl ConnectionPicker {
             }
         });
         let mut picker = Self {
+            allow_local: false,
+            queued_profile: None,
             list,
             secret,
             store,
@@ -219,6 +256,7 @@ impl ConnectionPicker {
             preparing: None,
             storage_error: None,
             cancellable,
+            reject_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
             create_focus: cx.focus_handle(),
             request: None,
@@ -229,6 +267,43 @@ impl ConnectionPicker {
         };
         picker.refresh(window, cx);
         picker
+    }
+
+    pub(crate) fn with_local_terminal(mut self, allow: bool) -> Self {
+        self.allow_local = allow;
+        self
+    }
+
+    pub(crate) fn profiles<'a>(&self, cx: &'a App) -> Option<&'a [SavedConnection]> {
+        self.loading
+            .is_none()
+            .then(|| self.list.read(cx).delegate().saved.as_slice())
+    }
+
+    pub(crate) fn choose_id(
+        &mut self,
+        id: uuid::Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.is_some() {
+            return;
+        }
+        if self.loading.is_some() {
+            self.queued_profile = Some(id);
+        } else if let Some(profile) = self
+            .list
+            .read(cx)
+            .delegate()
+            .saved
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+        {
+            self.choose(profile, window, cx);
+        } else if self.storage_error.is_none() {
+            self.error = Some(tr("connection-profile-changed"));
+        }
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,6 +339,9 @@ impl ConnectionPicker {
                     list.set_selected_index(None, window, cx);
                     cx.notify();
                 });
+                if let Some(id) = this.queued_profile.take() {
+                    this.choose_id(id, window, cx);
+                }
                 if this.focus.is_focused(window) {
                     this.focus(window, cx);
                 }
@@ -284,6 +362,10 @@ impl ConnectionPicker {
         }
     }
 
+    pub(crate) fn profile_id(&self) -> Option<uuid::Uuid> {
+        self.selected.as_ref().map(|profile| profile.id)
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selected.is_some()
     }
@@ -296,6 +378,7 @@ impl ConnectionPicker {
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queued_profile = None;
         self.preparing = None;
         self.request = None;
         self.host_key = None;
@@ -341,7 +424,9 @@ impl ConnectionPicker {
                 });
             }));
         }
-        self.focus(window, cx);
+        if self.focus.contains_focused(window, cx) {
+            self.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -382,7 +467,9 @@ impl ConnectionPicker {
 
 impl Focusable for ConnectionPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.busy || self.preparing.is_some() || self.loading.is_some() {
+        if self.host_key.is_some() {
+            self.reject_focus.clone()
+        } else if self.busy || self.preparing.is_some() || self.loading.is_some() {
             self.focus.clone()
         } else if self.selected.is_some() {
             self.secret.focus_handle(cx)
@@ -409,20 +496,36 @@ impl Render for ConnectionPicker {
             .flex_col()
             .p_4()
             .gap_3()
-            .when(can_cancel, |view| {
-                view.capture_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        cx.emit(DialogEvent::Cancel);
-                    }
-                }))
-            });
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                if this.selected.is_none() && !this.list.read(cx).delegate().query.is_empty() {
+                    cx.stop_propagation();
+                    this.list
+                        .update(cx, |list, cx| list.set_query("", window, cx));
+                } else if can_cancel {
+                    cx.stop_propagation();
+                    cx.emit(DialogEvent::Cancel);
+                }
+            }));
         if let Some(prompt) = &self.host_key {
             return view
-                .child(host_key_details(prompt, cx))
-                .child(host_key_actions(&cx.entity(), |picker| {
-                    picker.host_key.take()
-                }));
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .max_w(rems(34.))
+                        .overflow_y_scrollbar()
+                        .child(host_key_details(prompt, cx)),
+                )
+                .child(div().w_full().max_w(rems(34.)).child(host_key_actions(
+                    &cx.entity(),
+                    &self.reject_focus,
+                    |picker| picker.host_key.take(),
+                )));
         }
         let status = if self.busy {
             Some(tr("connection-connecting"))
@@ -465,8 +568,17 @@ impl Render for ConnectionPicker {
         }
         if !pending && self.loading.is_none() {
             let has_profiles = !self.list.read(cx).delegate().saved.is_empty();
+            let local = self.allow_local.then(|| {
+                crate::ui::button("picker-local", true)
+                    .ghost()
+                    .icon(Glyph::Desktop)
+                    .label(tr("local-terminal-new"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.dispatch_action(&NewLocalTerminal, window, cx)
+                    }))
+            });
             let create = crate::ui::button("create-connection", true)
-                .icon(IconName::Plus)
+                .icon(Glyph::Plus)
                 .label(tr("connection-new"))
                 .track_focus(&self.create_focus)
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -483,11 +595,11 @@ impl Render for ConnectionPicker {
                     .child(if has_profiles {
                         div()
                             .w_full()
-                            .max_w(rems(28.))
+                            .max_w(rems(45.))
                             .h_full()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 div()
                                     .flex()
@@ -495,14 +607,75 @@ impl Render for ConnectionPicker {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .child(div().font_semibold().child(tr("picker-title")))
-                                    .child(create),
+                                    .child(
+                                        div().text_xl().font_semibold().child(tr("picker-title")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(local)
+                                            .child(create),
+                                    ),
                             )
                             .child(div().flex_1().min_h_0().child(
                                 List::new(&self.list).search_placeholder(tr("picker-search")),
                             ))
+                            .when(!can_cancel, |body| {
+                                body.child(
+                                    div()
+                                        .border_t_1()
+                                        .border_color(cx.theme().border)
+                                        .pt_3()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_3()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .children(
+                                            [("↑ ↓", "picker-select"), ("↵", "picker-open")].map(
+                                                |(key, action)| {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .border_1()
+                                                                .border_color(cx.theme().border)
+                                                                .px_2()
+                                                                .rounded_sm()
+                                                                .child(key),
+                                                        )
+                                                        .child(tr(action))
+                                                },
+                                            ),
+                                        ),
+                                )
+                            })
                     } else {
-                        div().child(create.primary())
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .h_12()
+                                    .flex()
+                                    .items_end()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .child(tr(if self.allow_local {
+                                        "dialog-connect-title"
+                                    } else {
+                                        "sidebar-files"
+                                    })),
+                            )
+                            .child(create.primary())
+                            .child(div().h_12().children(local))
                     }),
             );
         }
