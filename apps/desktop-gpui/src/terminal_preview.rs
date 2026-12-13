@@ -433,8 +433,8 @@ mod tests {
                 (15..16, "!"),
             ]
         );
-        assert_eq!(row.text[1].foreground, 0xed8796);
-        assert_eq!(row.backgrounds, [(6..10, 0xa59aff), (16..17, DARK.cursor)]);
+        assert_eq!(row.text[1].foreground, 0xfa8faa);
+        assert_eq!(row.backgrounds, [(6..10, 0x88b6ff), (16..17, DARK.cursor)]);
         assert!(rows[1].text.is_empty());
     }
 
@@ -476,7 +476,7 @@ mod tests {
         .unwrap();
         terminal.feed(b"\x1b]4;1;rgb:12/34/56\x07\x1b[31;44;7mA\x1b[8mB");
         let rows = project_cells(&terminal);
-        assert_eq!(rows[0][0].foreground, 0xa59aff);
+        assert_eq!(rows[0][0].foreground, 0x88b6ff);
         assert_eq!(rows[0][0].background, 0x123456);
         assert_eq!(rows[0][1].text(), "");
     }

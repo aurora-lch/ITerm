@@ -784,7 +784,7 @@ pub(crate) mod tests {
             session.send(Command::Write(b"query\r".to_vec())).unwrap();
             assert_eq!(observed.recv().await.unwrap(), b"query\r");
             // SSH may group consecutive input writes. Assert the ordered stream.
-            let expected = b"\x1b[2;1R\x1b[8;24;80t\x1b[4;480;640t\x1b]10;rgb:eded/f0f0/fafa\x07";
+            let expected = b"\x1b[2;1R\x1b[8;24;80t\x1b[4;480;640t\x1b]10;rgb:dede/dede/eaea\x07";
             let mut replies = Vec::new();
             while replies.len() < expected.len() {
                 let chunk = timeout(Duration::from_secs(2), observed.recv())

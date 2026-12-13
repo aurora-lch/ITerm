@@ -8,17 +8,18 @@ use std::{
 };
 
 use gpui_kit::{
-    App, Context, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, Role,
+    App, Context, Div, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, Role,
     Subscription, TestSupportExt, Window,
     component::{
-        ActiveTheme,
-        form::{Field, Form},
+        ActiveTheme, Icon, Sizable,
+        form::Field,
         label::Label,
-        radio::RadioGroup,
+        radio::{Radio, RadioGroup},
         scroll::ScrollableElement,
     },
     div,
     prelude::*,
+    relative, rems, rgb,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -26,6 +27,8 @@ use tempfile::NamedTempFile;
 use crate::{
     app::DesktopState,
     i18n::{tr, tr_args},
+    icons::Glyph,
+    terminal_palette::{DARK, LIGHT, NORD, TerminalPalette},
     theme::ThemePreference,
 };
 
@@ -154,7 +157,7 @@ impl SettingsPage {
         }
     }
 
-    fn choose_theme(
+    pub(crate) fn choose_theme(
         &mut self,
         theme: ThemePreference,
         window: &mut Window,
@@ -228,8 +231,158 @@ impl Focusable for SettingsPage {
     }
 }
 
+fn section(title: &str, cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(tr(title))
+        .child(div().flex_1().h_px().bg(cx.theme().border))
+}
+
+fn miniature(palette: &TerminalPalette) -> Div {
+    use terminal_alacritty::NamedColor::*;
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .bg(rgb(palette.background))
+        .child(
+            div()
+                .w(gpui_kit::relative(0.22))
+                .bg(palette.sample(BrightBlack).opacity(0.15)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .justify_center()
+                .gap_1p5()
+                .px_2()
+                .children(
+                    [
+                        (0.78, Magenta),
+                        (0.6, Green),
+                        (0.88, Foreground),
+                        (0.46, Blue),
+                    ]
+                    .map(|(width, color)| {
+                        div()
+                            .h_1()
+                            .rounded_sm()
+                            .w(relative(width))
+                            .bg(palette.sample(color))
+                    }),
+                ),
+        )
+}
+
+fn theme_option(option: ThemePreference, selected: ThemePreference, cx: &App) -> Radio {
+    let name = tr(option.label_key());
+    let thumbnail = div()
+        .h_20()
+        .w_full()
+        .flex()
+        .overflow_hidden()
+        .rounded(cx.theme().radius)
+        .border_2()
+        .border_color(if selected == option {
+            cx.theme().ring
+        } else {
+            cx.theme().border
+        })
+        .map(|preview| match option {
+            ThemePreference::System => preview.child(miniature(&LIGHT)).child(miniature(&DARK)),
+            ThemePreference::Light => preview.child(miniature(&LIGHT)),
+            ThemePreference::Dark => preview.child(miniature(&DARK)),
+            ThemePreference::Nord => preview.child(miniature(&NORD)),
+        });
+    Radio::new(option.label_key())
+        .small()
+        .flex_1()
+        .min_w(rems(7.))
+        .cursor_pointer()
+        .items_end()
+        .accessibility_label(name.clone())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(thumbnail)
+                .child(div().text_sm().child(name)),
+        )
+}
+
+fn terminal_sample(cx: &App) -> Div {
+    use terminal_alacritty::NamedColor::*;
+    let palette = TerminalPalette::active(cx);
+    div()
+        .flex()
+        .flex_col()
+        .rounded(cx.theme().radius)
+        .overflow_hidden()
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .bg(cx.theme().tokens.tab_bar)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(Glyph::Terminal).small())
+                .child(tr("settings-preview")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_4()
+                .text_sm()
+                .bg(rgb(palette.background))
+                .text_color(rgb(palette.foreground))
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().text_color(palette.sample(Green)).child("dev@host"))
+                        .child(div().text_color(palette.sample(Blue)).child("~/ITerm"))
+                        .child(div().text_color(palette.sample(Magenta)).child("main")),
+                )
+                .child("❯ git status --short")
+                .child(
+                    div()
+                        .text_color(palette.sample(Yellow))
+                        .child(" M src/main.rs"),
+                )
+                .child(
+                    div()
+                        .text_color(palette.sample(Green))
+                        .child("A  tests/session.rs"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_color(palette.sample(Green))
+                        .child("❯")
+                        .child(div().w_2().h_4().bg(rgb(palette.cursor))),
+                ),
+        )
+}
+
 impl Render for SettingsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = cx.global::<Settings>();
         let error = settings
             .error
@@ -238,7 +391,7 @@ impl Render for SettingsPage {
         let selected = ThemePreference::current(cx);
         let theme = Field::new().label(tr("settings-theme")).child(
             RadioGroup::horizontal("settings-theme")
-                .children(ThemePreference::OPTIONS.map(|option| tr(option.label_key())))
+                .children(ThemePreference::OPTIONS.map(|option| theme_option(option, selected, cx)))
                 .selected_index(
                     ThemePreference::OPTIONS
                         .iter()
@@ -254,18 +407,39 @@ impl Render for SettingsPage {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_start()
+                    .items_center()
+                    .when(
+                        window.viewport_size().width / window.rem_size() < 50.,
+                        |row| row.flex_col().items_start(),
+                    )
                     .gap_2()
                     .min_w_0()
                     .w_full()
                     .when_some(settings.directory.as_ref().ok(), |el, path| {
                         el.child(
-                            Label::new(path.display().to_string())
-                                .id("settings-current-directory")
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .w_full(),
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().input)
+                                .bg(cx.theme().muted)
+                                .child(Icon::new(Glyph::Folder).small())
+                                .child(
+                                    Label::new(path.display().to_string())
+                                        .id("settings-current-directory")
+                                        .text_sm()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate(),
+                                ),
                         )
                     })
                     .child(
@@ -284,13 +458,20 @@ impl Render for SettingsPage {
                     .flex()
                     .flex_col()
                     .p_6()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(rems(56.))
                     .gap_5()
                     .child(
                         Label::new(tr("settings-title"))
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(Form::new().child(theme).child(field))
+                    .child(section("settings-appearance", cx))
+                    .child(theme)
+                    .child(terminal_sample(cx))
+                    .child(section("sidebar-files", cx))
+                    .child(field)
                     .when_some(error, |el, error| {
                         el.child(
                             div()

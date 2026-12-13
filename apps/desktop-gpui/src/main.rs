@@ -6,6 +6,7 @@ mod dialog_backdrop;
 mod files_backend;
 mod files_window;
 mod i18n;
+mod icons;
 mod input;
 mod saved_connections;
 mod scroll_area;

@@ -8,7 +8,6 @@ use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role,
     ScrollDelta, Subscription, Task, TestSupportExt, UTF16Selection, Window,
-    assets::IconName,
     component::{ActiveTheme, Theme, menu::PopupMenu},
     div, point,
     prelude::*,
@@ -25,6 +24,7 @@ use crate::{
     connection::ConnectRequest,
     files_backend::FilesBackend,
     i18n::tr,
+    icons::Glyph,
     input,
     session::{
         Command, FilesSession, FilesSessionEvent, FilesTarget, HostKeyConfirmation, InputError,
@@ -41,6 +41,7 @@ pub enum Notice {
     ConfirmHostKey(HostKeyConfirmation),
     Connected,
     TitleChanged,
+    GridChanged,
     FilesOpened(Box<FilesBackend>, Option<String>),
     ShellExited,
     Failed(String),
@@ -63,6 +64,7 @@ pub struct TerminalView {
     terminal: SharedTerminal,
     _theme: Subscription,
     session: Option<Session>,
+    endpoint: Option<String>,
     remote_shell: Option<RemoteShell>,
     opening_files: Option<Task<()>>,
     _reader: Option<Task<()>>,
@@ -116,6 +118,7 @@ impl TerminalView {
                 view.redraw(cx);
             }),
             session: None,
+            endpoint: None,
             remote_shell: None,
             opening_files: None,
             _reader: None,
@@ -138,6 +141,10 @@ impl TerminalView {
             edge_scroll: None,
             context_menu: None,
         }
+    }
+
+    pub(crate) fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -182,6 +189,14 @@ impl TerminalView {
 
     fn open(&mut self, target: TerminalTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.disconnect(cx);
+        self.endpoint = match &target {
+            TerminalTarget::Local => None,
+            TerminalTarget::Ssh(_, request) => Some(crate::connection::connection_address(
+                &request.config.username,
+                &request.config.host,
+                request.config.port,
+            )),
+        };
         self.scroll_pixels = 0.;
         let size = self.terminal.lock().size();
         self.terminal = TerminalModel::shared(size, TerminalPalette::active(cx));
@@ -246,6 +261,10 @@ impl TerminalView {
         self.composition.clear();
         self.composition_selection = 0..0;
         cx.notify();
+    }
+
+    pub(crate) fn grid_size(&self) -> TerminalSize {
+        self.terminal.lock().size()
     }
 
     fn remote_size(&self) -> RemoteSize {
@@ -429,6 +448,7 @@ impl TerminalView {
                 .lock()
                 .resize(size)
                 .expect("grid_size returns valid dimensions");
+            cx.emit(Notice::GridChanged);
             if self.is_connected() {
                 self.send(Command::Resize(self.remote_size()), cx);
             }
@@ -538,7 +558,7 @@ impl TerminalView {
                     "terminal-copy",
                     CopySelection,
                     &self.focus,
-                    IconName::Copy,
+                    Glyph::Copy,
                     self.copyable_text().is_some(),
                     false,
                 ))
@@ -546,7 +566,7 @@ impl TerminalView {
                     "terminal-paste",
                     Paste,
                     &self.focus,
-                    IconName::ClipboardPaste,
+                    Glyph::ClipboardPaste,
                     self.is_connected(),
                     false,
                 ))
@@ -555,7 +575,7 @@ impl TerminalView {
                         "terminal-open-files-here",
                         OpenFilesHere,
                         &self.focus,
-                        IconName::FolderOpen,
+                        Glyph::Sftp,
                         self.opening_files.is_none(),
                         false,
                     ))

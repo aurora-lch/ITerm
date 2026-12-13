@@ -625,6 +625,73 @@ fn new_connection_opens_the_dialog_from_either_empty_picker(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn editing_and_revisiting_a_quick_connection_does_not_open_duplicate_sessions(
+    cx: &mut TestAppContext,
+) {
+    let app = Fixture::new(cx);
+    cx.simulate_window_resize(app.window, size(px(1160.), px(752.)));
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let row = app.save_profile(&server, "Atlas");
+    let quick = row.replacen("profile-", "quick-", 1);
+    app.click_when_visible("ssh-view", cx);
+    app.click_when_visible(&row.replacen("profile-", "edit-", 1), cx);
+    app.wait_for(cx, "profile editor", |desktop, cx| {
+        desktop
+            .form
+            .as_ref()
+            .is_some_and(|form| form.read(cx).display_name(cx) == "Atlas")
+    });
+    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+    app.click_when_visible("cancel-connection", cx);
+    app.click_when_visible(&quick, cx);
+    app.wait_for(cx, "quick connection", |desktop, _| {
+        desktop.groups[Area::Terminal as usize].tabs.len() == 1
+    });
+    app.click_when_visible("all-connections", cx);
+    app.click_when_visible(&quick, cx);
+    app.wait_for(cx, "original shell", |desktop, _| {
+        let group = &desktop.groups[Area::Terminal as usize];
+        !group.showing_picker(group.active_pane) && group.tabs.len() == 1
+    });
+    app.click_when_visible("tab-open-sftp", cx);
+    app.wait_for(cx, "SFTP on the shell connection", |desktop, _| {
+        desktop.area == Some(Area::Files) && desktop.groups[Area::Files as usize].tabs.len() == 1
+    });
+    app.click_when_visible("/hello.bin", cx);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn quick_connections_distinguish_profiles_with_the_same_address(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    cx.simulate_window_resize(app.window, size(px(1080.), px(720.)));
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    let first = app
+        .save_profile(&server, "Build")
+        .replacen("profile-", "quick-", 1);
+    let second = app
+        .save_profile(&server, "Logs")
+        .replacen("profile-", "quick-", 1);
+    app.click_when_visible("ssh-view", cx);
+    for (target, expected, count) in [
+        (&first, "Build", 1),
+        (&second, "Logs", 2),
+        (&first, "Build", 2),
+    ] {
+        app.click_when_visible(target, cx);
+        app.wait_for(cx, expected, |desktop, _| {
+            let group = &desktop.groups[Area::Terminal as usize];
+            group.tabs.len() == count
+                && group
+                    .tabs
+                    .iter()
+                    .any(|tab| group.selected() == Some(tab.id) && tab.name == expected)
+        });
+    }
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
 fn default_picker_and_new_tab_open_saved_profiles_in_the_current_area(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
@@ -1263,20 +1330,53 @@ fn resizing_the_sidebar_keeps_navigation_labels_accessible(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn sidebar_shortcuts_toggle_the_saved_theme_and_dismiss_the_narrow_panel(cx: &mut TestAppContext) {
+    use gpui_kit::component::ThemeMode;
+    let app = Fixture::new(cx);
+    let directory = Some(app._directory.path().to_owned());
+    cx.update(|cx| {
+        let state = DesktopState::load(directory.clone());
+        state.save_theme(ThemePreference::Light).unwrap();
+        cx.set_global(state);
+        ThemePreference::Light.apply(None, cx);
+    });
+    cx.simulate_window_resize(app.window, size(px(640.), px(480.)));
+    app.click_when_visible("toggle-sidebar", cx);
+    assert!(cx.update(|cx| app.desktop.read(cx).sidebar_open));
+    app.press("escape", cx);
+    assert!(!cx.update(|cx| app.desktop.read(cx).sidebar_open));
+    for (choice, mode) in [
+        (ThemePreference::Dark, ThemeMode::Dark),
+        (ThemePreference::Light, ThemeMode::Light),
+    ] {
+        app.click_when_visible("toggle-theme", cx);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.theme().mode), mode);
+        assert_eq!(DesktopState::load(directory.clone()).theme(), choice);
+    }
+}
+
+#[gpui_kit::test]
 fn appearance_changes_restore_the_desktop_palette(cx: &mut TestAppContext) {
     use gpui_kit::component::{Theme, ThemeMode};
     let assert_palette = |cx: &App, mode| {
         let (background, primary) = match mode {
-            ThemeMode::Light => (0xfcfcff, 0x5243cc),
-            ThemeMode::Dark => (0x0c1424, 0xada1ff),
+            ThemeMode::Light => (0xffffff, 0x5943c4),
+            ThemeMode::Dark => (0x15161d, 0xb4a5ff),
         };
         let theme = cx.theme();
         assert_eq!(theme.mode, mode);
         assert_eq!(theme.background, gpui_kit::rgb(background).into());
         assert_eq!(theme.primary, gpui_kit::rgb(primary).into());
-        assert!(theme.tokens.sidebar.background.as_solid().is_none());
-        assert!(theme.sidebar.a > 0. && theme.sidebar.a < 1.);
-        assert!(theme.tab_bar.a > 0. && theme.tab_bar.a < 1.);
+        let (rail, bar) = match mode {
+            ThemeMode::Light => (0xf2f3f8, 0xf5f6fa),
+            ThemeMode::Dark => (0x191a22, 0x1c1d26),
+        };
+        assert_eq!(
+            theme.tokens.sidebar.background.as_solid(),
+            Some(gpui_kit::rgb(rail).into())
+        );
+        assert_eq!(theme.tab_bar, gpui_kit::rgb(bar).into());
     };
 
     cx.update(init_app);

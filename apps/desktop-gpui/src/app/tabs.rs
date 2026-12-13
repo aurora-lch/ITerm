@@ -1,10 +1,10 @@
 use super::*;
+use crate::icons::Glyph;
 use crate::ui::confirm_destructive;
 use gpui_kit::{
-    AnyElement, KeyDownEvent,
-    assets::IconName,
+    AnyElement, Focusable, KeyDownEvent, TestSupportExt,
     component::{
-        Sizable,
+        Icon, Placement, Sizable,
         button::ButtonVariants,
         tab::{Tab, TabBar},
     },
@@ -22,19 +22,69 @@ pub(super) enum TabView {
 }
 
 impl TabView {
-    fn online(&self, cx: &App) -> bool {
+    pub(super) fn endpoint<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        match self {
+            Self::Terminal(view) => view.read(cx).endpoint(),
+            Self::Files(view) => Some(view.read(cx).endpoint()),
+        }
+    }
+
+    pub(super) fn online(&self, cx: &App) -> bool {
         match self {
             Self::Terminal(view) => view.read(cx).is_connected(),
             Self::Files(view) => view.read(cx).connected(),
         }
     }
 
-    pub(super) fn element(&self) -> AnyElement {
+    pub(super) fn element(&self, cx: &App) -> AnyElement {
         match self {
-            Self::Terminal(view) => view
-                .clone()
-                .cached(gpui_kit::StyleRefinement::default().size_full())
-                .into_any_element(),
+            Self::Terminal(view) => {
+                let terminal = view.read(cx);
+                let grid = terminal.grid_size();
+                let canvas = crate::terminal_palette::TerminalPalette::active(cx).background;
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(gpui_kit::rgb(canvas))
+                    .child(
+                        div().flex_1().min_h_0().pl_4().pt_3().pb_2().child(
+                            view.clone()
+                                .cached(gpui_kit::StyleRefinement::default().size_full()),
+                        ),
+                    )
+                    .when(terminal.is_connected(), |pane| {
+                        pane.child(
+                            crate::ui::status_bar(cx)
+                                .id("terminal-status")
+                                .test_support()
+                                .child(if let Some(endpoint) = terminal.endpoint() {
+                                    crate::ui::endpoint_status("SSH", endpoint, true, cx)
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(cx.theme().success)
+                                        .child(Icon::new(Glyph::Desktop).small())
+                                        .child(tr("local-terminal-title"))
+                                })
+                                .child("UTF-8")
+                                .child(
+                                    div()
+                                        .pl_3()
+                                        .border_l_1()
+                                        .border_color(cx.theme().border)
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(format!("{} × {}", grid.columns, grid.rows)),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
             Self::Files(view) => view.clone().into_any_element(),
         }
     }
@@ -49,12 +99,14 @@ impl TabView {
 
 pub(super) struct SessionTab {
     pub(super) id: u64,
+    pub(super) profile_id: Option<uuid::Uuid>,
     pub(super) name: String,
     pub(super) view: TabView,
     pub(super) _subscription: Subscription,
 }
 
 pub(super) struct PickerTab {
+    pub(super) _profiles: Subscription,
     pub(super) view: Entity<ConnectionPicker>,
     pub(super) _subscription: Subscription,
     pub(super) visible: bool,
@@ -62,6 +114,7 @@ pub(super) struct PickerTab {
 
 #[derive(Default)]
 pub(super) struct Group {
+    pub(super) maximized: bool,
     pub(super) tabs: Vec<SessionTab>,
     pub(super) split: SplitLayout,
     pub(super) active_pane: u64,
@@ -141,6 +194,9 @@ impl Desktop {
         let Some(pane) = group.split.pane_for(id) else {
             return;
         };
+        if group.active_pane != pane {
+            group.maximized = false;
+        }
         group.split.select(id);
         group.active_pane = pane;
         if let Some(slot) = group.pickers.get_mut(&pane) {
@@ -164,6 +220,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.cancel_drag(window, cx);
+        self.sidebar_open = false;
         self.showing_transfers = transfers;
         self.area = area;
         if let Some(area) = area.filter(|_| !transfers) {
@@ -263,6 +320,9 @@ impl Desktop {
             group.active_pane = neighbour
                 .and_then(|id| group.split.pane_for(id))
                 .unwrap_or_else(|| group.split.first_pane());
+        }
+        if !group.split.is_split() {
+            group.maximized = false;
         }
         self.prune_pickers(area);
         if self.groups[area as usize].tabs.is_empty() {
@@ -383,8 +443,14 @@ impl Desktop {
         let group = &self.groups[area as usize];
         let active = group.split.active(pane);
         let mut bar = TabBar::new(("session-tabs", pane as usize))
-            .folder()
-            .bg(cx.theme().transparent)
+            .segmented()
+            .rounded_none()
+            .h_12()
+            .px_2()
+            .w_full()
+            .bg(cx.theme().tokens.tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .menu(true)
             .max_width(px(240.));
         let mut targets = Vec::new();
@@ -401,7 +467,7 @@ impl Desktop {
             let close = crate::ui::button(("close-session", id as usize), true)
                 .xsmall()
                 .ghost()
-                .icon(IconName::Close)
+                .icon(Glyph::Close)
                 .accessibility_label(tr_args("tab-confirm-close", &[("name", &tab.name)]))
                 .on_click(cx.listener(move |desktop, _, window, cx| {
                     cx.stop_propagation();
@@ -422,17 +488,22 @@ impl Desktop {
                     )
                 })
                 .child(close);
+            let local = tab.view.endpoint(cx).is_none();
             bar = bar.child(
                 Tab::new()
                     .cursor_pointer()
                     .label(tab.name.clone())
                     .aria_label(label)
-                    .when(area == Area::Files, |tab| {
-                        tab.prefix(div().size_2().rounded_full().bg(if online {
-                            cx.theme().success
+                    .map(|tab| {
+                        if local {
+                            tab.prefix(Icon::new(Glyph::Desktop).small())
                         } else {
-                            cx.theme().muted_foreground
-                        }))
+                            tab.prefix(div().size_2().rounded_full().bg(if online {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            }))
+                        }
                     })
                     .suffix(suffix)
                     .map(|element| match &tab.view {
@@ -450,7 +521,89 @@ impl Desktop {
         }
         if group.picker(pane).is_some() {
             targets.push(None);
-            bar = bar.child(Tab::new().cursor_pointer().label(tr("picker-title")));
+            bar = bar.child(
+                Tab::new()
+                    .cursor_pointer()
+                    .prefix(Icon::new(Glyph::Server).small())
+                    .label(tr("picker-title")),
+            );
+        }
+        let mut tools = div().flex().items_center().flex_shrink_0();
+        if !group.showing_picker(pane)
+            && let Some(id) = active
+        {
+            let session = group.tabs.iter().find(|t| t.id == id);
+            if let Some(SessionTab {
+                view: TabView::Terminal(term),
+                ..
+            }) = session
+                && term.read(cx).endpoint().is_some()
+                && term.read(cx).is_connected()
+            {
+                let focus = term.focus_handle(cx);
+                tools = tools.child(
+                    crate::ui::button("tab-open-sftp", true)
+                        .small()
+                        .ghost()
+                        .icon(Glyph::Sftp)
+                        .accessibility_label(tr("terminal-open-files-here"))
+                        .tooltip(tr("terminal-open-files-here"))
+                        .on_click(move |_, window, cx| {
+                            focus.dispatch_action(&crate::terminal_view::OpenFilesHere, window, cx)
+                        }),
+                );
+            }
+            if targets.iter().flatten().count() > 1 {
+                for (key, icon, edge) in [
+                    ("split-right", Glyph::Split, Placement::Right),
+                    ("split-bottom", Glyph::Stack, Placement::Bottom),
+                ] {
+                    tools = tools.child(
+                        crate::ui::button(key, true)
+                            .small()
+                            .ghost()
+                            .icon(icon)
+                            .accessibility_label(tr(key))
+                            .tooltip(tr(key))
+                            .on_click(cx.listener(move |desktop, _, window, cx| {
+                                let group = &mut desktop.groups[area as usize];
+                                group.split.end_resize(cx);
+                                if group.split.place(id, pane, edge, cx) {
+                                    group.maximized = false;
+                                    desktop.activate_tab(area, id, window, cx);
+                                }
+                            })),
+                    );
+                }
+            }
+        }
+        if group.split.is_split() {
+            let label = tr(if group.maximized {
+                "pane-restore"
+            } else {
+                "pane-expand"
+            });
+            tools = tools.child(
+                crate::ui::button("pane-expand", true)
+                    .ghost()
+                    .small()
+                    .icon(if group.maximized {
+                        Glyph::Split
+                    } else {
+                        Glyph::Expand
+                    })
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        let group = &mut desktop.groups[area as usize];
+                        group.split.end_resize(cx);
+                        group.active_pane = pane;
+                        group.maximized = !group.maximized;
+                        desktop.focus_active(window, cx);
+                        desktop.update_title(window, cx);
+                        cx.notify();
+                    })),
+            );
         }
         let selected = targets
             .iter()
@@ -463,6 +616,7 @@ impl Desktop {
             })
             .unwrap_or(0);
         let bar = bar
+            .suffix(tools)
             .selected_index(selected)
             .on_click(cx.listener(move |desktop, index: &usize, window, cx| {
                 if let Some(&target) = targets.get(*index) {
@@ -485,11 +639,12 @@ impl Desktop {
                 div()
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
                     .child(
                         crate::ui::button("new-tab", true)
                             .small()
                             .ghost()
-                            .icon(IconName::Plus)
+                            .icon(Glyph::Plus)
                             .accessibility_label(tr("tab-new"))
                             .tooltip(tr("tab-new"))
                             .on_click(cx.listener(move |desktop, _, window, cx| {
@@ -501,7 +656,7 @@ impl Desktop {
                             crate::ui::button("new-local-terminal", true)
                                 .small()
                                 .ghost()
-                                .icon(IconName::SquareTerminal)
+                                .icon(Glyph::Desktop)
                                 .accessibility_label(tr("local-terminal-new"))
                                 .tooltip(tr("local-terminal-new"))
                                 .on_click(cx.listener(move |desktop, _, window, cx| {
@@ -545,6 +700,7 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mac_rail = cx.platform_info().os == OperatingSystem::Mac && self.expanded(window);
         let content = match self.area {
             _ if self.showing_transfers => {
                 let panels = self.groups[Area::Files as usize]
@@ -568,11 +724,14 @@ impl Render for Desktop {
             .flex()
             .flex_col()
             .font_family(cx.theme().font_family.clone())
-            .bg(cx.theme().tokens.sidebar)
+            .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .key_context("SshWorkspace")
             .capture_key_down(cx.listener(|desktop, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && desktop.cancel_drag(window, cx) {
+                if event.keystroke.key == "escape"
+                    && (desktop.cancel_drag(window, cx) || desktop.sidebar_open)
+                {
+                    desktop.sidebar_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -580,6 +739,9 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &NewConnection, window, cx| this.open_connection(window, cx)),
             )
+            .on_action(cx.listener(|this, action: &EditConnection, window, cx| {
+                this.open_profile(Some(action.0), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewLocalTerminal, window, cx| {
                 let pane = this.groups[Area::Terminal as usize].active_pane;
                 this.open_local_terminal(pane, window, cx);
@@ -596,27 +758,34 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &ShowSettings, window, cx| this.show(None, window, cx)),
             )
-            .child(
-                TitleBar::new().bg(cx.theme().tokens.title_bar).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_center()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(self.window_title(cx)),
-                ),
-            )
-            .children(self.menu_bar.iter().map(|bar| {
-                div()
-                    .h_8()
-                    .flex_shrink_0()
-                    .bg(cx.theme().tokens.title_bar)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(bar.clone())
-            }))
+            .when(!mac_rail, |body| {
+                body.child(
+                    TitleBar::new().bg(cx.theme().tokens.title_bar).child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(self.sidebar_toggle(cx))
+                            .when_some(self.menu_bar.clone(), |bar, menu| {
+                                bar.child(crate::icons::logo().size_5()).child(menu)
+                            })
+                            .when(self.menu_bar.is_none(), |bar| {
+                                bar.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(self.window_title(cx)),
+                                )
+                            }),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -627,14 +796,13 @@ impl Render for Desktop {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .my_2()
-                            .mr_2()
-                            .p_1p5()
-                            .rounded(cx.theme().radius_lg)
-                            .border_1()
-                            .border_color(cx.theme().sidebar_border)
-                            .bg(cx.theme().tokens.tab_bar)
-                            .shadow_sm()
+                            .overflow_hidden()
+                            .when(self.sidebar_open, |workspace| {
+                                workspace.capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                    this.sidebar_open = false;
+                                    cx.notify();
+                                }))
+                            })
                             .child(content),
                     ),
             )

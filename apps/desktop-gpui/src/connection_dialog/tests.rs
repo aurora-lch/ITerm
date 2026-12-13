@@ -119,6 +119,7 @@ fn tab_follows_the_form_from_host_to_the_footer(cx: &mut TestAppContext) {
                 "Port",
                 "Username",
                 "Use public key",
+                "Use password",
                 "Password",
                 "SHA256 fingerprint",
                 "Save connection",
