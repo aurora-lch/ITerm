@@ -494,3 +494,18 @@ macOS; the existing desktop workflow also tests the entire workspace on macOS.
 Unix agent tests additionally start an isolated foreground OpenSSH `ssh-agent`
 on a temporary socket and kill it afterward; the normal OpenSSH client tools must
 be installed. They never modify the user's agent or global SSH_AUTH_SOCK.
+
+## Latency benchmark
+
+`benches/sftp_latency.rs` measures connection setup and SFTP transfers through
+a loopback proxy that delays traffic by a configurable round-trip time. It uses
+the in-memory test server, so it needs no external host or credentials.
+
+```sh
+cargo bench -p core --bench sftp_latency -- --rtt 0,10,50,100 --size-mib 8 --runs 3
+cargo bench -p core --bench sftp_latency -- --help
+```
+
+For each transfer it reports the effective rate for the whole file, the steady
+streaming rate, the bytes kept in flight (steady rate × RTT), and the fixed
+time of a 64 KiB file, which approximates the round trips every transfer pays.
