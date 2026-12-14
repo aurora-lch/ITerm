@@ -519,6 +519,103 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn retrying_a_failed_download_reuses_only_the_selected_row(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(disk.path(), cx));
+    click(handle, "/hello.bin", cx);
+    // The file disappears after listing, before the server can open it.
+    let bytes = server.files.lock().unwrap().remove("/hello.bin").unwrap();
+    for _ in 0..2 {
+        click(handle, "files-download", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+    }
+    show_tasks(&view, cx);
+    let wait_for_failure = |cx: &mut TestAppContext| {
+        wait_for_ui(&runtime, cx, |cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .try_find(("files-task-download-again", 0usize))
+                        .is_some()
+                        && window.try_find(("files-task-remove", 0usize)).is_some()
+                })
+                .unwrap()
+        });
+    };
+    wait_for_failure(cx);
+    click(handle, ("files-task-download-again", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    wait_for_failure(cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("files-task", 2usize)).is_none());
+        })
+        .unwrap();
+
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/hello.bin".into(), bytes.clone());
+    click(handle, ("files-task-download-again", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("files-task", 0usize)).label(),
+                Some("Download · hello.bin · Completed")
+            );
+            assert_eq!(
+                window.find(("files-task", 1usize)).label(),
+                Some("Download · hello.bin · Failed")
+            );
+            assert!(window.try_find(("files-task", 2usize)).is_none());
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(disk.path().join("hello.bin")).unwrap(), bytes);
+}
+
+#[gpui_kit::test]
+fn a_failed_download_can_be_removed_offline_without_deleting_files(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    let existing = disk.path().join("hello.bin");
+    std::fs::write(&existing, b"local copy").unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(disk.path(), cx));
+    click(handle, "/hello.bin", cx);
+    server.files.lock().unwrap().remove("/hello.bin");
+    click(handle, "files-download", cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    show_tasks(&view, cx);
+    wait_for_ui(&runtime, cx, |cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("files-task-remove", 0usize)).is_some()
+            })
+            .unwrap()
+    });
+    server.break_transport();
+    wait_for_ui(&runtime, cx, |cx| {
+        cx.update(|cx| !view.read(cx).connected())
+    });
+    click(handle, ("files-task-remove", 0usize), cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("files-task", 0usize)).is_none());
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(existing).unwrap(), b"local copy");
+}
+
+#[gpui_kit::test]
 fn concurrent_toolbar_downloads_pause_and_resume_independently(cx: &mut TestAppContext) {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let (server, _session, handle, view) = open(Behavior::SlowRead, &runtime, cx);
@@ -740,6 +837,16 @@ fn downloading_again_after_a_source_change_keeps_the_failed_job_until_discarded(
     wait_for_directory("/", &view, &runtime, cx);
     assert!(!disk.path().join("hello.bin").exists());
     click(handle, ("files-task-download-again", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    assert!(!disk.path().join("hello.bin").exists());
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("files-task", 1usize)).is_none());
+            assert!(window.try_find(("files-task-remove", 0usize)).is_none());
+        })
+        .unwrap();
+    click(handle, ("files-task-download-copy", 0usize), cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert_eq!(
         std::fs::read(disk.path().join("hello.bin")).unwrap(),
