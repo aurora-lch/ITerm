@@ -569,13 +569,15 @@ impl Render for ConnectionPicker {
         if !pending && self.loading.is_none() {
             let has_profiles = !self.list.read(cx).delegate().saved.is_empty();
             let local = self.allow_local.then(|| {
+                // Opening the tab reads this picker synchronously, so dispatch outside cx.listener.
+                let focus = self.focus.clone();
                 crate::ui::button("picker-local", true)
                     .ghost()
                     .icon(Glyph::Desktop)
                     .label(tr("local-terminal-new"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus.dispatch_action(&NewLocalTerminal, window, cx)
-                    }))
+                    .on_click(move |_, window, cx| {
+                        focus.dispatch_action(&NewLocalTerminal, window, cx)
+                    })
             });
             let create = crate::ui::button("create-connection", true)
                 .icon(Glyph::Plus)

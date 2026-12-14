@@ -173,6 +173,23 @@ fn request(server: &TestServer) -> ConnectRequest {
 }
 
 #[gpui_kit::test]
+fn picker_opens_and_selects_a_local_terminal(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    app.click_when_visible("picker-local", cx);
+    app.wait_for(cx, "local shell to start", |desktop, cx| {
+        let group = &desktop.groups[Area::Terminal as usize];
+        group.tabs.len() == 1 && group.tabs[0].view.online(cx)
+    });
+    cx.update(|cx| {
+        let group = &app.desktop.read(cx).groups[Area::Terminal as usize];
+        let tab = &group.tabs[0];
+        assert!(tab.view.endpoint(cx).is_none());
+        assert_eq!(group.selected(), Some(tab.id));
+        assert!(!group.showing_picker(group.active_pane));
+    });
+}
+
+#[gpui_kit::test]
 fn local_tabs_open_without_credentials_and_exit_independently(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     for count in 1..=2 {
