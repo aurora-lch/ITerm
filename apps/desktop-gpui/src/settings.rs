@@ -26,7 +26,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     app::DesktopState,
-    i18n::{tr, tr_args},
+    i18n::{LANGUAGES, tr, tr_args},
     icons::Glyph,
     terminal_palette::{DARK, LIGHT, NORD, TerminalPalette},
     theme::ThemePreference,
@@ -177,6 +177,20 @@ impl SettingsPage {
                 &[("error", &error.to_string())],
             )),
         };
+    }
+
+    fn choose_language(&mut self, language: Option<&'static str>, cx: &mut Context<Self>) {
+        let state = cx.default_global::<DesktopState>();
+        if state.language() == language {
+            return;
+        }
+        let result = state.save_language(language);
+        cx.global_mut::<Settings>().error = result.err().map(|error| {
+            tr_args(
+                "settings-language-save-error",
+                &[("error", &error.to_string())],
+            )
+        });
     }
 
     fn choose_directory(&mut self, cx: &mut Context<Self>) {
@@ -389,6 +403,24 @@ impl Render for SettingsPage {
             .as_ref()
             .or(settings.directory.as_ref().err());
         let selected = ThemePreference::current(cx);
+        let language = cx
+            .try_global::<DesktopState>()
+            .and_then(DesktopState::language);
+        let choices = std::iter::once(None)
+            .chain(LANGUAGES.iter().map(|&(tag, _)| Some(tag)))
+            .collect::<Vec<_>>();
+        let language_field = Field::new()
+            .label(tr("settings-language"))
+            .description(tr("settings-language-restart"))
+            .child(
+                RadioGroup::horizontal("settings-language")
+                    .child(tr("settings-language-system"))
+                    .children(LANGUAGES.iter().map(|&(_, name)| name))
+                    .selected_index(choices.iter().position(|&tag| tag == language))
+                    .on_change(cx.listener(move |this, index, _, cx| {
+                        this.choose_language(choices[*index], cx);
+                    })),
+            );
         let theme = Field::new().label(tr("settings-theme")).child(
             RadioGroup::horizontal("settings-theme")
                 .children(ThemePreference::OPTIONS.map(|option| theme_option(option, selected, cx)))
@@ -468,6 +500,7 @@ impl Render for SettingsPage {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(section("settings-appearance", cx))
+                    .child(language_field)
                     .child(theme)
                     .child(terminal_sample(cx))
                     .child(section("sidebar-files", cx))

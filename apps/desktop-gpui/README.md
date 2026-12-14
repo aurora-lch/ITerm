@@ -55,10 +55,10 @@ disk image (`ITerm-macOS-dmg`).
 
 ## Interface language
 
-At startup the client picks the first supported language in the system's preferred
-language list. It supports English, French, German, Japanese, Korean, Spanish,
-Simplified Chinese, and Traditional Chinese. If none matches, the client uses
-English. Restart the app after changing your language preferences.
+In **Settings → Appearance → Interface language**, choose English, French, German,
+Japanese, Korean, Spanish, Simplified Chinese, or Traditional Chinese. Restart
+ITerm to apply the change. The default, **Follow system**, uses the first supported
+language in the system's preferred language list and falls back to English.
 
 ITerm loads Fluent (`.ftl`) translations from `ITerm.app/Contents/Resources/locales/`
 on macOS and from `locales` next to the executable on Windows. During development,

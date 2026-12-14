@@ -93,6 +93,48 @@ fn choosing_a_folder_updates_both_windows_and_survives_restart(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn language_selection_survives_restart_and_can_return_to_system(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let load = || DesktopState::load(Some(directory.path().to_owned()));
+    let state = load();
+    state.save_theme(ThemePreference::Nord).unwrap();
+    let (handle, _) = cx.update(|cx| {
+        cx.set_global(state);
+        crate::app::init_app(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(SettingsPage::new)
+        })
+        .unwrap()
+    });
+    let system = tr("settings-language-system");
+    for (language, name) in LANGUAGES
+        .iter()
+        .map(|&(tag, name)| (Some(tag), name))
+        .chain([(None, system.as_str())])
+    {
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let mut options = window.within("settings-language");
+                let option = options.find_by_label(name);
+                options.click(option.path().last().unwrap().clone(), cx);
+                window.render_frame(cx);
+                assert_eq!(
+                    window
+                        .within("settings-language")
+                        .find_by_label(name)
+                        .checked(),
+                    Some(true)
+                );
+            })
+            .unwrap();
+        let restored = load();
+        assert_eq!(restored.language(), language);
+        assert_eq!(restored.theme(), ThemePreference::Nord);
+    }
+}
+
+#[gpui_kit::test]
 fn choosing_a_theme_updates_the_desktop_and_survives_restart(cx: &mut TestAppContext) {
     use crate::app::{DesktopState, init_app};
     use gpui_kit::component::ThemeMode;

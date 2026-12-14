@@ -106,6 +106,19 @@ fn desktop_locales() -> BTreeSet<String> {
 }
 
 #[test]
+fn language_picker_offers_every_desktop_catalog_once() {
+    let tags: BTreeSet<_> = locale_files::LANGUAGES
+        .iter()
+        .map(|&(tag, name)| {
+            assert!(!name.trim().is_empty(), "Missing language name for {tag}");
+            tag.to_owned()
+        })
+        .collect();
+    assert_eq!(tags.len(), locale_files::LANGUAGES.len());
+    assert_eq!(tags, desktop_locales());
+}
+
+#[test]
 fn desktop_translations_preserve_all_message_ids_and_arguments() {
     let english = source("en");
     let expected = message_arguments(&english);

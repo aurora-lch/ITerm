@@ -154,7 +154,7 @@ fn set_dock_icon() {
     }
 }
 
-pub fn run() {
+pub fn run(state: DesktopState) {
     let runtime = Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -168,10 +168,6 @@ pub fn run() {
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             set_dock_icon();
-            let directory = dirs::home_dir()
-                .filter(|home| home.is_absolute())
-                .map(|home| home.join(".ITerm"));
-            let state = DesktopState::load(directory);
             cx.set_global(state);
             init_app(cx);
             let shutdown_runtime = handle.clone();
