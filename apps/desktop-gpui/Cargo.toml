@@ -1,0 +1,64 @@
+[package]
+name = "desktop-gpui"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.bundle]
+name = "ITerm"
+identifier = "com.aurora-lch.ITerm.desktop"
+icon = ["assets/app-icon/ITerm.icns"]
+resources = ["locales"]
+
+# Register the Fluent languages with macOS through localized InfoPlist.strings.
+[package.metadata.bundle.osx.localizations]
+de = { CFBundleName = "ITerm" }
+en = { CFBundleName = "ITerm" }
+es = { CFBundleName = "ITerm" }
+fr = { CFBundleName = "ITerm" }
+ja = { CFBundleName = "ITerm" }
+ko = { CFBundleName = "ITerm" }
+zh-Hans = { CFBundleName = "ITerm" }
+zh-Hant = { CFBundleName = "ITerm" }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+iterm-files = { path = "../../crates/iterm-files" }
+alacritty_terminal.workspace = true
+chrono = "0.4"
+dirs = "7"
+fluent-bundle = "0.16"
+gpui-kit = "=0.12.0"
+# Match the GPUI version pinned by gpui-kit to enable offscreen rendering.
+gpui-pre-platform = { version = "=0.3.15", default-features = false, features = ["test-support"] }
+image = { version = "0.25", default-features = false }
+iterm-core = { package = "core", path = "../../crates/core" }
+local-terminal = { path = "../../crates/local-terminal" }
+terminal-alacritty = { path = "../../crates/terminal-alacritty" }
+async-channel = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.11.2"
+tempfile = "3"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAlert", "NSApplication", "NSButton", "NSColor", "NSControl", "NSImage", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"] }
+raw-window-handle = "0.6"
+security-framework = "3"
+security-framework-sys = "2"
+
+[dev-dependencies]
+fluent-syntax = "0.12"
+gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
+rand = "0.10"
+russh-sftp = "=4.0.0"
