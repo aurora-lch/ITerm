@@ -98,6 +98,12 @@ impl TransferTask {
             && matches!(self.state, TransferState::Paused | TransferState::Failed(_))
     }
 
+    fn can_resume_download(&self) -> bool {
+        !self.transfer.is_upload()
+            && (matches!(self.state, TransferState::Failed(_))
+                || self.state == TransferState::Paused && self.checkpoint.is_some())
+    }
+
     fn active(&self) -> bool {
         matches!(self.state, TransferState::Running | TransferState::Pausing)
     }

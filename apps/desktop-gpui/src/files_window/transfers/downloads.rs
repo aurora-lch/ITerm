@@ -152,7 +152,12 @@ impl FilesWindow {
                                     window,
                                     cx,
                                 ),
-                                Ok(1) => view.resume_download(id, false, window, cx),
+                                Ok(1) => view.resume_download(
+                                    |row| row.checkpoint == Some(id),
+                                    false,
+                                    window,
+                                    cx,
+                                ),
                                 Ok(2) => view.transfer(transfer, window, cx),
                                 _ => {}
                             }
@@ -186,15 +191,17 @@ impl FilesWindow {
 
     pub(super) fn resume_download(
         &mut self,
-        id: Uuid,
+        is_target: impl Fn(&TransferTask) -> bool,
         strict: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.ready()
-            && let Some(index) = self.transfers.rows.iter().position(|row| {
-                !row.transfer.is_upload() && row.checkpoint == Some(id) && !row.active()
-            })
+            && let Some(index) = self
+                .transfers
+                .rows
+                .iter()
+                .position(|row| row.can_resume_download() && is_target(row))
         {
             self.start_transfer(index, None, strict, window, cx);
         }

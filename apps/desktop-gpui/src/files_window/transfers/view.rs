@@ -564,31 +564,34 @@ impl FilesWindow {
                 .on_click(cx.listener(move |this, _, _, cx| this.pause_download(id, cx))),
             );
         }
-        if !matches!(row.state, TransferState::Failed(_) | TransferState::Paused) {
+        if !row.can_resume_download() {
             return controls;
         }
         let ready = self.ready();
+        let row_id = row.id;
+        let failed = matches!(row.state, TransferState::Failed(_));
+        let (button, label, icon) = if failed {
+            ("files-task-download-again", "files-retry", Glyph::RotateCcw)
+        } else {
+            ("files-task-resume", "files-resume", Glyph::Play)
+        };
+        controls = controls.child(task_button((button, index), ready, label, icon).on_click(
+            cx.listener(move |this, _, window, cx| {
+                this.resume_download(|row| row.id == row_id, false, window, cx)
+            }),
+        ));
         if let Some(id) = row.checkpoint {
-            for (button, label, strict) in [
-                ("files-task-resume", "files-resume", false),
-                ("files-task-resume-strict", "files-verify-resume", true),
-            ] {
-                controls = controls.child(
-                    task_button(
-                        (button, index),
-                        ready,
-                        label,
-                        if strict {
-                            Glyph::ShieldCheck
-                        } else {
-                            Glyph::Play
-                        },
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.resume_download(id, strict, window, cx)
-                    })),
-                );
-            }
+            controls = controls.child(
+                task_button(
+                    ("files-task-resume-strict", index),
+                    ready,
+                    "files-verify-resume",
+                    Glyph::ShieldCheck,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.resume_download(|row| row.checkpoint == Some(id), true, window, cx)
+                })),
+            );
             let name = row.transfer.name();
             controls = controls.child(
                 task_button(
@@ -607,15 +610,31 @@ impl FilesWindow {
                     )
                 })),
             );
+        } else {
+            // No saved progress or partial file to discard. Only remove the failed row.
+            return controls.child(
+                task_button(
+                    ("files-task-remove", index),
+                    true,
+                    "files-remove-download",
+                    Glyph::Trash,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.transfers.rows.retain(|row| {
+                        row.id != row_id || !row.can_resume_download() || row.checkpoint.is_some()
+                    });
+                    cx.notify();
+                })),
+            );
         }
-        if matches!(row.state, TransferState::Failed(_)) {
+        if failed {
             let transfer = row.transfer.clone();
             controls = controls.child(
                 task_button(
-                    ("files-task-download-again", index),
+                    ("files-task-download-copy", index),
                     ready,
-                    "files-download-again",
-                    Glyph::RotateCcw,
+                    "files-download-new-copy",
+                    Glyph::Copy,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.transfer(transfer.clone(), window, cx)
