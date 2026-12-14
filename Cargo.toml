@@ -8,6 +8,7 @@ members = [
     "crates/terminal-alacritty",
     "crates/test-support",
 ]
+exclude = [".agents/skills/rust-skills/checks"]
 
 [workspace.dependencies]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
