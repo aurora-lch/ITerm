@@ -8,7 +8,7 @@ use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Role,
     ScrollDelta, Subscription, Task, TestSupportExt, UTF16Selection, Window,
-    component::{ActiveTheme, Theme, menu::PopupMenu},
+    component::{ActiveTheme, Icon, Sizable, Theme, menu::PopupMenu},
     div, point,
     prelude::*,
     px, rgb, size,
@@ -718,35 +718,84 @@ impl Render for TerminalView {
             .relative()
             .size_full()
             .flex()
-            .on_scroll(cx.listener(Self::scroll_wheel))
-            .child(terminal_area)
-            .when_some(scrollbar, |view, scrollbar| {
-                view.child(scrollbar.capture_any_mouse_down(cx.listener(
-                    |this, event: &MouseDownEvent, window, cx| {
-                        if event.button == MouseButton::Left {
-                            this.focus.focus(window, cx);
-                        }
-                    },
-                )))
-            })
-            .when_some(self.session_error.clone(), |view, error| {
-                view.child(
-                    div()
-                        .id("terminal-error")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(error.clone())
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .p_2()
-                        .bg(cx.theme().background)
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error),
-                )
-            })
+            .flex_col()
+            .when(
+                self.session_error.is_some()
+                    || (!self.is_connected() && !self.is_starting() && self.endpoint.is_some()),
+                |pane| {
+                    let lost = !self.is_connected() && !self.is_starting();
+                    let error = self
+                        .session_error
+                        .clone()
+                        .unwrap_or_else(|| tr("session-ended"));
+                    pane.child(
+                        div()
+                            .id("terminal-error")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(error.clone())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .flex_none()
+                            .text_sm()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().danger.opacity(0.07))
+                            .child(Icon::new(Glyph::Info).small().text_color(cx.theme().danger))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(lost, |text| {
+                                        text.child(
+                                            div()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .child(tr("connection-lost")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(error),
+                                    ),
+                            )
+                            .when(lost, |banner| {
+                                let focus = self.focus.clone();
+                                banner.child(
+                                    crate::ui::button("reconnect-terminal", true)
+                                        .small()
+                                        .icon(Glyph::RefreshCw)
+                                        .label(tr("session-reconnect"))
+                                        .on_click(move |_, window, cx| {
+                                            focus.dispatch_action(&Reconnect, window, cx)
+                                        }),
+                                )
+                            }),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .on_scroll(cx.listener(Self::scroll_wheel))
+                    .child(terminal_area)
+                    .when_some(scrollbar, |view, scrollbar| {
+                        view.child(scrollbar.capture_any_mouse_down(cx.listener(
+                            |this, event: &MouseDownEvent, window, cx| {
+                                if event.button == MouseButton::Left {
+                                    this.focus.focus(window, cx);
+                                }
+                            },
+                        )))
+                    }),
+            )
             .children(ContextPopup::overlay(&mut self.context_menu, window, cx))
     }
 }
@@ -755,6 +804,7 @@ gpui_kit::actions!(
     terminal,
     [
         CopySelection,
+        Reconnect,
         OpenFilesHere,
         Paste,
         SendTab,

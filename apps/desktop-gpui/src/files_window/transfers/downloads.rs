@@ -11,6 +11,7 @@ impl Transfers {
             let Some(id) = row.checkpoint else {
                 return true;
             };
+            row.unverified_download = false;
             if let Some(record) = records.get(&id) {
                 if record.active {
                     return false;

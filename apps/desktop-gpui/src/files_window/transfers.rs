@@ -61,7 +61,7 @@ enum TransferState {
     Pausing,
     Paused,
     WaitingForConnection,
-    Completed(String),
+    Completed(String, Option<PathBuf>),
     Failed(String),
 }
 
@@ -72,6 +72,8 @@ struct TransferTask {
     progress: Arc<Mutex<TransferProgress>>,
     checkpoint: Option<Uuid>,
     restored: bool,
+    // Fresh downloads receive an id before the worker can create the checkpoint.
+    unverified_download: bool,
     reservation: Option<Reservation>,
 }
 
@@ -89,6 +91,7 @@ impl TransferTask {
             progress: Arc::new(Mutex::new(TransferProgress::default())),
             checkpoint: None,
             restored: false,
+            unverified_download: false,
             reservation: None,
         }
     }
@@ -116,7 +119,7 @@ enum RemoveTransfer {
     ForgetLocalRecord,
 }
 
-type TransferResult = Result<Result<Option<(u64, String)>, String>, tokio::task::JoinError>;
+type TransferResult = Result<Result<Option<(u64, PathBuf)>, String>, tokio::task::JoinError>;
 
 struct ActiveUpload {
     handle: TransferHandle,
@@ -203,7 +206,7 @@ impl Transfers {
                 .is_some_and(|upload| matches!(upload.handle.state(), CoreTransferState::Queued))
             {
                 self.uploads.remove(&row.id);
-                row.state = TransferState::Paused;
+                row.state = TransferState::WaitingForConnection;
             }
             if row
                 .reservation
@@ -211,7 +214,7 @@ impl Transfers {
                 .is_some_and(|job| job.lease.is_some())
             {
                 row.reservation = None;
-                row.state = TransferState::Paused;
+                row.state = TransferState::WaitingForConnection;
             }
         }
     }
@@ -257,7 +260,7 @@ impl Transfers {
                 relay_name: record.relay_name,
             };
             if let Some(row) = self.rows.iter_mut().rev().find(|row| {
-                row.transfer == transfer && !matches!(row.state, TransferState::Completed(_))
+                row.transfer == transfer && !matches!(row.state, TransferState::Completed(..))
             }) {
                 row.checkpoint = Some(record.id);
                 if row.can_resume_upload() {
@@ -276,6 +279,7 @@ impl Transfers {
                 progress: Arc::new(Mutex::new(progress)),
                 checkpoint: Some(record.id),
                 restored: true,
+                unverified_download: false,
                 reservation: None,
             });
         }
@@ -283,6 +287,59 @@ impl Transfers {
 }
 
 impl FilesWindow {
+    pub(super) fn resume_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A manual pause stays paused, including checkpoints rediscovered on disk.
+        for index in 0..self.transfers.rows.len() {
+            if self.transfers.rows[index].state == TransferState::WaitingForConnection {
+                self.start_transfer(index, None, false, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn transfer_status(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let count = self.active_transfers();
+        if count == 0 {
+            return None;
+        }
+        let mut done = 0_u128;
+        let mut total = Some(0_u128);
+        for task in self.transfers.rows.iter().filter(|t| t.active()) {
+            let progress = task.progress.lock().unwrap();
+            done += u128::from(progress.bytes);
+            total = total
+                .zip(progress.total)
+                .map(|(sum, n)| sum + u128::from(n));
+        }
+        let percent = total.filter(|n| *n > 0).map(|n| (100 * done / n).min(100));
+        let focus = self.list_focus.clone();
+        let id = cx.entity_id();
+        let label = format!("{} · {count}", tr("sidebar-transfers"));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div().w_12().child(
+                        gpui_kit::component::progress::Progress::new("files-active-progress")
+                            .xsmall()
+                            .accessibility_label(label.clone())
+                            .loading(percent.is_none())
+                            .value(percent.unwrap_or_default() as f32),
+                    ),
+                )
+                .child(
+                    crate::ui::button("files-active-transfers", true)
+                        .ghost()
+                        .xsmall()
+                        .label(percent.map_or_else(|| label.clone(), |p| format!("{label} · {p}%")))
+                        .on_click(move |_, window, cx| {
+                            focus.dispatch_action(&crate::app::TransfersFor(id), window, cx)
+                        }),
+                ),
+        )
+    }
+
     pub(crate) fn active_transfers(&self) -> usize {
         self.transfers
             .rows
@@ -426,7 +483,7 @@ impl FilesWindow {
                         row.reservation.as_mut().unwrap().lease = Some(lease);
                     } else {
                         row.reservation = None;
-                        row.state = TransferState::Paused;
+                        row.state = TransferState::WaitingForConnection;
                     }
                 }
                 Err(error) => {
@@ -571,6 +628,8 @@ impl FilesWindow {
         let progress = Arc::new(Mutex::new(initial));
         row.state = TransferState::Running;
         row.progress = progress.clone();
+        let attempt = Arc::downgrade(&progress);
+        let connection = self.backend.closed.clone();
         row.restored = false;
         // Keep the latest counters at network speed and repaint at a fixed rate.
         let report = move |bytes, total| {
@@ -589,7 +648,7 @@ impl FilesWindow {
                 directory,
                 relay_name,
             } => {
-                let uploaded = name.clone();
+                let uploaded = PathBuf::from(&name);
                 let (sender, removed) = tokio::sync::oneshot::channel();
                 let handle = match backend
                     .schedule_upload(local, directory, relay_name, report, removed, prepared)
@@ -636,6 +695,7 @@ impl FilesWindow {
                     None => {
                         let id = Uuid::new_v4();
                         row.checkpoint = Some(id);
+                        row.unverified_download = true;
                         (id, DownloadAttempt::New(id))
                     }
                 };
@@ -644,9 +704,6 @@ impl FilesWindow {
                     backend
                         .run_download(attempt, remote, name, directory, report, paused)
                         .await
-                        .map(|result| {
-                            result.map(|(bytes, path)| (bytes, path.display().to_string()))
-                        })
                 });
                 self.transfers
                     .track_download(id, sender, task.abort_handle());
@@ -688,9 +745,7 @@ impl FilesWindow {
                     biased;
                     result = &mut task => break result,
                     _ = cx.background_executor().timer(Duration::from_millis(500)) => {
-                        if this.update(cx, |view, cx| {
-                            if view.transfers.visible { cx.notify(); }
-                        }).is_err() {
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
                             return;
                         }
                     }
@@ -698,7 +753,13 @@ impl FilesWindow {
             };
             let _ = cx.update(|window, cx| {
                 this.update(cx, |this, cx| {
-                    this.finish_transfer(row_id, result, window, cx);
+                    // A queued worker can finish cancelling after this row was restarted.
+                    if this.transfers.rows.iter().any(|row| {
+                        row.id == row_id && attempt.ptr_eq(&Arc::downgrade(&row.progress))
+                    }) {
+                        let replaced = !connection.same_channel(&this.backend.closed);
+                        this.finish_transfer(row_id, result, replaced, window, cx);
+                    }
                 })
             });
         })
@@ -710,14 +771,19 @@ impl FilesWindow {
         &mut self,
         row_id: Uuid,
         result: TransferResult,
+        replaced: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.transfers.uploads.remove(&row_id);
+        let user_stopped = self
+            .transfers
+            .uploads
+            .remove(&row_id)
+            .is_some_and(|upload| upload.control.is_none());
         if self.closing {
             return;
         }
-        let connected = self.connected();
+        let connected = self.connected() && !replaced;
         let Some(index) = self.transfers.rows.iter().position(|row| row.id == row_id) else {
             return;
         };
@@ -738,7 +804,11 @@ impl FilesWindow {
         });
         let message = match result {
             Ok(None) if row.state == TransferState::Pausing || !connected => {
-                row.state = TransferState::Paused;
+                row.state = if !connected && !user_stopped && row.state != TransferState::Pausing {
+                    TransferState::WaitingForConnection
+                } else {
+                    TransferState::Paused
+                };
                 tr_args(
                     if upload {
                         "files-upload-paused"
@@ -761,13 +831,17 @@ impl FilesWindow {
                         "files-downloaded"
                     },
                     bytes,
-                    &[("name", &destination)],
+                    &[("name", &destination.to_string_lossy())],
                 );
                 row.progress
                     .lock()
                     .unwrap()
                     .report(bytes, Some(bytes), Instant::now());
-                row.state = TransferState::Completed(message.clone());
+                if !upload {
+                    self.last_download = Some((message.clone(), destination.clone()));
+                }
+                row.state =
+                    TransferState::Completed(message.clone(), (!upload).then_some(destination));
                 row.checkpoint = None;
                 if let Transfer::Upload { directory, .. } = &row.transfer
                     && let Some(current) = &self.directory
@@ -786,7 +860,7 @@ impl FilesWindow {
                     },
                     &[("name", &name), ("error", &detail)],
                 );
-                row.state = if !upload && !connected {
+                row.state = if !connected && !user_stopped && row.state != TransferState::Pausing {
                     TransferState::WaitingForConnection
                 } else {
                     TransferState::Failed(detail)
@@ -794,6 +868,9 @@ impl FilesWindow {
                 message
             }
         };
+        if replaced && self.connected() {
+            self.resume_waiting(window, cx);
+        }
         if connected && self.operation.is_none() {
             self.status = message;
         }
@@ -931,7 +1008,8 @@ impl FilesWindow {
                     if let Some(row) = self.transfers.rows.iter_mut().find(|row| matches(row)) {
                         row.checkpoint = None;
                         row.restored = false;
-                        row.state = TransferState::Completed(message);
+                        self.last_download = Some((message.clone(), path.clone()));
+                        row.state = TransferState::Completed(message, Some(path));
                     }
                 } else {
                     self.transfers.rows.retain(|row| !matches(row));

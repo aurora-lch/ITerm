@@ -20,11 +20,12 @@ use gpui_kit::{
     Window,
     base::motion::{Interpolate, Transition, TransitionState},
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Icon, Sizable, WindowExt,
         button::ButtonVariants,
         empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         input::{Input, InputEvent, InputState},
         label::Label,
+        notification::Notification,
         scroll::{ScrollableElement, Scrollbar},
         spinner::Spinner,
         tooltip::Tooltip,
@@ -64,7 +65,29 @@ pub enum InitialDirectory {
     FromShell(Option<String>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Permissions,
+}
+
+#[derive(Clone, Copy)]
+enum History {
+    Back,
+    Forward,
+}
+
 pub struct FilesWindow {
+    back: Vec<String>,
+    forward: Vec<String>,
+    navigating: Option<History>,
+    editing_path: bool,
+    sort: SortColumn,
+    descending: bool,
+    last_download: Option<(String, PathBuf)>,
     endpoint: String,
     backend: FilesBackend,
     directory: Option<String>,
@@ -117,24 +140,13 @@ impl FilesWindow {
                         }
                         _ => value.to_string(),
                     };
+                    this.editing_path = false;
+                    this.list_focus.focus(window, cx);
                     this.list(path, None, window, cx);
                 }
             });
 
-        let mut closed = backend.closed.clone();
-        let disconnect = cx.spawn_in(window, async move |this, cx| {
-            let _ = closed
-                .wait_for(|state| *state != ConnectionState::Connected)
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                // The transfer worker cancels its network I/O on disconnect. Let it finish
-                // reporting the outcome of local publication after a successful SFTP CLOSE.
-                this.operation = None;
-                this.transfers.release_queue();
-                this.status = tr("files-disconnected");
-                cx.notify();
-            });
-        });
+        let disconnect = Self::watch_disconnect(&backend, window, cx);
         cx.defer_in(window, move |this, window, cx| match initial_directory {
             InitialDirectory::Default => this.list(".".into(), None, window, cx),
             InitialDirectory::FromShell(Some(path)) => {
@@ -148,6 +160,13 @@ impl FilesWindow {
             ),
         });
         Self {
+            back: Vec::new(),
+            forward: Vec::new(),
+            navigating: None,
+            editing_path: false,
+            sort: SortColumn::Name,
+            descending: false,
+            last_download: None,
             endpoint: backend.host.clone(),
             backend,
             directory: None,
@@ -166,6 +185,44 @@ impl FilesWindow {
             status: String::new(),
             _disconnect: disconnect,
         }
+    }
+
+    fn watch_disconnect(
+        backend: &FilesBackend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let mut closed = backend.closed.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let _ = closed
+                .wait_for(|state| *state != ConnectionState::Connected)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // The transfer worker cancels its network I/O on disconnect. Let it finish
+                // reporting the outcome of local publication after a successful SFTP CLOSE.
+                this.operation = None;
+                this.transfers.release_queue();
+                this.status = tr("files-disconnected");
+                cx.notify();
+            });
+        })
+    }
+
+    pub(crate) fn reconnect(
+        &mut self,
+        backend: FilesBackend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._disconnect = Self::watch_disconnect(&backend, window, cx);
+        self.backend = backend;
+        self.resume_waiting(window, cx);
+        self.list(
+            self.directory.clone().unwrap_or_else(|| ".".into()),
+            None,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn with_endpoint(mut self, endpoint: String) -> Self {
@@ -232,8 +289,79 @@ impl FilesWindow {
         }
     }
 
-    fn apply_listing(&mut self, directory: String, entries: Vec<RemoteEntry>) {
+    fn navigate(&mut self, direction: History, window: &mut Window, cx: &mut Context<Self>) {
+        let stack = match direction {
+            History::Back => &self.back,
+            History::Forward => &self.forward,
+        };
+        if self.ready()
+            && let Some(path) = stack.last().cloned()
+        {
+            self.navigating = Some(direction);
+            self.list(path, None, window, cx);
+        }
+    }
+
+    fn sort_entries(&self, entries: &mut [RemoteEntry]) {
+        entries.sort_by(|a, b| {
+            let order = match self.sort {
+                SortColumn::Name => a.name.cmp(&b.name),
+                SortColumn::Size => a.size.cmp(&b.size),
+                SortColumn::Modified => a.modified.cmp(&b.modified),
+                SortColumn::Permissions => a.permissions.cmp(&b.permissions),
+            }
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path));
+            b.kind
+                .is_dir()
+                .cmp(&a.kind.is_dir())
+                .then(if self.descending {
+                    order.reverse()
+                } else {
+                    order
+                })
+        });
+    }
+
+    fn sort_by(&mut self, column: SortColumn, cx: &mut Context<Self>) {
+        self.descending = self.sort == column && !self.descending;
+        self.sort = column;
+        let selected = self.selected_entry().map(|e| e.path.clone());
+        let mut entries = std::mem::take(&mut self.entries);
+        self.sort_entries(&mut entries);
+        self.entries = entries;
+        if let Some(path) = selected
+            && let Some(ix) = self.entries.iter().position(|e| e.path == path)
+        {
+            let row = ix + self.first_entry_row();
+            self.selected_row = Some(row);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn apply_listing(&mut self, directory: String, mut entries: Vec<RemoteEntry>) {
+        if self.sort != SortColumn::Name || self.descending {
+            self.sort_entries(&mut entries);
+        }
+        let navigation = self.navigating.take();
         if self.directory.as_ref() != Some(&directory) {
+            if let Some(current) = self.directory.take() {
+                match navigation {
+                    Some(History::Back) => {
+                        self.back.pop();
+                        self.forward.push(current);
+                    }
+                    Some(History::Forward) => {
+                        self.forward.pop();
+                        self.back.push(current);
+                    }
+                    None => {
+                        self.forward.clear();
+                        self.back.push(current);
+                    }
+                }
+            }
             self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
             self.selected_row = None;
         } else if let Some(previous) = self.selected_entry() {
@@ -333,6 +461,8 @@ impl FilesWindow {
             return;
         }
         let reported = fallback_to_default.then(|| path.clone());
+        let retry = path.clone();
+        self.editing_path = false;
         self.status = transfer_result.clone().unwrap_or_default();
         let refreshing = self.directory.as_ref() == Some(&path);
         let backend = self.backend.clone();
@@ -350,6 +480,7 @@ impl FilesWindow {
                         this.status = transfer_result.unwrap_or_default();
                     }
                     Err(error) => {
+                        let direction = this.navigating.take();
                         if let Some(path) = reported {
                             let notice = tr_args(
                                 "files-reported-directory-error",
@@ -365,6 +496,7 @@ impl FilesWindow {
                             ),
                             None => tr_args("files-load-error", &[("error", &error)]),
                         };
+                        this.notify_listing_error(retry, direction, window, cx);
                     }
                 }
                 let path = display_remote_path(this.directory.as_deref().unwrap_or_default());
@@ -376,6 +508,40 @@ impl FilesWindow {
             window,
             cx,
         );
+    }
+
+    fn notify_listing_error(
+        &self,
+        retry: String,
+        direction: Option<History>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.weak_entity();
+        let notification = Notification::error(self.status.clone()).action(move |_, _, cx| {
+            let panel = panel.clone();
+            let path = retry.clone();
+            crate::ui::button("retry-listing", true)
+                .small()
+                .label(tr("files-retry"))
+                .on_click(cx.listener(move |toast, _, window, cx| {
+                    toast.dismiss(window, cx);
+                    let _ = panel.update(cx, |files, cx| {
+                        if !files.ready() {
+                            return;
+                        }
+                        files.navigating = direction.filter(|dir| {
+                            let stack = match dir {
+                                History::Back => &files.back,
+                                History::Forward => &files.forward,
+                            };
+                            stack.last() == Some(&path)
+                        });
+                        files.list(path.clone(), None, window, cx);
+                    });
+                }))
+        });
+        window.push_notification(notification, cx);
     }
 
     fn can_choose_upload(&self) -> bool {
@@ -612,8 +778,8 @@ fn entry_name(full_name: SharedString) -> impl IntoElement {
 fn entry_columns(
     width_in_rems: f32,
     name: Div,
-    size: String,
-    modified: String,
+    size: impl IntoElement,
+    modified: impl IntoElement,
     permissions: impl IntoElement,
 ) -> Div {
     div()
@@ -640,8 +806,7 @@ fn entry_columns(
             row.child(
                 div()
                     .id("modified-column")
-                    .w_32()
-                    .when(width_in_rems >= 40., |col| col.w(gpui_kit::relative(0.24)))
+                    .w(gpui_kit::rems(9.))
                     .flex_shrink_0()
                     .child(modified)
                     .test_support(),
@@ -649,8 +814,7 @@ fn entry_columns(
             .child(
                 div()
                     .id("permissions-column")
-                    .w_24()
-                    .when(width_in_rems >= 40., |col| col.w(gpui_kit::relative(0.17)))
+                    .w(gpui_kit::rems(7.))
                     .flex_shrink_0()
                     .child(permissions)
                     .test_support(),
@@ -697,6 +861,116 @@ impl Render for FilesWindow {
 }
 
 impl FilesWindow {
+    fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ready() {
+            return;
+        }
+        self.editing_path = true;
+        self.path_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn path_field(&self, width: f32, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        if self.editing_path || self.directory.is_none() {
+            return Input::new(&self.path_input)
+                .id("files-path")
+                .aria_label(tr("files-path"))
+                .font_family(cx.theme().mono_font_family.clone())
+                .disabled(!self.ready())
+                .into_any_element();
+        }
+        let directory = self.directory.as_deref().unwrap_or("/");
+        let mut segments = vec![("/", "/")];
+        for (ix, _) in directory
+            .match_indices('/')
+            .skip(1)
+            .chain(std::iter::once((directory.len(), "/")))
+        {
+            let path = &directory[..ix];
+            let label = path.rsplit('/').next().unwrap_or_default();
+            if !label.is_empty() {
+                segments.push((label, path));
+            }
+        }
+        let mac = cx.platform_info().os == gpui_kit::OperatingSystem::Mac;
+        let shortcut = if mac { "⌘L" } else { "Ctrl L" };
+        div()
+            .id("files-path")
+            .test_support()
+            .aria_label(tr("files-path"))
+            .track_focus(&self.path_input.focus_handle(cx))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "enter" {
+                        this.edit_path(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .flex()
+            .items_center()
+            .w_full()
+            .h_8()
+            .min_w_0()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().list_head)
+            .border_1()
+            .border_color(cx.theme().border)
+            .px_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .overflow_x_scrollbar()
+                    .children(segments.into_iter().enumerate().map(|(ix, (label, path))| {
+                        let target = path.to_owned();
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .when(ix > 0, |seg| {
+                                seg.child(
+                                    Icon::new(Glyph::ChevronRight)
+                                        .xsmall()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                            })
+                            .child(
+                                crate::ui::button(format!("crumb-{path}"), self.ready())
+                                    .small()
+                                    .ghost()
+                                    .px_1()
+                                    .label(display_remote_path(label))
+                                    .when(path == directory, |b| {
+                                        b.font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.ready() {
+                                            this.list(target.clone(), None, window, cx);
+                                        }
+                                    })),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_4()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .when(width > 42., |space| space.child(shortcut)),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.edit_path(window, cx)))
+            .into_any_element()
+    }
+
     fn render_browser(
         &mut self,
         width_in_rems: f32,
@@ -706,11 +980,11 @@ impl FilesWindow {
         let ready = self.ready();
         let has_parent = self.parent_directory().is_some();
         let listing = matches!(self.operation, Some(Operation::Listing { .. }));
-        let narrow = width_in_rems < 24.;
-        let show_upload_label = width_in_rems >= 34.;
+        let narrow = width_in_rems < 33.;
         let icon_button = |id: &'static str, icon, enabled| {
             let label = tr(id);
             crate::ui::button(id, enabled)
+                .small()
                 .ghost()
                 .icon(icon)
                 .accessibility_label(label.clone())
@@ -720,31 +994,43 @@ impl FilesWindow {
             .flex()
             .min_w_0()
             .items_center()
-            .gap_2()
+            .gap_1()
             .when(!narrow, |row| row.flex_1())
+            .child(
+                icon_button(
+                    "files-back",
+                    Glyph::ArrowLeft,
+                    ready && !self.back.is_empty(),
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.navigate(History::Back, window, cx)),
+                ),
+            )
+            .child(
+                icon_button(
+                    "files-forward",
+                    Glyph::ArrowRight,
+                    ready && !self.forward.is_empty(),
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.navigate(History::Forward, window, cx)),
+                ),
+            )
             .child(
                 icon_button("files-up", Glyph::ArrowUp, ready && has_parent)
                     .on_click(cx.listener(|this, _, window, cx| this.open_row(None, window, cx))),
             )
             .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mx_1()
+                    .child(self.path_field(width_in_rems, cx)),
+            )
+            .child(
                 icon_button("files-refresh", Glyph::RefreshCw, ready).on_click(cx.listener(
                     |this, _, window, cx| this.command(file_actions::Command::Refresh, window, cx),
                 )),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.path_input)
-                        .id("files-path")
-                        .aria_label(tr("files-path"))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .prefix(
-                            Icon::new(Glyph::Folder)
-                                .small()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .bg(cx.theme().muted)
-                        .disabled(!ready),
-                ),
             );
         let toolbar = div()
             .flex()
@@ -770,41 +1056,88 @@ impl FilesWindow {
                 .on_click(cx.listener(|this, _, window, cx| this.choose_download(window, cx))),
             )
             .child(
-                icon_button("files-upload", Glyph::Upload, self.can_choose_upload())
-                    .bg(cx.theme().accent)
-                    .text_color(cx.theme().accent_foreground)
-                    .when(show_upload_label, |button| {
-                        button.label(tr("files-picker-upload"))
-                    })
+                crate::ui::button("files-upload", self.can_choose_upload())
+                    .small()
+                    .icon(Glyph::Upload)
+                    .label(tr("files-upload"))
                     .on_click(cx.listener(|this, _, window, cx| this.choose_upload(window, cx))),
             );
 
+        let focus = self.list_focus.clone();
+        let panel = cx.entity_id();
         let footer = crate::ui::status_bar(cx)
             .id("files-session-status")
             .test_support()
             .child(crate::ui::endpoint_status(
-                "SFTP",
                 &self.endpoint,
                 self.connected(),
                 cx,
             ))
-            .when(width_in_rems >= 21., |bar| {
-                bar.child(tr_count("files-count", self.entries.len() as u64, &[]))
-            })
-            .when(width_in_rems >= 31., |bar| {
-                bar.when_some(
-                    self.selected_file().and_then(|file| file.size),
-                    |bar, bytes| {
-                        bar.child(
-                            div()
-                                .pl_3()
-                                .border_l_1()
-                                .border_color(cx.theme().border)
-                                .child(tr_args("files-selection", &[("size", &file_size(bytes))])),
-                        )
-                    },
+            .when(!self.connected(), |bar| {
+                bar.child(
+                    crate::ui::button("files-reconnect", true)
+                        .xsmall()
+                        .label(tr("session-reconnect"))
+                        .on_click(move |_, window, cx| {
+                            focus.dispatch_action(&crate::app::ReconnectFiles(panel), window, cx)
+                        }),
                 )
-            });
+            })
+            .when(
+                width_in_rems >= 26. && (width_in_rems >= 48. || self.status.is_empty()),
+                |bar| bar.child(tr_count("files-count", self.entries.len() as u64, &[])),
+            )
+            .when(
+                width_in_rems >= 40. && (width_in_rems >= 61. || self.status.is_empty()),
+                |bar| {
+                    bar.when_some(
+                        self.selected_file().and_then(|file| file.size),
+                        |bar, bytes| {
+                            bar.child(
+                                div()
+                                    .pl_3()
+                                    .border_l_1()
+                                    .border_color(cx.theme().border)
+                                    .child(tr_args(
+                                        "files-selection",
+                                        &[("size", &file_size(bytes))],
+                                    )),
+                            )
+                        },
+                    )
+                },
+            );
+        let message = self.status.clone();
+        let footer = footer
+            .when(!message.is_empty(), |bar| {
+                bar.child(
+                    div()
+                        .id("files-status")
+                        .test_support()
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(message.clone())
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
+                        .child(self.status.clone()),
+                )
+            })
+            .when_some(
+                self.last_download
+                    .as_ref()
+                    .filter(|(message, _)| message == &self.status),
+                |bar, (_, path)| {
+                    let path = path.clone();
+                    bar.child(
+                        crate::ui::button("show-download", true)
+                            .ghost()
+                            .xsmall()
+                            .label(crate::ui::show_folder_label())
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    )
+                },
+            )
+            .when_some(self.transfer_status(cx), |bar, button| bar.child(button));
         let column_right_padding = Scrollbar::width() + window.rem_size() * 0.75;
         let first_entry = usize::from(has_parent);
         let row_count = first_entry + self.entries.len();
@@ -828,7 +1161,7 @@ impl FilesWindow {
                             .aria_position_in_set(row_index + 1)
                             .aria_size_of_set(row_count)
                             .w_full()
-                            .h_8()
+                            .h(gpui_kit::rems(1.875))
                             .pl_5()
                             .pr(column_right_padding)
                             .flex()
@@ -862,10 +1195,10 @@ impl FilesWindow {
                                 .test_support();
                         };
                         let entry = &this.entries[index];
-                        let (icon, kind, tint) = if entry.kind.is_dir() {
-                            (Glyph::Folder, "files-kind-folder", cx.theme().primary)
+                        let (icon, kind) = if entry.kind.is_dir() {
+                            (Glyph::Folder, "files-kind-folder")
                         } else if entry.kind.is_file() {
-                            let (glyph, color) = match entry
+                            let glyph = match entry
                                 .name
                                 .rsplit('.')
                                 .next()
@@ -874,26 +1207,32 @@ impl FilesWindow {
                                 .as_str()
                             {
                                 "zip" | "gz" | "bz2" | "xz" | "tar" | "7z" | "tgz" | "zst" => {
-                                    (Glyph::Archive, cx.theme().warning)
+                                    Glyph::Archive
                                 }
-                                "md" | "log" | "txt" | "rst" => (Glyph::Text, cx.theme().info),
+                                "md" | "log" | "txt" | "rst" => Glyph::Text,
                                 "rs" | "js" | "ts" | "go" | "py" | "swift" | "html" | "css"
-                                | "json" | "yaml" | "yml" => (Glyph::Code, cx.theme().primary),
-                                "sh" | "bash" | "ps1" => (Glyph::Terminal, cx.theme().success),
-                                "toml" | "ini" | "conf" => (Glyph::Settings, cx.theme().warning),
-                                "lock" | "pem" | "key" => {
-                                    (Glyph::Lock, cx.theme().muted_foreground)
-                                }
-                                _ => (Glyph::File, cx.theme().muted_foreground),
+                                | "json" | "yaml" | "yml" => Glyph::Code,
+                                "sh" | "bash" | "ps1" => Glyph::Terminal,
+                                "toml" | "ini" | "conf" => Glyph::Settings,
+                                "lock" | "pem" | "key" => Glyph::Lock,
+                                _ => Glyph::File,
                             };
-                            (glyph, "files-kind-file", color)
+                            (glyph, "files-kind-file")
                         } else {
-                            (Glyph::Info, "files-kind-other", cx.theme().muted_foreground)
+                            (Glyph::Info, "files-kind-other")
+                        };
+                        let tint = if selected {
+                            cx.theme().accent_foreground
+                        } else {
+                            cx.theme().muted_foreground
                         };
                         let name = div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .when(entry.kind.is_dir(), |name| {
+                                name.font_weight(gpui_kit::FontWeight::MEDIUM)
+                            })
                             .child(Icon::new(icon).small().text_color(tint))
                             .child(entry_name(entry.name.clone().into()));
                         let size = if entry.kind.is_file() {
@@ -922,7 +1261,10 @@ impl FilesWindow {
                         .child(entry_columns(
                             width_in_rems,
                             name,
-                            size.unwrap_or_else(|| "—".into()),
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .child(size.unwrap_or_else(|| "—".into())),
                             modified.unwrap_or_else(|| "—".into()),
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())
@@ -975,6 +1317,19 @@ impl FilesWindow {
                 )
             });
 
+        let header = |id: &'static str, key, column| {
+            let label = tr(key);
+            crate::ui::button(id, true)
+                .ghost()
+                .xsmall()
+                .px_0()
+                .label(label.clone())
+                .tooltip(label)
+                .when(self.sort == column, |b| {
+                    b.child(if self.descending { "↓" } else { "↑" })
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx)))
+        };
         let table = crate::ui::content_surface(cx)
             .flex()
             .flex_col()
@@ -985,7 +1340,7 @@ impl FilesWindow {
                     .bg(cx.theme().list_head)
                     .pl_5()
                     .pr(column_right_padding)
-                    .py_2()
+                    .py_1()
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(cx.theme().muted_foreground)
@@ -993,10 +1348,26 @@ impl FilesWindow {
                     .border_color(cx.theme().border)
                     .child(entry_columns(
                         width_in_rems,
-                        div().child(tr("files-name")),
-                        tr("files-size"),
-                        tr("files-modified"),
-                        tr("files-permissions"),
+                        div().pl_6().flex().child(header(
+                            "sort-name",
+                            "files-name",
+                            SortColumn::Name,
+                        )),
+                        div().flex().justify_end().child(header(
+                            "sort-size",
+                            "files-size",
+                            SortColumn::Size,
+                        )),
+                        div().flex().child(header(
+                            "sort-modified",
+                            "files-modified",
+                            SortColumn::Modified,
+                        )),
+                        div().flex().child(header(
+                            "sort-permissions",
+                            "files-permissions",
+                            SortColumn::Permissions,
+                        )),
                     ))
                     .test_support(),
             )
@@ -1005,6 +1376,43 @@ impl FilesWindow {
         div()
             .size_full()
             .map(|panel| Self::upload_drop_target(panel, cx.weak_entity()))
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    let mac = cx.platform_info().os == gpui_kit::OperatingSystem::Mac;
+                    let command = if mac {
+                        key.modifiers.platform
+                    } else {
+                        key.modifiers.control
+                    };
+                    match key.key.as_str() {
+                        "l" if command => this.edit_path(window, cx),
+                        "escape" if this.editing_path => {
+                            this.editing_path = false;
+                            this.path_edited = false;
+                            let value =
+                                display_remote_path(this.directory.as_deref().unwrap_or_default());
+                            this.path_input
+                                .update(cx, |input, cx| input.set_value(value, window, cx));
+                            this.list_focus.focus(window, cx);
+                            cx.notify();
+                        }
+                        "[" if command => this.navigate(History::Back, window, cx),
+                        "]" if command => this.navigate(History::Forward, window, cx),
+                        "left" if !mac && key.modifiers.alt => {
+                            this.navigate(History::Back, window, cx)
+                        }
+                        "right" if !mac && key.modifiers.alt => {
+                            this.navigate(History::Forward, window, cx)
+                        }
+                        "up" if (mac && command) || (!mac && key.modifiers.alt) => {
+                            this.open_row(None, window, cx)
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .flex()
             .flex_col()
             .bg(cx.theme().background)
@@ -1015,7 +1423,7 @@ impl FilesWindow {
                     .flex()
                     .gap_2()
                     .px_3()
-                    .py_3()
+                    .py_1p5()
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -1035,25 +1443,6 @@ impl FilesWindow {
             .child(table)
             .child(footer)
             .children(ContextPopup::overlay(&mut self.file_menu, window, cx))
-            .when(!self.status.is_empty(), |view| {
-                view.child(
-                    div()
-                        .h_auto()
-                        .max_h_16()
-                        .flex_shrink_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div()
-                                .id("files-status")
-                                .role(gpui_kit::Role::Status)
-                                .aria_label(self.status.clone())
-                                .px_3()
-                                .pb_2()
-                                .child(self.status.clone())
-                                .test_support(),
-                        ),
-                )
-            })
     }
 }
 
@@ -1210,7 +1599,7 @@ mod tests {
                         let button = window.find(id);
                         assert_eq!(button.label(), Some(tr(id).as_str()));
                         let size = button.bounds().size;
-                        if id == "files-upload" && width / base_font >= 34. {
+                        if id == "files-upload" {
                             assert!(size.width > size.height, "room for the upload label");
                         } else {
                             assert_eq!(size.width, size.height, "{id} should be an icon button");
@@ -1229,7 +1618,7 @@ mod tests {
                             );
                         }
                         let row = window.find(row_id).bounds();
-                        assert_eq!(row.size.height, px(base_font * 2.));
+                        assert_eq!(row.size.height, px(base_font * 1.875));
                         assert_eq!((row.left(), row.right()), (header.left(), header.right()));
                     }
                 })
@@ -1361,7 +1750,7 @@ mod tests {
                 let last = "/file-09999";
                 assert!(window.try_find(last).is_none());
                 let max_visible = (f32::from(bounds.size.height)
-                    / f32::from(window.rem_size() * 2.))
+                    / f32::from(window.rem_size() * 1.875))
                 .ceil() as usize
                     + 1;
                 assert!(window.find_all("entry-name").len() <= max_visible);
@@ -1383,6 +1772,37 @@ mod tests {
                 assert!(view.read(cx).selected_row.is_none());
             })
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sorting_preserves_selection_and_survives_refresh(cx: &mut TestAppContext) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let (server, _session, handle, view) = open(Behavior::Normal, &runtime, cx);
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("/large.bin".into(), vec![1; 4096]);
+        click(handle, "files-refresh", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        click(handle, "/hello.bin", cx);
+        for descending in [false, true] {
+            click(handle, "sort-size", cx);
+            click(handle, "files-refresh", cx);
+            wait_for_directory("/", &view, &runtime, cx);
+            cx.update(|cx| {
+                let panel = view.read(cx);
+                assert_eq!(panel.selected_file().unwrap().path, "/hello.bin");
+                let pos = |path| {
+                    panel
+                        .entries
+                        .iter()
+                        .position(|entry| entry.path == path)
+                        .unwrap()
+                };
+                assert_eq!(pos("/large.bin") < pos("/hello.bin"), descending);
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -1408,6 +1828,11 @@ mod tests {
         double_click(handle, "/nested", cx);
         wait_for_directory("/nested", &view, &runtime, cx);
         assert_eq!(path_text(cx), "/nested");
+        click(handle, "files-back", cx);
+        wait_for_directory("/", &view, &runtime, cx);
+        assert_eq!(path_text(cx), "/");
+        click(handle, "files-forward", cx);
+        wait_for_directory("/nested", &view, &runtime, cx);
         enter_path("..", cx);
         wait_for_directory("/", &view, &runtime, cx);
         assert_eq!(path_text(cx), "/");
@@ -1534,11 +1959,15 @@ mod tests {
                 window.render_frame(cx);
                 let length = server.files.lock().unwrap()["/hello.bin"].len();
                 let expected = format!("0 B / {length} B (0%) · Download 0 B/s");
-                assert!(
-                    gpui_kit::base::test_support::texts(window)
-                        .iter()
-                        .any(|text| text.visible() && text.text() == expected.as_str())
-                );
+                let texts = gpui_kit::base::test_support::texts(window);
+                for value in [format!("0 B / {length} B"), "0%".into(), "0 B/s".into()] {
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|text| text.visible() && text.text() == value.as_str()),
+                        "{value}"
+                    );
+                }
                 assert_eq!(
                     window.find(("files-task-metrics", 0usize)).value(),
                     Some(expected.as_str())

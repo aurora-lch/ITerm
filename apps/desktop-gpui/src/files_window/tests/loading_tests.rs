@@ -90,7 +90,9 @@ fn initial_directory_failure_can_be_retried_in_the_same_file_tab(cx: &mut TestAp
     }
     std::fs::create_dir(&home).unwrap();
     std::fs::write(home.join("restored.txt"), []).unwrap();
-    click(handle, "files-refresh", cx);
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    click(handle, "retry-listing", cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert!(cx.update(|cx| {
         view.read(cx)

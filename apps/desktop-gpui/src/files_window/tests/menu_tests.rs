@@ -604,8 +604,8 @@ fn right_clicked_file_downloads_to_the_directory_chosen_in_settings(cx: &mut Tes
     let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
     let (settings, _) = cx
         .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(SettingsPage::new)
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| SettingsPage::new(window, cx))
             })
         })
         .unwrap();

@@ -1,12 +1,9 @@
 use super::*;
-use crate::{
-    icons::{self, Glyph},
-    saved_connections::SavedConnection,
-};
+use crate::{icons::Glyph, saved_connections::SavedConnection};
 use gpui_kit::{
-    Action, Div, FontWeight,
+    Action, CursorStyle, Div, Focusable, FontWeight, MouseButton,
     component::{
-        Placement, Selectable, Sizable, ThemeMode, button::ButtonVariants,
+        Icon, Placement, Selectable, Sizable, button::ButtonVariants, input::Input,
         scroll::ScrollableElement,
     },
     rems,
@@ -59,9 +56,20 @@ impl Desktop {
         }
     }
 
+    pub(super) fn profile_counts(&self, cx: &App) -> HashMap<uuid::Uuid, usize> {
+        let mut counts = HashMap::new();
+        for tab in self.groups.iter().flat_map(|group| &group.tabs) {
+            if let Some(id) = tab.profile_id {
+                *counts.entry(id).or_default() += usize::from(tab.view.online(cx));
+            }
+        }
+        counts
+    }
+
     fn profile_button(
         &self,
         profile: &SavedConnection,
+        count: Option<usize>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = profile.id;
@@ -77,27 +85,49 @@ impl Desktop {
         } else {
             profile.name.clone()
         };
-        let label = if online.is_some() {
-            format!("{} · {}", profile.list_title(), tr("session-connected"))
-        } else {
-            profile.list_title()
-        };
+        let mut label = profile.list_title();
+        if let Some(n) = count {
+            label.push_str(" · ");
+            label.push_str(&tr(if n > 0 {
+                "session-connected"
+            } else {
+                "session-disconnected"
+            }));
+            if n > 0 {
+                label.push_str(" · ");
+                label.push_str(&tr_args("picker-tab-count", &[("count", &n.to_string())]));
+            }
+        }
         let pending = group
             .picker(group.active_pane)
             .is_some_and(|p| p.read(cx).has_selection());
         crate::ui::button(format!("quick-{id}"), online.is_some() || !pending)
             .ghost()
             .small()
+            .px_2()
+            .gap_2()
             .w_full()
-            .h_9()
-            .icon(Glyph::for_profile(&profile.name))
+            .h(rems(1.875))
+            .when(
+                group.selected() == online
+                    && online.is_some()
+                    && !group.showing_picker(group.active_pane),
+                |b| b.bg(cx.theme().list_hover),
+            )
             .accessibility_label(label.clone())
             .tooltip(label)
             .tooltip_placement(Placement::Right)
+            .child(Icon::new(Glyph::for_profile(&profile.name)).size_4())
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .when(online.is_some(), |b| {
-                b.child(div().size_1p5().rounded_full().bg(cx.theme().success))
-            })
+            .child(
+                div()
+                    .w_7()
+                    .flex()
+                    .justify_end()
+                    .when_some(count, |slot, n| {
+                        slot.child(crate::ui::status_dot(n > 0, cx))
+                    }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(tab) = online {
                     this.sidebar_open = false;
@@ -111,67 +141,143 @@ impl Desktop {
             }))
     }
 
+    fn add_profile(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        crate::ui::button("sidebar-new", true)
+            .small()
+            .ghost()
+            .icon(Glyph::Plus)
+            .accessibility_label(tr("menu-new"))
+            .tooltip_with_action(tr("menu-new"), &NewConnection, None)
+            .on_click(cx.listener(|this, _, window, cx| this.open_connection(window, cx)))
+    }
+
     fn quick_connections(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
+        let counts = self.profile_counts(cx);
+        let query = self.filter.read(cx).value().trim().to_lowercase();
+        let (open, saved): (Vec<_>, Vec<_>) = self
+            .quick_profiles
+            .iter()
+            .filter(|p| {
+                query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || p.address().to_lowercase().contains(&query)
+            })
+            .partition(|p| counts.get(&p.id).is_some_and(|n| *n > 0));
+        let limit = if query.is_empty() { 6 } else { saved.len() };
+        let heading = |key| {
+            div()
+                .px_2()
+                .mt_2()
+                .mb_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(tr(key))
+        };
         div()
             .flex()
             .flex_col()
-            .mt_3()
-            .pt_2()
-            .border_t_1()
-            .border_color(theme.sidebar_border)
+            .mt_4()
+            .gap_1()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .pl_2()
-                    .mb_1()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child(tr("picker-title")),
+                            .child(tr("sidebar-connections")),
+                    )
+                    .child(self.add_profile(cx)),
+            )
+            .child(
+                Input::new(&self.filter)
+                    .id("sidebar-filter")
+                    .small()
+                    .aria_label(tr("sidebar-filter"))
+                    .prefix(Icon::new(Glyph::Search).small())
+                    .cleanable(true)
+                    .when(query.is_empty(), |input| {
+                        input.suffix(div().text_xs().text_color(theme.muted_foreground).child(
+                            if cx.platform_info().os == OperatingSystem::Mac {
+                                "⌘K"
+                            } else {
+                                "Ctrl ⇧K"
+                            },
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .when(!open.is_empty(), |list| list.child(heading("sidebar-open")))
+                    .children(
+                        open.iter()
+                            .map(|p| self.profile_button(p, counts.get(&p.id).copied(), cx)),
+                    )
+                    .when(!saved.is_empty(), |list| {
+                        list.child(heading("sidebar-saved"))
+                    })
+                    .children(
+                        saved
+                            .iter()
+                            .take(limit)
+                            .map(|p| self.profile_button(p, counts.get(&p.id).copied(), cx)),
+                    )
+                    .when(
+                        open.is_empty() && saved.is_empty() && !query.is_empty(),
+                        |list| list.child(heading("picker-no-matches")),
                     )
                     .child(
-                        crate::ui::button("search-connections", true)
+                        crate::ui::button("all-connections", true)
                             .ghost()
                             .small()
-                            .icon(Glyph::Search)
-                            .accessibility_label(tr("picker-search"))
-                            .tooltip(tr("picker-search"))
+                            .h(rems(1.875))
+                            .w_full()
+                            .px_2()
+                            .gap_2()
+                            .text_color(theme.muted_foreground)
+                            .accessibility_label(tr("sidebar-all"))
+                            .child(div().w_4())
+                            .child(div().min_w_0().flex_1().truncate().child(tr("sidebar-all")))
+                            .child(
+                                div()
+                                    .w_7()
+                                    .text_right()
+                                    .text_xs()
+                                    .child(self.quick_profiles.len().to_string()),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.browse(None, window, cx)),
                             ),
                     ),
             )
-            .children(
-                self.quick_profiles
-                    .iter()
-                    .map(|profile| self.profile_button(profile, cx)),
-            )
-            .child(
-                crate::ui::button("all-connections", true)
-                    .ghost()
-                    .small()
-                    .h_9()
-                    .w_full()
-                    .icon(Glyph::ChevronRight)
-                    .text_color(theme.muted_foreground)
-                    .accessibility_label(tr("sidebar-all"))
-                    .child(div().min_w_0().flex_1().truncate().child(tr("sidebar-all")))
-                    .on_click(cx.listener(|this, _, window, cx| this.browse(None, window, cx))),
-            )
+    }
+
+    pub(super) fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::wide(window) {
+            self.sidebar_collapsed = false;
+        } else {
+            self.sidebar_open = true;
+        }
+        self.filter.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn sidebar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let expanded = self.expanded(window);
         let mac = cx.platform_info().os == OperatingSystem::Mac;
-        // The Alt shortcuts are wider than the single Command symbol.
-        let width = (window.viewport_size().width / window.rem_size() * 0.155)
-            .clamp(if mac { 11.5 } else { 12.5 }, 14.);
+        let width = self.sidebar_width;
         let theme = cx.theme();
         let running: usize = self.groups[Area::Files as usize]
             .tabs
@@ -195,32 +301,34 @@ impl Desktop {
                 .small()
                 .px_2()
                 .gap_1p5()
-                .icon(icon)
+                .child(Icon::new(icon).size_4())
                 .w_full()
                 .min_w_0()
-                .h_10()
+                .h(rems(1.875))
                 .when(expanded, |button| {
                     button
                         .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                        .when(count, |b| {
-                            b.child(
-                                div()
-                                    .px_1p5()
-                                    .rounded(theme.radius)
-                                    .text_xs()
-                                    .bg(theme.accent)
-                                    .text_color(theme.accent_foreground)
-                                    .child(running.to_string()),
-                            )
-                        })
-                        .when(!count && !shortcut.is_empty(), |b| {
-                            b.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(shortcut.to_owned()),
-                            )
-                        })
+                        .child(
+                            div()
+                                .w_7()
+                                .flex()
+                                .justify_end()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(count, |slot| {
+                                    slot.child(crate::ui::count_badge(running, cx))
+                                })
+                                .when(!count, |slot| slot.child(shortcut.to_owned())),
+                        )
+                })
+                .when(!expanded && count, |button| {
+                    button.relative().child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .child(crate::ui::count_badge(running, cx)),
+                    )
                 })
                 .selected(selected)
                 .toggled(selected)
@@ -234,47 +342,10 @@ impl Desktop {
                 .tooltip_with_action(label, action, Some("SshWorkspace"))
                 .tooltip_placement(Placement::Right)
                 .on_click(cx.listener(move |desktop, _, window, cx| {
+                    desktop.transfer_source = None;
                     desktop.show_section(area, transfers, window, cx)
                 }))
         };
-        let (mode, icon) = if theme.mode == ThemeMode::Light {
-            (ThemePreference::Dark, Glyph::Moon)
-        } else {
-            (ThemePreference::Light, Glyph::Sun)
-        };
-        let toggle_theme = crate::ui::button("toggle-theme", true)
-            .ghost()
-            .icon(icon)
-            .accessibility_label(tr(mode.label_key()))
-            .tooltip(tr(mode.label_key()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.settings
-                    .update(cx, |settings, cx| settings.choose_theme(mode, window, cx));
-                cx.notify();
-            }));
-        let brand = div()
-            .h_12()
-            .mb_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .map(|brand| {
-                if expanded {
-                    brand.px_2()
-                } else {
-                    brand.justify_center()
-                }
-            })
-            .child(icons::logo().size_9())
-            .when(expanded, |row| {
-                row.child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("ITerm"),
-                )
-            });
         div()
             .w(rems(if expanded { width } else { 3.5 }))
             .h_full()
@@ -289,7 +360,7 @@ impl Desktop {
             .when(mac && expanded, |rail| {
                 rail.child(
                     TitleBar::new()
-                        .h_12()
+                        .h_10()
                         .border_0()
                         .bg(theme.tokens.sidebar)
                         .child(
@@ -308,10 +379,9 @@ impl Desktop {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .py_3()
-                    .gap_1()
-                    .map(|rail| if expanded { rail.px_3() } else { rail.px_2() })
-                    .child(brand)
+                    .py_1p5()
+                    .gap_0p5()
+                    .px_2()
                     .child(nav(
                         "ssh-view",
                         tr("sidebar-terminal"),
@@ -339,64 +409,42 @@ impl Desktop {
                         &ShowTransfers,
                         if mac { "⌘3" } else { "Alt J" },
                     ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .when(expanded, |space| space.child(self.quick_connections(cx))),
-                    )
-                    .child(
-                        crate::ui::button("sidebar-new", true)
-                            .small()
-                            .px_2()
-                            .w_full()
-                            .h_9()
-                            .icon(Glyph::Plus)
-                            .accessibility_label(tr("menu-new"))
-                            .tooltip_with_action(tr("menu-new"), &NewConnection, None)
-                            .when(expanded, |b| {
-                                b.child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .child(tr("connection-new")),
-                                )
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_connection(window, cx)),
-                            ),
-                    )
-                    .child(div().h_px().my_2().bg(theme.sidebar_border))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(!expanded, |row| row.flex_col())
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .map(|slot| {
-                                        if expanded {
-                                            slot.flex_1()
-                                        } else {
-                                            slot.w_full()
-                                        }
-                                    })
-                                    .child(nav(
-                                        "settings-view",
-                                        tr("settings-title"),
-                                        Glyph::Settings,
-                                        None,
-                                        false,
-                                        &ShowSettings,
-                                        if mac { "⌘," } else { "" },
-                                    )),
-                            )
-                            .child(toggle_theme),
-                    ),
+                    .when(expanded, |body| body.child(self.quick_connections(cx)))
+                    .when(!expanded, |body| {
+                        body.child(div().h_px().my_2().bg(theme.sidebar_border))
+                            .child(div().flex().justify_center().child(self.add_profile(cx)))
+                            .child(div().flex_1())
+                    })
+                    .child(div().h_px().my_1().bg(theme.sidebar_border))
+                    .child(nav(
+                        "settings-view",
+                        tr("settings-title"),
+                        Glyph::Settings,
+                        None,
+                        false,
+                        &ShowSettings,
+                        if mac { "⌘," } else { "Ctrl ," },
+                    )),
             )
+            .when(expanded && Self::wide(window), |rail| {
+                rail.relative().child(
+                    div()
+                        .id("sidebar-resize")
+                        .absolute()
+                        .right_0()
+                        .w_1()
+                        .h_full()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .hover(|line| line.bg(theme.ring.opacity(0.4)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.resizing_sidebar = true;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
     }
 }

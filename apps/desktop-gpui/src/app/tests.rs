@@ -7,7 +7,7 @@ use crate::{
     files_backend::server::{Behavior, DEADLINE, TestServer},
 };
 use gpui_kit::{
-    AnyWindowHandle, Focusable, TestAppContext, size,
+    AnyWindowHandle, Focusable, TestAppContext, px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use iterm_core::ssh::{Authentication, HostKeyPolicy};
@@ -103,6 +103,20 @@ impl Fixture {
         }
     }
 
+    fn menu_command(&self, trigger: &str, label: &str, cx: &mut TestAppContext) {
+        self.click_when_visible(trigger, cx);
+        cx.run_until_parked();
+        self.window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let mut menu = window.within("popup-menu");
+                let item = menu.find_by_label(label);
+                menu.click(item.path().last().unwrap().clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
     fn save_profile(&self, server: &TestServer, name: &str) -> String {
         let config = server.config();
         let HostKeyPolicy::Sha256Fingerprint(fingerprint) = config.host_key else {
@@ -193,7 +207,7 @@ fn picker_opens_and_selects_a_local_terminal(cx: &mut TestAppContext) {
 fn local_tabs_open_without_credentials_and_exit_independently(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
     for count in 1..=2 {
-        app.click_when_visible("new-local-terminal", cx);
+        app.menu_command("new-tab-options", &tr("local-terminal-title"), cx);
         app.wait_for(cx, "local shell to start", |desktop, cx| {
             let group = &desktop.groups[Area::Terminal as usize];
             group.tabs.len() == count && group.tabs.iter().all(|tab| matches!(&tab.view, TabView::Terminal(view) if view.read(cx).is_connected()))
@@ -1328,7 +1342,17 @@ fn vertical_divider_commits_the_mouse_up_position(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn resizing_the_sidebar_keeps_navigation_labels_accessible(cx: &mut TestAppContext) {
     let app = Fixture::new(cx);
-    for (width, expanded) in [(1080., true), (640., false), (1080., true)] {
+    for (theme, width, scale, expanded) in [
+        (ThemePreference::Light, 1080., 16., true),
+        (ThemePreference::Dark, 640., 16., false),
+        (ThemePreference::Nord, 1080., 22., false),
+        (ThemePreference::Nord, 1080., 16., true),
+    ] {
+        cx.update(|cx| {
+            theme.apply(None, cx);
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(scale));
+        });
+
         cx.simulate_window_resize(app.window, size(px(width), px(600.)));
         cx.run_until_parked();
         app.window
@@ -1347,7 +1371,7 @@ fn resizing_the_sidebar_keeps_navigation_labels_accessible(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn sidebar_shortcuts_toggle_the_saved_theme_and_dismiss_the_narrow_panel(cx: &mut TestAppContext) {
+fn sidebar_shortcuts_focus_filter_and_dismiss_the_narrow_panel(cx: &mut TestAppContext) {
     use gpui_kit::component::ThemeMode;
     let app = Fixture::new(cx);
     let directory = Some(app._directory.path().to_owned());
@@ -1362,15 +1386,34 @@ fn sidebar_shortcuts_toggle_the_saved_theme_and_dismiss_the_narrow_panel(cx: &mu
     assert!(cx.update(|cx| app.desktop.read(cx).sidebar_open));
     app.press("escape", cx);
     assert!(!cx.update(|cx| app.desktop.read(cx).sidebar_open));
-    for (choice, mode) in [
-        (ThemePreference::Dark, ThemeMode::Dark),
-        (ThemePreference::Light, ThemeMode::Light),
-    ] {
-        app.click_when_visible("toggle-theme", cx);
-        cx.run_until_parked();
-        assert_eq!(cx.update(|cx| cx.theme().mode), mode);
-        assert_eq!(DesktopState::load(directory.clone()).theme(), choice);
-    }
+    let mac = cx.update(|cx| cx.platform_info().os == OperatingSystem::Mac);
+    app.press(if mac { "cmd-k" } else { "ctrl-shift-k" }, cx);
+    app.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("sidebar-filter").visible());
+            assert!(
+                app.desktop
+                    .read(cx)
+                    .filter
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(window.try_find("toggle-theme").is_none());
+            window.input("web", cx);
+        })
+        .unwrap();
+    app.press("escape", cx);
+    cx.update(|cx| {
+        let desktop = app.desktop.read(cx);
+        assert!(!desktop.sidebar_open);
+        assert!(desktop.filter.read(cx).value().is_empty());
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+    });
+    assert_eq!(
+        DesktopState::load(directory).theme(),
+        ThemePreference::Light
+    );
 }
 
 #[gpui_kit::test]
@@ -1506,4 +1549,45 @@ fn ssh_context_menu_opens_files_on_the_authenticated_transport(cx: &mut TestAppC
     }
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     assert_eq!(server.password_attempts.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn reconnecting_preserves_the_session_name_and_tab_count(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx);
+    let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
+    app.add(Area::Terminal, "Build server", &server, cx);
+    app.add(Area::Files, "Artifacts", &server, cx);
+    server.break_transport();
+    app.wait_for(cx, "both tabs to disconnect", |desktop, cx| {
+        desktop
+            .groups
+            .iter()
+            .all(|group| !group.tabs[0].view.online(cx))
+    });
+    for (area, name, button) in [
+        (Area::Files, "Artifacts", "files-reconnect"),
+        (Area::Terminal, "Build server", "reconnect-terminal"),
+    ] {
+        if area == Area::Terminal {
+            app.click_when_visible("ssh-view", cx);
+        }
+        app.click_when_visible(button, cx);
+        app.click_when_visible("picker-password", cx);
+        app.window
+            .update(cx, |_, window, cx| window.input("secret", cx))
+            .unwrap();
+        app.click_when_visible("connect-profile", cx);
+        app.wait_for(cx, "reconnected tab", |desktop, cx| {
+            let group = &desktop.groups[area as usize];
+            group.tabs.len() == 1
+                && group.tabs[0].view.online(cx)
+                && !group.showing_picker(group.active_pane)
+        });
+        cx.update(|cx| {
+            assert_eq!(
+                app.desktop.read(cx).groups[area as usize].tabs[0].name,
+                name
+            )
+        });
+    }
 }

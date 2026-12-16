@@ -16,7 +16,6 @@ use gpui_kit::{
     component::{ActiveTheme, TitleBar, WindowExt},
     div,
     prelude::*,
-    px,
 };
 use iterm_core::session::SessionManager;
 use tokio::runtime::{Builder, Handle};
@@ -45,8 +44,10 @@ actions!(
     desktop,
     [
         Quit,
+        Restart,
         CloseWindow,
         NewConnection,
+        FilterConnections,
         NewLocalTerminal,
         CheckForUpdates,
         ReportBug
@@ -56,6 +57,18 @@ actions!(
 #[derive(Clone, PartialEq, gpui_kit::Action)]
 #[action(namespace = desktop, no_json)]
 pub(crate) struct EditConnection(pub(crate) uuid::Uuid);
+
+#[derive(Clone, PartialEq, gpui_kit::Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct ReconnectFiles(pub(crate) gpui_kit::EntityId);
+
+#[derive(Clone, PartialEq, gpui_kit::Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct TransfersFor(pub(crate) gpui_kit::EntityId);
+
+#[derive(Clone, PartialEq, gpui_kit::Action)]
+#[action(namespace = desktop, no_json)]
+pub(crate) struct ShowTransferFolder(pub(crate) gpui_kit::EntityId);
 
 pub(crate) fn init_app(cx: &mut App) {
     let locale = component_locale();
@@ -80,6 +93,15 @@ pub(crate) fn init_app(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-n", NewConnection, None),
+        KeyBinding::new(
+            if cx.platform_info().os == OperatingSystem::Mac {
+                "cmd-k"
+            } else {
+                "ctrl-shift-k"
+            },
+            FilterConnections,
+            Some("SshWorkspace"),
+        ),
         KeyBinding::new("cmd-c", CopySelection, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         KeyBinding::new("tab", SendTab, Some("Terminal && connected")),
@@ -237,6 +259,7 @@ impl Origin {
 }
 
 struct Pending {
+    target: SavedConnection,
     profile_id: Option<uuid::Uuid>,
     endpoint: String,
     origin: Origin,
@@ -252,6 +275,9 @@ enum Setup {
 struct Desktop {
     sidebar_collapsed: bool,
     sidebar_open: bool,
+    sidebar_width: f32,
+    resizing_sidebar: bool,
+    filter: Entity<gpui_kit::component::input::InputState>,
     quick_profiles: Vec<SavedConnection>,
     menu_bar: Option<Entity<WindowsMenuBar>>,
     runtime: Handle,
@@ -261,6 +287,7 @@ struct Desktop {
     dialog_pane: Option<u64>,
     area: Option<Area>,
     showing_transfers: bool,
+    transfer_source: Option<gpui_kit::EntityId>,
     transfers_focus: gpui_kit::FocusHandle,
     settings: Entity<SettingsPage>,
     pending: HashMap<u64, Pending>,
@@ -296,6 +323,7 @@ impl Desktop {
         cx.observe_window_activation(window, |desktop, window, cx| {
             if !window.is_window_active() {
                 desktop.cancel_drag(window, cx);
+                desktop.resizing_sidebar = false;
                 cx.notify();
             }
         })
@@ -306,7 +334,22 @@ impl Desktop {
                 .update(cx, |desktop, cx| desktop.can_close_window(window, cx))
                 .unwrap_or(true)
         });
+        let filter = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx)
+                .placeholder(tr("sidebar-filter"))
+        });
+        cx.subscribe(&filter, |_, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self {
+            filter,
+            sidebar_width: cx
+                .try_global::<DesktopState>()
+                .map_or(14.5, DesktopState::sidebar_width),
+            resizing_sidebar: false,
             sidebar_collapsed: false,
             sidebar_open: false,
             quick_profiles: Vec::new(),
@@ -319,8 +362,9 @@ impl Desktop {
             dialog_pane: None,
             area: Some(Area::Terminal),
             showing_transfers: false,
+            transfer_source: None,
             transfers_focus: cx.focus_handle(),
-            settings: cx.new(SettingsPage::new),
+            settings: cx.new(|cx| SettingsPage::new(window, cx)),
             pending: HashMap::new(),
             next_id: 1,
             form: None,
@@ -360,8 +404,8 @@ impl Desktop {
                     .with_local_terminal(area == Area::Terminal)
             });
             let profiles = cx.observe(&picker, |desktop, picker, cx| {
-                if let Some(profiles) = picker.read(cx).profiles(cx) {
-                    desktop.quick_profiles = profiles.iter().take(6).cloned().collect();
+                if let Some(profiles) = picker.read(cx).profiles() {
+                    desktop.quick_profiles = profiles.to_vec();
                     cx.notify();
                 }
             });
@@ -396,6 +440,48 @@ impl Desktop {
         cx.notify();
     }
 
+    fn reconnect(&mut self, area: Area, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let group = &self.groups[area as usize];
+        let Some(tab) = group
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id && !tab.view.online(cx))
+        else {
+            return;
+        };
+        let Some(pane) = group.split.pane_for(id) else {
+            return;
+        };
+        let Some(mut target) = tab.target.clone() else {
+            self.open_local_terminal(pane, window, cx);
+            self.remove(area, id, window, cx);
+            return;
+        };
+        // The store checks the complete account identity again before reading a password.
+        target.remember_password = self
+            .quick_profiles
+            .iter()
+            .any(|p| p.id == target.id && p.remembers_password());
+        self.area = Some(area);
+        self.showing_transfers = false;
+        self.activate_tab(area, id, window, cx);
+        self.open_pane_picker(area, pane, window, cx);
+        if let Some(picker) = self.groups[area as usize].picker(pane)
+            && !picker.read(cx).has_selection()
+        {
+            picker.update(cx, |picker, cx| picker.reconnect(id, target, window, cx));
+        }
+    }
+
+    fn replacing(&self, origin: Origin, cx: &App) -> Option<u64> {
+        if let Origin::Picker(area, pane) = origin {
+            return self.groups[area as usize]
+                .picker(pane)
+                .and_then(|p| p.read(cx).replacing);
+        }
+        None
+    }
+
     fn start(
         &mut self,
         origin: Origin,
@@ -411,14 +497,24 @@ impl Desktop {
         self.next_id += 1;
         // Several profiles can point to one endpoint. Capture the identity before
         // connecting so completion cannot pick up a later selection.
-        let profile_id = match origin {
-            Origin::Dialog => self
-                .form
-                .as_ref()
-                .and_then(|form| form.read(cx).profile_id()),
-            Origin::Picker(area, pane) => self.groups[area as usize]
-                .picker(pane)
-                .and_then(|picker| picker.read(cx).profile_id()),
+        let previous = self.replacing(origin, cx).and_then(|id| {
+            self.groups[origin.area() as usize]
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+        });
+        let profile_id = if let Some(tab) = previous {
+            tab.profile_id
+        } else {
+            match origin {
+                Origin::Dialog => self
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.read(cx).profile_id()),
+                Origin::Picker(area, pane) => self.groups[area as usize]
+                    .picker(pane)
+                    .and_then(|picker| picker.read(cx).profile_id()),
+            }
         };
         let endpoint = connection_address(
             &request.config.username,
@@ -429,6 +525,25 @@ impl Desktop {
             endpoint.clone()
         } else {
             name
+        };
+        // Preserve the destination and trust settings for reconnect, never the credential.
+        let target = SavedConnection {
+            id: profile_id.unwrap_or_else(uuid::Uuid::new_v4),
+            name: name.clone(),
+            host: request.config.host.clone(),
+            port: request.config.port,
+            username: request.config.username.clone(),
+            fingerprint: match &request.config.host_key {
+                iterm_core::ssh::HostKeyPolicy::Sha256Fingerprint(value) => value.clone(),
+                _ => String::new(),
+            },
+            private_key: match &request.auth {
+                iterm_core::ssh::Authentication::PrivateKey { path, .. } => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            },
+            remember_password: false,
         };
         let setup = match origin.area() {
             Area::Terminal => {
@@ -449,6 +564,21 @@ impl Desktop {
                                 FilesSessionEvent::Failed(error) => desktop.failed(id, error, cx),
                                 FilesSessionEvent::Ready(backend) => {
                                     if let Some(p) = desktop.pending.remove(&id) {
+                                        if let Some(old) = desktop.replacing(p.origin, cx)
+                                            && let Some(TabView::Files(panel)) = desktop.groups
+                                                [Area::Files as usize]
+                                                .tabs
+                                                .iter()
+                                                .find(|tab| tab.id == old)
+                                                .map(|tab| &tab.view)
+                                        {
+                                            panel.update(cx, |files, cx| {
+                                                files.reconnect(*backend, window, cx)
+                                            });
+                                            desktop.cancel(p.origin, window, cx);
+                                            desktop.activate_tab(Area::Files, old, window, cx);
+                                            return;
+                                        }
                                         let panel = cx.new(|cx| {
                                             FilesWindow::new(
                                                 *backend,
@@ -463,6 +593,7 @@ impl Desktop {
                                             p.origin,
                                             SessionTab {
                                                 id,
+                                                target: Some(p.target),
                                                 profile_id: p.profile_id,
                                                 name: p.name,
                                                 view: TabView::Files(panel),
@@ -487,6 +618,7 @@ impl Desktop {
         self.pending.insert(
             id,
             Pending {
+                target,
                 profile_id,
                 endpoint,
                 origin,
@@ -511,6 +643,7 @@ impl Desktop {
                 }
                 Notice::Connected => {
                     if let Some(Pending {
+                        target,
                         profile_id,
                         origin,
                         name,
@@ -524,6 +657,7 @@ impl Desktop {
                                 id,
                                 name,
                                 profile_id,
+                                target: Some(target),
                                 view: TabView::Terminal(term),
                                 _subscription: sub,
                             },
@@ -550,6 +684,7 @@ impl Desktop {
                     };
                     let name = source.name.clone();
                     let profile_id = source.profile_id;
+                    let target = source.target.clone();
                     let endpoint = source.view.endpoint(cx).unwrap_or(&backend.host).to_owned();
                     let panel = cx.new(|cx| {
                         FilesWindow::new(
@@ -572,6 +707,7 @@ impl Desktop {
                         pane,
                         SessionTab {
                             id: files_id,
+                            target,
                             profile_id,
                             name,
                             view: TabView::Files(panel),
@@ -602,6 +738,7 @@ impl Desktop {
         term.update(cx, |term, cx| term.open_local(window, cx));
         let tab = SessionTab {
             id,
+            target: None,
             profile_id: None,
             name: tr("local-terminal-title"),
             view: TabView::Terminal(term),
@@ -704,7 +841,18 @@ impl Desktop {
             }
             Origin::Picker(_, pane) => pane,
         };
-        self.add_tab(area, pane, tab, origin == Origin::Dialog, cx);
+        let previous = self.replacing(origin, cx);
+        let group = &mut self.groups[area as usize];
+        if let Some(old) = previous.and_then(|id| group.tabs.iter_mut().find(|t| t.id == id)) {
+            group.split.replace(old.id, tab.id);
+            group.pickers.remove(&pane);
+            *old = SessionTab {
+                name: old.name.clone(),
+                ..tab
+            };
+        } else {
+            self.add_tab(area, pane, tab, origin == Origin::Dialog, cx);
+        }
         let is_active_pane = self.groups[area as usize].active_pane == pane;
         if is_active_pane && self.area == Some(area) && origin != Origin::Dialog {
             self.focus_active(window, cx);
@@ -750,7 +898,11 @@ impl Desktop {
             Origin::Dialog => self.dismiss_connection(window, cx),
             Origin::Picker(area, pane) => {
                 let group = &mut self.groups[area as usize];
-                if group.split.active(pane).is_none() {
+                if group.split.active(pane).is_none()
+                    || group.picker(pane).is_some_and(|p| {
+                        p.read(cx).has_selection() && p.read(cx).replacing.is_none()
+                    })
+                {
                     if let Some(picker) = group.picker(pane) {
                         picker.update(cx, |picker, cx| picker.dismiss(window, cx));
                     }
@@ -796,7 +948,7 @@ impl Desktop {
                 if let Some(request) = request {
                     let name = form.read(cx).display_name(cx);
                     if let Some(profiles) = form.read(cx).saved_profiles() {
-                        this.quick_profiles = profiles.iter().take(6).cloned().collect();
+                        this.quick_profiles = profiles.to_vec();
                     }
                     this.start(Origin::Dialog, name, request, window, cx);
                 }
@@ -805,11 +957,27 @@ impl Desktop {
         self.form = Some(form.clone());
         cx.notify();
         let initial_focus = Cell::new(true);
-        let title = tr(if profile.is_some() {
-            "connection-edit"
-        } else {
-            "dialog-connect-title"
-        });
+        let title = match profile {
+            Some(id) => self
+                .quick_profiles
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| {
+                    tr_args(
+                        "connection-edit-name",
+                        &[(
+                            "name",
+                            if p.name.is_empty() {
+                                p.host.as_str()
+                            } else {
+                                p.name.as_str()
+                            },
+                        )],
+                    )
+                })
+                .unwrap_or_else(|| tr("connection-edit")),
+            None => tr("dialog-connect-title"),
+        };
         crate::ui::open_dialog(window, cx, title, move |dialog, window, cx| {
             if initial_focus.replace(false) {
                 form.update(cx, |form, cx| form.focus(window, cx));
@@ -819,7 +987,7 @@ impl Desktop {
             dialog
                 .centered()
                 .width(
-                    gpui_kit::rems(34.)
+                    gpui_kit::rems(32.5)
                         .to_pixels(window.rem_size())
                         .min(window.viewport_size().width - window.rem_size() * 2.),
                 )

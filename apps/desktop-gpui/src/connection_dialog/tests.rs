@@ -107,6 +107,36 @@ fn dialog_fades_in_place_on_open_and_close(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn save_options_and_host_key_verification_expand_independently(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().to_owned());
+    let (handle, _form) = open_dialog(Ok(store), cx);
+    cx.simulate_window_resize(handle, size(px(1080.), px(900.)));
+    cx.run_until_parked();
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("connection-fingerprint").is_none());
+            assert!(window.try_find("connection-display-name").is_none());
+            assert!(window.try_find("remember-password").is_none());
+            let host = window.find("connection-host").bounds();
+            window.click("save-connection", cx);
+            window.render_frame(cx);
+            assert!(window.find("connection-display-name").visible());
+            assert!(window.find("remember-password").visible());
+            assert_eq!(window.find("connection-host").bounds().left(), host.left());
+            window.click("host-verification", cx);
+            window.render_frame(cx);
+            assert!(window.find("connection-fingerprint").visible());
+            window.click("save-connection", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("remember-password").is_none());
+            assert!(window.find("connection-fingerprint").visible());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn tab_follows_the_form_from_host_to_the_footer(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let store = ConnectionStore::for_test(directory.path().join(".ITerm"));
@@ -118,11 +148,11 @@ fn tab_follows_the_form_from_host_to_the_footer(cx: &mut TestAppContext) {
             for label in [
                 "Port",
                 "Username",
-                "Use public key",
                 "Use password",
+                "Use public key",
                 "Password",
-                "SHA256 fingerprint",
                 "Save connection",
+                "Host key verification",
                 "Cancel",
                 "Connect",
             ] {
@@ -149,7 +179,7 @@ fn long_connection_errors_keep_the_form_and_actions_reachable(cx: &mut TestAppCo
             let connect = window.find("connect-ssh");
             assert!(cancel.visible() && connect.visible());
             assert!(connect.bounds().bottom() <= window.viewport_size().height);
-            assert!(window.find("connection-profile").visible());
+            assert!(window.find("connection-storage-error").visible());
             let feedback = window.find("connection-error");
             assert_eq!(feedback.label(), Some(error.as_str()));
             window.dispatch_event(
@@ -180,39 +210,32 @@ fn switching_profiles_populates_fields_and_clears_typed_password(cx: &mut TestAp
     handle
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.find("connection-profile").visible());
-            assert!(window.find("connect-ssh").visible());
-            let form = form.read(cx);
-            assert!(form.host.read(cx).value().is_empty());
-            assert!(form.selected.is_none());
-            form.secret.clone().update(cx, |field, cx| {
+            assert!(window.try_find("connection-profile").is_none());
+            let input = form.read(cx).secret.clone();
+            input.update(cx, |field, cx| {
                 field.set_value("one-off secret", window, cx)
             });
-            window.click("connection-profile", cx);
-            window.press("down", cx);
-            window.press("enter", cx);
+            select(&form, first.id, window, cx);
         })
         .unwrap();
 
     handle
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
-            let form = form.read(cx);
-            assert_eq!(form.host.read(cx).value().as_ref(), "build.example");
-            assert_eq!(form.port.read(cx).value().as_ref(), "2200");
-            assert_eq!(form.username.read(cx).value().as_ref(), "alice");
+            let fields = form.read(cx);
+            assert_eq!(fields.host.read(cx).value().as_ref(), "build.example");
+            assert_eq!(fields.port.read(cx).value().as_ref(), "2200");
+            assert_eq!(fields.username.read(cx).value().as_ref(), "alice");
             assert_eq!(
-                form.fingerprint.read(cx).value().as_ref(),
+                fields.fingerprint.read(cx).value().as_ref(),
                 first.fingerprint
             );
-            assert_eq!(form.name.read(cx).value().as_ref(), "Build server");
-            assert!(form.secret.read(cx).value().is_empty());
+            assert_eq!(fields.name.read(cx).value().as_ref(), "Build server");
+            assert!(fields.secret.read(cx).value().is_empty());
             assert_eq!(window.find("save-connection").checked(), Some(true));
             assert_eq!(window.find("remember-password").checked(), Some(true));
             assert!(window.find("connect-ssh").visible());
-            window.click("connection-profile", cx);
-            window.press("down", cx);
-            window.press("enter", cx);
+            select(&form, second.id, window, cx);
         })
         .unwrap();
     cx.update(|cx| {

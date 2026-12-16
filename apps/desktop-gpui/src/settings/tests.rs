@@ -25,8 +25,8 @@ fn choosing_a_folder_updates_both_windows_and_survives_restart(cx: &mut TestAppC
     });
     let open = || {
         cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(SettingsPage::new)
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| SettingsPage::new(window, cx))
             })
             .unwrap()
         })
@@ -101,31 +101,40 @@ fn language_selection_survives_restart_and_can_return_to_system(cx: &mut TestApp
     let (handle, _) = cx.update(|cx| {
         cx.set_global(state);
         crate::app::init_app(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(SettingsPage::new)
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| SettingsPage::new(window, cx))
         })
         .unwrap()
     });
-    let system = tr("settings-language-system");
-    for (language, name) in LANGUAGES
-        .iter()
-        .map(|&(tag, name)| (Some(tag), name))
-        .chain([(None, system.as_str())])
-    {
+    for language in LANGUAGES.iter().map(|&(tag, _)| Some(tag)).chain([None]) {
+        handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.within("settings-language").click("input", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
         handle
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                let mut options = window.within("settings-language");
-                let option = options.find_by_label(name);
-                options.click(option.path().last().unwrap().clone(), cx);
+                if language.is_some() {
+                    window.press("down", cx);
+                } else {
+                    for _ in LANGUAGES {
+                        window.press("up", cx);
+                    }
+                }
                 window.render_frame(cx);
-                assert_eq!(
-                    window
-                        .within("settings-language")
-                        .find_by_label(name)
-                        .checked(),
-                    Some(true)
-                );
+                window.press("enter", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(cx.global::<DesktopState>().language(), language);
+                assert_eq!(window.try_find("restart-now").is_some(), language.is_some());
             })
             .unwrap();
         let restored = load();
@@ -144,8 +153,8 @@ fn choosing_a_theme_updates_the_desktop_and_survives_restart(cx: &mut TestAppCon
     let (handle, _) = cx.update(|cx| {
         cx.set_global(load());
         init_app(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(SettingsPage::new)
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| SettingsPage::new(window, cx))
         })
         .unwrap()
     });
@@ -173,7 +182,7 @@ fn choosing_a_theme_updates_the_desktop_and_survives_restart(cx: &mut TestAppCon
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             ThemePreference::sync_system(window, cx);
             assert_eq!(cx.theme().background, gpui_kit::rgb(0x2e3440).into());
-            cx.new(SettingsPage::new)
+            cx.new(|cx| SettingsPage::new(window, cx))
         })
         .unwrap();
     });

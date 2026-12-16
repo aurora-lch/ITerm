@@ -1,19 +1,16 @@
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, PathPromptOptions, SharedString, Subscription, Task,
-    TestSupportExt, Window,
+    App, Context, Entity, EventEmitter, PathPromptOptions, Subscription, Task, TestSupportExt,
+    Window,
     component::{
-        ActiveTheme, Disableable, Icon, IndexPath, Sizable,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable,
         button::ButtonVariants,
         checkbox::Checkbox,
         form::{Field, Form},
         input::{Input, InputEvent, InputState},
-        radio::Radio,
         scroll::ScrollableElement,
-        select::{Select, SelectEvent, SelectItem, SelectState},
     },
     div,
     prelude::*,
-    rems,
 };
 use iterm_core::ssh::{Authentication, HostKeyDecision, SshConfig};
 use uuid::Uuid;
@@ -31,37 +28,6 @@ pub enum DialogEvent {
     Cancel,
 }
 
-#[derive(Clone)]
-struct ProfileChoice {
-    id: Option<Uuid>,
-    title: SharedString,
-}
-
-impl SelectItem for ProfileChoice {
-    type Value = Option<Uuid>;
-
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div().w_full().cursor_pointer().child(self.title())
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.id
-    }
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-}
-
-impl ProfileChoice {
-    fn new_connection() -> Self {
-        Self {
-            id: None,
-            title: tr("connection-new").into(),
-        }
-    }
-}
-
 pub struct ConnectionDialog {
     pub(crate) reject_focus: gpui_kit::FocusHandle,
     initial_profile: Option<Uuid>,
@@ -74,7 +40,7 @@ pub struct ConnectionDialog {
     choosing_key: Option<Task<()>>,
     fingerprint: Entity<InputState>,
     name: Entity<InputState>,
-    picker: Entity<SelectState<Vec<ProfileChoice>>>,
+    show_fingerprint: bool,
     store: Option<ConnectionStore>,
     profiles: Vec<SavedConnection>,
     selected: Option<Uuid>,
@@ -114,15 +80,7 @@ impl ConnectionDialog {
         });
         let name =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("connection-name-placeholder")));
-        let picker = cx.new(|cx| {
-            SelectState::new(
-                vec![ProfileChoice::new_connection()],
-                Some(IndexPath::new(0)),
-                window,
-                cx,
-            )
-        });
-        let mut subscriptions: Vec<_> = [
+        let subscriptions: Vec<_> = [
             &host,
             &port,
             &username,
@@ -140,13 +98,6 @@ impl ConnectionDialog {
             })
         })
         .collect();
-        subscriptions.push(
-            cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
-                let SelectEvent::Confirm(id) = event;
-                this.select_profile(id.flatten(), window, cx);
-            }),
-        );
-
         let (store, storage_error) = match store {
             Ok(store) => (Some(store), None),
             Err(error) => (None, Some(error)),
@@ -170,7 +121,6 @@ impl ConnectionDialog {
                                         this.error = Some(tr("connection-profile-changed"));
                                     }
                                 }
-                                this.update_picker(window, cx);
                             }
                             Err(error) => this.storage_error = Some(error),
                         }
@@ -192,7 +142,7 @@ impl ConnectionDialog {
             choosing_key: None,
             fingerprint,
             name,
-            picker,
+            show_fingerprint: false,
             store,
             profiles: Vec::new(),
             selected: None,
@@ -359,18 +309,6 @@ impl ConnectionDialog {
         cx.notify();
     }
 
-    fn update_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut options = vec![ProfileChoice::new_connection()];
-        options.extend(self.profiles.iter().map(|profile| ProfileChoice {
-            id: Some(profile.id),
-            title: profile.list_title().into(),
-        }));
-        self.picker.update(cx, |picker, cx| {
-            picker.set_items(options, window, cx);
-            picker.set_selected_value(&self.selected, window, cx);
-        });
-    }
-
     fn pending(&self) -> bool {
         self.busy || self.preparing_connection.is_some() || self.choosing_key.is_some()
     }
@@ -488,7 +426,7 @@ impl ConnectionDialog {
                                 this.profiles.push(profile);
                             }
                             this.storage_error = None;
-                            this.update_picker(window, cx);
+
                             this.update_secret_hint(window, cx);
                         }
                         request
@@ -707,13 +645,17 @@ fn match_target(profile: &SavedConnection, config: &SshConfig, fingerprint: &str
 
 impl Render for ConnectionDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = window.viewport_size().height / window.rem_size() < 40.;
+        let compact = window.viewport_size().height / window.rem_size() < 36.;
         let busy = self.pending();
         if let Some(prompt) = &self.host_key {
             return host_key_details(prompt, cx);
         }
         let input = |id: &'static str, state: &Entity<InputState>| {
-            Input::new(state).id(id).aria_label(tr(id)).disabled(busy)
+            Input::new(state)
+                .id(id)
+                .aria_label(tr(id))
+                .disabled(busy)
+                .when(compact, |field| field.small())
         };
         let field = |id: &'static str, state: &Entity<InputState>| {
             Field::new().min_w_0().label(tr(id)).child(input(id, state))
@@ -744,186 +686,189 @@ impl Render for ConnectionDialog {
         };
         let method = |id: &'static str, key: bool, icon: Glyph, label: &'static str| {
             let checked = self.use_private_key == key;
-            Radio::new(id)
+            crate::ui::button(id, !busy)
+                .ghost()
                 .small()
-                .checked(checked)
-                .disabled(busy)
+                .selected(checked)
+                .toggled(checked)
                 .accessibility_label(tr(id))
-                .px_2()
-                .cursor(crate::ui::action_cursor(!busy))
                 .flex_1()
                 .min_w_0()
-                .h_8()
-                .items_center()
-                .justify_center()
-                .rounded(cx.theme().radius)
-                .when(checked, |radio| {
-                    radio
-                        .bg(cx.theme().accent)
-                        .text_color(cx.theme().accent_foreground)
+                .h_7()
+                .icon(icon)
+                .label(tr(label))
+                .when(checked, |button| {
+                    button
+                        .bg(cx.theme().background)
+                        .text_color(cx.theme().foreground)
+                        .shadow_xs()
                 })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(!compact, |row| row.child(Icon::new(icon).small()))
-                        .child(div().min_w_0().truncate().child(tr(label))),
-                )
-                .on_change(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.use_private_key != key {
                         this.set_use_private_key(key, window, cx);
                     }
                 }))
         };
-        let methods = Field::new()
-            .col_span(if compact { 2 } else { 4 })
-            .label(tr("connection-auth"))
+        let form = || {
+            if compact {
+                Form::horizontal()
+                    .small()
+                    .label_width(window.rem_size() * 6.)
+                    .gap_y_1()
+            } else {
+                Form::new().gap_y_2()
+            }
+        };
+        let can_save = !busy && self.store.is_some() && self.loading_profiles.is_none();
+        let heading = |key| {
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(key))
+        };
+        let separator = || div().h_px().flex_none().bg(cx.theme().border);
+        let summary = if self.fingerprint.read(cx).value().trim().is_empty() {
+            tr("connection-known-hosts")
+        } else {
+            tr("connection-fingerprint")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(compact, |v| v.gap_1())
+            .child(heading("connection-server"))
+            .child(
+                Form::new()
+                    .when(compact, |f| f.small())
+                    .columns(4)
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(field("connection-host", &self.host).col_span(3))
+                    .child(field("connection-port", &self.port))
+                    .child(field("connection-username", &self.username).col_span(4)),
+            )
+            .child(heading("connection-auth"))
             .child(
                 div()
                     .flex()
                     .w_full()
-                    .gap_1()
-                    .p_1()
+                    .p_0p5()
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().muted)
                     .border_1()
                     .border_color(cx.theme().border)
                     .child(method(
-                        "connection-use-private-key",
-                        true,
-                        Glyph::Key,
-                        "connection-key-label",
-                    ))
-                    .child(method(
                         "connection-use-password",
                         false,
                         Glyph::Lock,
                         "connection-password",
+                    ))
+                    .child(method(
+                        "connection-use-private-key",
+                        true,
+                        Glyph::Key,
+                        "connection-key-label",
                     )),
-            );
-        let profile_enabled = !self.busy && !self.profiles.is_empty();
-        let show_profile = !self.profiles.is_empty() || self.storage_error.is_some();
-        let can_save = !busy && self.store.is_some() && self.loading_profiles.is_none();
-        let can_remember = !busy && self.save_connection;
-        let profile = Field::new()
-            .min_w_0()
-            .label(tr("connection-saved-profile"))
-            .col_span(if compact && self.save_connection {
-                2
-            } else {
-                4
-            })
-            .child(
-                Select::new(&self.picker)
-                    .id("connection-profile")
-                    .accessibility_label(tr("connection-saved-profile"))
-                    .menu_max_h(rems(10.))
-                    .cursor(crate::ui::action_cursor(profile_enabled))
-                    .disabled(!profile_enabled),
             )
-            .when_some(self.storage_error.clone(), |field, error| {
-                field.description_fn(move |_, cx| {
-                    div()
-                        .id("connection-storage-error")
-                        .role(gpui_kit::Role::Alert)
-                        .aria_label(error.clone())
-                        .text_color(cx.theme().danger)
-                        .child(error.clone())
-                })
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
             .child(
-                Form::new()
+                form()
                     .columns(4)
-                    .gap_x_3()
-                    .gap_y_2()
-                    .when(show_profile, |form| form.child(profile))
-                    .when(self.save_connection, |form| {
-                        form.child(
-                            field("connection-display-name", &self.name)
-                                .col_span(if compact && !show_profile { 4 } else { 2 }),
-                        )
-                    })
-                    .when(!compact && self.save_connection, |form| {
-                        form.child(field("connection-username", &self.username).col_span(2))
-                    })
-                    .child(field("connection-host", &self.host).col_span(3))
-                    .child(field("connection-port", &self.port))
-                    .when(compact || !self.save_connection, |form| {
-                        form.child(
-                            field("connection-username", &self.username).col_span(if compact {
-                                2
-                            } else {
-                                4
-                            }),
-                        )
-                    })
-                    .child(methods)
                     .when(self.use_private_key, |form| form.child(private_key_field()))
-                    .child(field(secret_label, &self.secret).col_span(if compact { 2 } else { 4 }))
-                    .child(
-                        field("connection-fingerprint", &self.fingerprint)
-                            .col_span(if compact { 2 } else { 4 })
-                            .when(!compact, |field| {
-                                field.description(tr("connection-known-hosts-hint"))
-                            }),
-                    ),
+                    .child(field(secret_label, &self.secret).col_span(4)),
             )
+            .child(separator())
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_4()
-                    .gap_y_2()
-                    .child(
-                        Checkbox::new("save-connection")
-                            .label(tr("connection-save"))
-                            .checked(self.save_connection)
-                            .cursor(crate::ui::action_cursor(can_save))
-                            .disabled(!can_save)
-                            .on_change(cx.listener(|this, checked, _, cx| {
-                                this.save_connection = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .when(!self.use_private_key, |view| {
-                        view.child(
-                            Checkbox::new("remember-password")
-                                .label(tr("connection-remember-password"))
-                                .checked(self.save_connection && self.remember_password)
-                                .cursor(crate::ui::action_cursor(can_remember))
-                                .disabled(!can_remember)
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.remember_password = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                Checkbox::new("save-connection")
+                    .label(tr("connection-save"))
+                    .checked(self.save_connection)
+                    .disabled(!can_save)
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.save_connection = *checked;
+                        cx.notify();
+                    })),
             )
-            .when(compact, |view| {
+            .when_some(self.storage_error.clone(), |view, error| {
                 view.child(
                     div()
+                        .id("connection-storage-error")
+                        .test_support()
+                        .role(gpui_kit::Role::Alert)
+                        .aria_label(error.clone())
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr("connection-known-hosts-hint")),
+                        .text_color(cx.theme().danger)
+                        .child(error),
                 )
             })
             .when(self.save_connection, |view| {
                 view.child(
                     div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(if self.use_private_key {
-                            "connection-save-key-hint"
-                        } else if cfg!(windows) {
-                            "connection-save-hint-windows"
-                        } else {
-                            "connection-save-hint"
-                        })),
+                        .pl_6()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(form().child(field("connection-display-name", &self.name)))
+                        .when(!self.use_private_key, |options| {
+                            options.child(
+                                Checkbox::new("remember-password")
+                                    .label(crate::ui::remember_password_label())
+                                    .checked(self.remember_password)
+                                    .disabled(busy)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.remember_password = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("~/.ITerm/connections.json · ")
+                                .child(tr(if self.use_private_key {
+                                    "connection-save-key-hint"
+                                } else if cfg!(windows) {
+                                    "connection-save-hint-windows"
+                                } else {
+                                    "connection-save-hint"
+                                })),
+                        ),
+                )
+            })
+            .child(separator())
+            .child(
+                crate::ui::button("host-verification", !busy)
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .accessibility_label(tr("connection-verification"))
+                    .icon(if self.show_fingerprint {
+                        Glyph::ChevronDown
+                    } else {
+                        Glyph::ChevronRight
+                    })
+                    .label(tr("connection-verification"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_right()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(summary),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_fingerprint = !this.show_fingerprint;
+                        cx.notify();
+                    })),
+            )
+            .when(self.show_fingerprint, |view| {
+                view.child(
+                    Form::new().child(
+                        field("connection-fingerprint", &self.fingerprint)
+                            .description(tr("connection-known-hosts-hint")),
+                    ),
                 )
             })
     }

@@ -26,6 +26,8 @@ struct SavedState {
     theme: ThemePreference,
     #[serde(default)]
     language: LanguagePreference,
+    #[serde(default)]
+    sidebar_width: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -66,6 +68,21 @@ impl DesktopState {
 
     pub(super) fn window(&self) -> Option<WindowState> {
         self.saved.get().window
+    }
+
+    pub(super) fn sidebar_width(&self) -> f32 {
+        self.saved
+            .get()
+            .sidebar_width
+            .unwrap_or(14.5)
+            .clamp(12., 18.)
+    }
+
+    pub(super) fn set_sidebar_width(&self, width: f32) {
+        self.saved.set(SavedState {
+            sidebar_width: Some(width),
+            ..self.saved.get()
+        });
     }
 
     pub(crate) fn theme(&self) -> ThemePreference {
@@ -210,6 +227,13 @@ mod tests {
         assert_eq!(load().window(), Some(state));
         assert_eq!(load().theme(), ThemePreference::System);
         assert_eq!(load().language(), None);
+        let prefs = load();
+        assert_eq!(prefs.sidebar_width(), 14.5);
+        prefs.set_sidebar_width(16.25);
+        prefs.save_theme(ThemePreference::Nord).unwrap();
+        assert_eq!(load().sidebar_width(), 16.25);
+        prefs.set_sidebar_width(45.);
+        assert_eq!(prefs.sidebar_width(), 18.);
         let mut future = serde_json::to_value(state).unwrap();
         future["theme"] = "future-preset".into();
         future["language"] = "../../unknown".into();

@@ -113,8 +113,8 @@ fn terminal_tracks_theme_for_existing_cells_and_color_replies(cx: &mut TestAppCo
     let directory = tempfile::tempdir().unwrap();
     let (settings, _) = cx.update(|cx| {
         cx.set_global(DesktopState::load(Some(directory.path().to_owned())));
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(SettingsPage::new)
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| SettingsPage::new(window, cx))
         })
         .unwrap()
     });

@@ -8,14 +8,15 @@ use std::{
 };
 
 use gpui_kit::{
-    App, Context, Div, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, Role,
-    Subscription, TestSupportExt, Window,
+    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, Role,
+    SharedString, Subscription, TestSupportExt, Window,
     component::{
-        ActiveTheme, Icon, Sizable,
-        form::Field,
+        ActiveTheme, Icon, IndexPath, Sizable,
+        button::ButtonVariants,
         label::Label,
         radio::{Radio, RadioGroup},
         scroll::ScrollableElement,
+        select::{Select, SelectEvent, SelectItem, SelectState},
     },
     div,
     prelude::*,
@@ -141,17 +142,71 @@ pub(crate) fn set_test_download_directory(directory: &Path, cx: &mut App) {
     });
 }
 
+#[derive(Clone)]
+struct Language(Option<&'static str>);
+impl SelectItem for Language {
+    type Value = Option<&'static str>;
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().child(self.title())
+    }
+    fn value(&self) -> &Self::Value {
+        &self.0
+    }
+    fn title(&self) -> SharedString {
+        let tag = self.0.unwrap_or_else(iterm_files::ui_locale);
+        let name = LANGUAGES
+            .iter()
+            .find(|&&(key, _)| key == tag)
+            .map_or("English", |&(_, name)| name);
+        if self.0.is_none() {
+            format!("{} ({name})", tr("settings-language-system")).into()
+        } else {
+            name.into()
+        }
+    }
+}
+
 pub(crate) struct SettingsPage {
+    language: Entity<SelectState<Vec<Language>>>,
+    initial_language: Option<&'static str>,
+    _language: Subscription,
+    language_error: Option<String>,
+    theme_error: Option<String>,
     choose_folder: FocusHandle,
     _settings: Subscription,
 }
 
 impl SettingsPage {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         if !cx.has_global::<Settings>() {
             cx.set_global(Settings::from_system());
         }
+        let initial_language = cx
+            .try_global::<DesktopState>()
+            .and_then(DesktopState::language);
+        let choices: Vec<_> = std::iter::once(Language(None))
+            .chain(LANGUAGES.iter().map(|&(tag, _)| Language(Some(tag))))
+            .collect();
+        let ix = choices
+            .iter()
+            .position(|l| l.0 == initial_language)
+            .map(IndexPath::new);
+        let language = cx.new(|cx| SelectState::new(choices, ix, window, cx));
+        let subscription = cx.subscribe_in(&language, window, |this, select, event, window, cx| {
+            let SelectEvent::Confirm(value) = event;
+            this.choose_language(value.flatten(), cx);
+            if this.language_error.is_some() {
+                let saved = cx.global::<DesktopState>().language();
+                select.update(cx, |s, cx| s.set_selected_value(&saved, window, cx));
+            }
+            cx.notify();
+        });
         Self {
+            language,
+            initial_language,
+            _language: subscription,
+            theme_error: None,
+            language_error: None,
             choose_folder: cx.focus_handle().tab_stop(true),
             _settings: cx.observe_global::<Settings>(|_, cx| cx.notify()),
         }
@@ -167,7 +222,7 @@ impl SettingsPage {
             return;
         }
         let result = cx.default_global::<DesktopState>().save_theme(theme);
-        cx.global_mut::<Settings>().error = match result {
+        self.theme_error = match result {
             Ok(()) => {
                 theme.apply(Some(window), cx);
                 None
@@ -177,6 +232,7 @@ impl SettingsPage {
                 &[("error", &error.to_string())],
             )),
         };
+        cx.notify();
     }
 
     fn choose_language(&mut self, language: Option<&'static str>, cx: &mut Context<Self>) {
@@ -185,7 +241,7 @@ impl SettingsPage {
             return;
         }
         let result = state.save_language(language);
-        cx.global_mut::<Settings>().error = result.err().map(|error| {
+        self.language_error = result.err().map(|error| {
             tr_args(
                 "settings-language-save-error",
                 &[("error", &error.to_string())],
@@ -245,14 +301,44 @@ impl Focusable for SettingsPage {
     }
 }
 
-fn section(title: &str, cx: &App) -> Div {
+fn setting_row(label: &str, help: &str, control: impl IntoElement, compact: bool, cx: &App) -> Div {
     div()
         .flex()
-        .items_center()
-        .gap_3()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(tr(title))
-        .child(div().flex_1().h_px().bg(cx.theme().border))
+        .items_start()
+        .p_4()
+        .gap_4()
+        .when(compact, |row| row.flex_col().gap_2().items_stretch())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(!compact, |labels| labels.w(rems(13.75)).flex_none())
+                .child(div().font_weight(FontWeight::MEDIUM).child(tr(label)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(help)),
+                ),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .when(!compact, |controls| controls.flex_1())
+                .child(control),
+        )
+}
+
+fn field_error(id: &'static str, error: &str, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Alert)
+        .aria_label(error.to_owned())
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .child(error.to_owned())
 }
 
 fn miniature(palette: &TerminalPalette) -> Div {
@@ -335,63 +421,37 @@ fn terminal_sample(cx: &App) -> Div {
     use terminal_alacritty::NamedColor::*;
     let palette = TerminalPalette::active(cx);
     div()
-        .flex()
-        .flex_col()
         .rounded(cx.theme().radius)
-        .overflow_hidden()
         .border_1()
         .border_color(cx.theme().border)
+        .px_3()
+        .py_2()
+        .text_xs()
+        .font_family(cx.theme().mono_font_family.clone())
+        .bg(rgb(palette.background))
+        .text_color(rgb(palette.foreground))
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .bg(cx.theme().tokens.tab_bar)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(Glyph::Terminal).small())
-                .child(tr("settings-preview")),
+                .flex_wrap()
+                .child(div().text_color(palette.sample(Green)).child("dev@host:"))
+                .child(div().text_color(palette.sample(Blue)).child("~/ITerm"))
+                .child("$ ls --color"),
         )
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .p_4()
-                .text_sm()
-                .bg(rgb(palette.background))
-                .text_color(rgb(palette.foreground))
-                .font_family(cx.theme().mono_font_family.clone())
+                .flex_wrap()
+                .gap_x_3()
+                .child(div().text_color(palette.sample(Blue)).child("assets"))
+                .child(div().text_color(palette.sample(Blue)).child("config"))
+                .child(div().text_color(palette.sample(Green)).child("deploy.sh"))
                 .child(
                     div()
-                        .flex()
-                        .gap_2()
-                        .child(div().text_color(palette.sample(Green)).child("dev@host"))
-                        .child(div().text_color(palette.sample(Blue)).child("~/ITerm"))
-                        .child(div().text_color(palette.sample(Magenta)).child("main")),
+                        .text_color(palette.sample(Red))
+                        .child("release.tar.gz"),
                 )
-                .child("❯ git status --short")
-                .child(
-                    div()
-                        .text_color(palette.sample(Yellow))
-                        .child(" M src/main.rs"),
-                )
-                .child(
-                    div()
-                        .text_color(palette.sample(Green))
-                        .child("A  tests/session.rs"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_color(palette.sample(Green))
-                        .child("❯")
-                        .child(div().w_2().h_4().bg(rgb(palette.cursor))),
-                ),
+                .child("README.md"),
         )
 }
 
@@ -406,22 +466,63 @@ impl Render for SettingsPage {
         let language = cx
             .try_global::<DesktopState>()
             .and_then(DesktopState::language);
-        let choices = std::iter::once(None)
-            .chain(LANGUAGES.iter().map(|&(tag, _)| Some(tag)))
-            .collect::<Vec<_>>();
-        let language_field = Field::new()
-            .label(tr("settings-language"))
-            .description(tr("settings-language-restart"))
+        let compact = window.viewport_size().width / window.rem_size() < 68.;
+        let theme = cx.theme();
+        let group = || {
+            div()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+        };
+        let title = |key| {
+            div()
+                .mt_3()
+                .text_color(theme.muted_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tr(key))
+        };
+        let controls = || div().flex().flex_col().gap_2().min_w_0();
+        let language_control = controls()
             .child(
-                RadioGroup::horizontal("settings-language")
-                    .child(tr("settings-language-system"))
-                    .children(LANGUAGES.iter().map(|&(_, name)| name))
-                    .selected_index(choices.iter().position(|&tag| tag == language))
-                    .on_change(cx.listener(move |this, index, _, cx| {
-                        this.choose_language(choices[*index], cx);
-                    })),
-            );
-        let theme = Field::new().label(tr("settings-theme")).child(
+                Select::new(&self.language)
+                    .id("settings-language")
+                    .accessibility_label(tr("settings-language"))
+                    .w(rems(16.))
+                    .max_w_full()
+                    .menu_max_h(rems(15.)),
+            )
+            .when_some(self.language_error.as_deref(), |col, error| {
+                col.child(field_error("language-error", error, cx))
+            })
+            .when(language != self.initial_language, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .px_2()
+                        .py_1()
+                        .bg(theme.accent)
+                        .text_color(theme.accent_foreground)
+                        .text_xs()
+                        .child(Icon::new(Glyph::Info).small())
+                        .child(div().flex_1().min_w_0().child(tr_args(
+                            "settings-language-pending",
+                            &[("language", Language(language).title().as_ref())],
+                        )))
+                        .child(
+                            crate::ui::button("restart-now", true)
+                                .small()
+                                .label(tr("settings-restart"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::app::Restart), cx)
+                                }),
+                        ),
+                )
+            });
+        let theme_control = controls().child(
             RadioGroup::horizontal("settings-theme")
                 .children(ThemePreference::OPTIONS.map(|option| theme_option(option, selected, cx)))
                 .selected_index(
@@ -433,43 +534,43 @@ impl Render for SettingsPage {
                     this.choose_theme(ThemePreference::OPTIONS[*index], window, cx);
                 })),
         );
-        let field = Field::new()
-            .min_w_0()
-            .label(tr("settings-download-directory"))
+        let theme_control = theme_control
+            .child(terminal_sample(cx))
+            .when_some(self.theme_error.as_deref(), |col, error| {
+                col.child(field_error("theme-error", error, cx))
+            });
+        let directory = controls()
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .when(
-                        window.viewport_size().width / window.rem_size() < 50.,
-                        |row| row.flex_col().items_start(),
-                    )
                     .gap_2()
-                    .min_w_0()
-                    .w_full()
-                    .when_some(settings.directory.as_ref().ok(), |el, path| {
-                        el.child(
+                    .when_some(settings.directory.as_ref().ok(), |row, path| {
+                        row.child(
                             div()
-                                .min_w_0()
-                                .flex_1()
-                                .w_full()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .px_3()
-                                .py_2()
-                                .rounded(cx.theme().radius)
+                                .min_w_32()
+                                .flex_1()
+                                .h_8()
+                                .px_2()
+                                .rounded(theme.radius)
                                 .border_1()
-                                .border_color(cx.theme().input)
-                                .bg(cx.theme().muted)
+                                .border_color(if error.is_some() {
+                                    theme.danger
+                                } else {
+                                    theme.input
+                                })
                                 .child(Icon::new(Glyph::Folder).small())
                                 .child(
                                     Label::new(path.display().to_string())
                                         .id("settings-current-directory")
-                                        .text_sm()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .min_w_0()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
                                         .flex_1()
+                                        .min_w_0()
                                         .truncate(),
                                 ),
                         )
@@ -479,12 +580,25 @@ impl Render for SettingsPage {
                             .label(tr("settings-choose-directory"))
                             .track_focus(&self.choose_folder)
                             .on_click(cx.listener(|this, _, _, cx| this.choose_directory(cx))),
-                    ),
-            );
+                    )
+                    .when_some(settings.directory.as_ref().ok().cloned(), |row, path| {
+                        row.child(
+                            crate::ui::button("show-downloads", true)
+                                .ghost()
+                                .label(crate::ui::show_folder_label())
+                                .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                        )
+                    }),
+            )
+            .when_some(error, |col, error| {
+                col.child(field_error("settings-error", error, cx))
+            });
         crate::ui::content_surface(cx)
+            .bg(theme.list_head)
             .size_full()
             .overflow_y_scrollbar()
-            .text_color(cx.theme().foreground)
+            .text_color(theme.foreground)
+            .text_sm()
             .child(
                 div()
                     .flex()
@@ -492,31 +606,40 @@ impl Render for SettingsPage {
                     .p_6()
                     .mx_auto()
                     .w_full()
-                    .max_w(rems(56.))
-                    .gap_5()
+                    .max_w(rems(57.))
+                    .gap_2()
                     .child(
                         Label::new(tr("settings-title"))
-                            .text_xl()
+                            .text_lg()
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(section("settings-appearance", cx))
-                    .child(language_field)
-                    .child(theme)
-                    .child(terminal_sample(cx))
-                    .child(section("sidebar-files", cx))
-                    .child(field)
-                    .when_some(error, |el, error| {
-                        el.child(
-                            div()
-                                .id("settings-error")
-                                .role(Role::Alert)
-                                .aria_label(error.clone())
-                                .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child(error.clone())
-                                .test_support(),
-                        )
-                    }),
+                    .child(title("settings-appearance"))
+                    .child(
+                        group()
+                            .child(setting_row(
+                                "settings-theme",
+                                "settings-theme-help",
+                                theme_control,
+                                compact,
+                                cx,
+                            ))
+                            .child(div().h_px().bg(theme.border))
+                            .child(setting_row(
+                                "settings-language",
+                                "settings-language-restart",
+                                language_control,
+                                compact,
+                                cx,
+                            )),
+                    )
+                    .child(title("sidebar-files"))
+                    .child(group().child(setting_row(
+                        "settings-download-directory",
+                        "settings-download-help",
+                        directory,
+                        compact,
+                        cx,
+                    ))),
             )
     }
 }
