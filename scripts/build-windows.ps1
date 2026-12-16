@@ -21,7 +21,7 @@ Get-Command rc.exe -CommandType Application -ErrorAction Stop | Out-Null
 $profileArgs = @()
 if ($Release) {
     Get-Command fxc.exe -CommandType Application -ErrorAction Stop | Out-Null
-    $profileArgs = @('--release')
+    $profileArgs = @('--release', '--config', 'apps/desktop-gpui/release.toml')
 }
 
 Push-Location (Join-Path $PSScriptRoot '..')

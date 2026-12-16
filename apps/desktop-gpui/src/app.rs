@@ -186,7 +186,8 @@ pub fn run(state: DesktopState) {
     let shared_manager = manager.clone();
     let connections = ConnectionStore::from_home();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        // Application glyphs are embedded in icons.rs. Only load the kit's component icons.
+        .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             set_dock_icon();

@@ -51,8 +51,20 @@ directly, or open the Debug executable in Visual Studio to set breakpoints.
 Credential Manager for the current user on this PC. A standard Windows account
 can use this feature. The default SSH trust file is `%USERPROFILE%\.ssh\known_hosts`.
 
+## Release size
+
+Both Release scripts load [release.toml](release.toml) to optimize the desktop
+client and its dependencies for size with ThinLTO. Cargo strips symbols from
+the desktop executable on every Release build. For a standalone executable with
+the same optimizations as the packaged app, run this command from the repository root.
+
+```sh
+cargo build --release --locked -p desktop-gpui --config apps/desktop-gpui/release.toml
+```
+
 The **Desktop GPUI** GitHub Actions workflow runs the same Release scripts on
-native runners. The workflow run's **Artifacts** section includes the Windows
+native runners. Its job summaries report executable sizes and the macOS disk
+image size in MiB. The workflow run's **Artifacts** section includes the Windows
 executable with its translations, the zipped macOS app (`ITerm-macOS`), and the
 disk image (`ITerm-macOS-dmg`).
 
