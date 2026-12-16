@@ -5,6 +5,9 @@ A native desktop terminal and SFTP client built with GPUI Kit 0.12.0. At startup
 or switch to **SFTP Files** and select a profile to browse files. Each area
 supports multiple tabs. The Alacritty adapter parses local and remote terminal output.
 
+For interface changes, see the [ITerm GPUI design guidelines](docs/design/README.md)
+(简体中文) and the [annotated design boards](docs/design/ui-optimization/README.md).
+
 ## Run on macOS
 
 Install Rust stable and Xcode Command Line Tools, then run from the repository root:
