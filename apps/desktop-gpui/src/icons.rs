@@ -37,15 +37,15 @@ macro_rules! glyphs {
 
 glyphs! {
     Box => "box", Cloud => "cloud", Database => "database", Drive => "drive", Globe => "globe",
-    Archive => "archive", ArrowUp => "up", Check => "check", ChevronRight => "right",
+    Archive => "archive", ArrowUp => "up", ArrowDown => "arrowDown", Check => "check", ChevronRight => "right",
     ClipboardPaste => "paste", Close => "close", Code => "code", Copy => "copy",
     Desktop => "desktop", Expand => "expand", Download => "download", File => "file", Folder => "folder",
     FolderPlus => "newFolder", Info => "alert", Key => "key", ListMinus => "remove",
-    Lock => "lock", Moon => "moon", Pause => "pause", Pencil => "edit", Play => "play",
-    Plus => "plus", RefreshCw => "refresh", RotateCcw => "retry", Scissors => "cut",
+    Lock => "lock", ArrowLeft => "back", ArrowRight => "arrow", ChevronDown => "down", Pause => "pause", Pencil => "edit",
+    Plus => "plus", RefreshCw => "refresh", Scissors => "cut",
     Search => "search", Server => "server", Settings => "settings", Sftp => "sftp",
     ShieldCheck => "shield", Sidebar => "sidebar", Split => "split", Stack => "stack",
-    Sun => "sun", Terminal => "ssh", Text => "text", Transfer => "transfer",
+    More => "more", Terminal => "ssh", Text => "text", Transfer => "transfer",
     Trash => "trash", Upload => "upload",
 }
 

@@ -53,7 +53,7 @@ fn split_expand_and_restore_keep_both_shells_and_the_divider(cx: &mut TestAppCon
     let server = app.runtime.block_on(TestServer::start(Behavior::Normal));
     let first = app.add(Area::Terminal, "Editor", &server, cx);
     let second = app.add(Area::Terminal, "Logs", &server, cx);
-    app.click_when_visible("split-right", cx);
+    app.menu_command("split-menu", &tr("split-right"), cx);
     cx.run_until_parked();
     let right = cx.update(|cx| app.desktop.read(cx).groups[Area::Terminal as usize].active_pane);
     let left_bounds = app.terminal_pane_bounds(first, cx);

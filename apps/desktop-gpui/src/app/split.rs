@@ -207,6 +207,16 @@ impl SplitLayout {
         }
     }
 
+    pub(super) fn replace(&mut self, previous: u64, next: u64) {
+        if let Some(pane) = self.pane_for(previous)
+            && let Some(tabs) = self.root.tabs_mut(pane)
+            && let Some(id) = tabs.tabs.iter_mut().find(|id| **id == previous)
+        {
+            *id = next;
+            tabs.active = Some(next);
+        }
+    }
+
     pub(super) fn select(&mut self, tab: u64) {
         if let Some(pane) = self.pane_for(tab)
             && let Some(tabs) = self.root.tabs_mut(pane)
@@ -401,7 +411,7 @@ impl SplitLayout {
         let content = leaf
             .active
             .and_then(|id| group.tabs.iter().find(|tab| tab.id == id))
-            .map(|tab| self.session(area, tab, leaf, group.active_pane, cx));
+            .map(|tab| self.session(area, tab, leaf, cx));
         let pane = leaf.id;
         let owner = cx.weak_entity();
         let key = match area {
@@ -439,7 +449,6 @@ impl SplitLayout {
         area: Area,
         tab: &SessionTab,
         leaf: &PaneTabs,
-        active_pane: u64,
         cx: &mut Context<Desktop>,
     ) -> AnyElement {
         let id = tab.id;
@@ -478,14 +487,6 @@ impl SplitLayout {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .when(matches!(self.root, Pane::Split { .. }), |pane| {
-                let color = if pane_id == active_pane {
-                    cx.theme().ring
-                } else {
-                    cx.theme().border
-                };
-                pane.border_t_1().border_color(color)
-            })
             .child(tab.view.element(cx))
             .on_prepaint(move |size, _, _| measured.set(size))
             .child(indicator)

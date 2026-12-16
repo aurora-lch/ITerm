@@ -1,14 +1,17 @@
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role, Subscription,
-    Task, TestSupportExt, Window,
+    App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
+    ListState, OperatingSystem, Role, Subscription, Task, TestSupportExt, Window,
     component::{
-        ActiveTheme, Icon, IndexPath, Sizable, StyledExt,
+        ActiveTheme, Icon, Sizable, StyledExt,
         button::ButtonVariants,
+        checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
-        list::{List, ListDelegate, ListEvent, ListItem, ListState},
+        list::ListItem,
+        menu::{ContextMenuExt, PopupMenuItem},
         scroll::ScrollableElement,
+        spinner::Spinner,
     },
-    div,
+    div, list,
     prelude::*,
     rems,
 };
@@ -17,194 +20,28 @@ use crate::{
     app::{EditConnection, NewConnection, NewLocalTerminal},
     connection::{ConnectRequest, known_hosts},
     connection_dialog::{DialogEvent, host_key_actions, host_key_details},
-    i18n::tr,
+    i18n::{tr, tr_args},
     icons::Glyph,
     saved_connections::{ConnectionStore, SavedConnection},
     session::HostKeyConfirmation,
 };
 
-const CARD_HEIGHT_REM: f32 = 4.;
-const CARD_GAP_REM: f32 = 0.125;
-
-#[derive(Default)]
-struct Profiles {
-    saved: Vec<SavedConnection>,
-    visible: Vec<usize>,
-    query: String,
-}
-
-impl Profiles {
-    fn filter(&mut self) {
-        self.visible = self
-            .saved
-            .iter()
-            .enumerate()
-            .filter_map(|(index, profile)| {
-                (self.query.is_empty()
-                    || profile.name.to_lowercase().contains(&self.query)
-                    || profile.address().to_lowercase().contains(&self.query))
-                .then_some(index)
-            })
-            .collect();
-    }
-
-    fn profile(&self, row: usize) -> Option<&SavedConnection> {
-        self.visible.get(row).map(|&index| &self.saved[index])
-    }
-}
-
-impl ListDelegate for Profiles {
-    type Item = ListItem;
-
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.visible.len()
-    }
-
-    fn perform_search(
-        &mut self,
-        query: &str,
-        window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> Task<()> {
-        self.query = query.trim().to_lowercase();
-        self.filter();
-        // ListState selects from the previous frame's rows. When a typo is
-        // corrected, that frame can be empty even though the query now matches.
-        cx.defer_in(window, |list, window, cx| {
-            if list.selected_index().is_none() && !list.delegate().visible.is_empty() {
-                list.set_selected_index(Some(IndexPath::default()), window, cx);
-                cx.notify();
-            }
-        });
-        Task::ready(())
-    }
-
-    fn render_empty(
-        &mut self,
-        _: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> impl IntoElement {
-        let message = tr("picker-no-matches");
-        div()
-            .id("picker-no-matches")
-            .test_support()
-            .role(Role::Status)
-            .aria_label(message.clone())
-            .p_3()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(message)
-    }
-
-    fn set_selected_index(
-        &mut self,
-        _: Option<IndexPath>,
-        _: &mut Window,
-        _: &mut Context<ListState<Self>>,
-    ) {
-    }
-
-    fn render_item(
-        &mut self,
-        ix: IndexPath,
-        _: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> Option<ListItem> {
-        let theme = cx.theme();
-        let profile = self.profile(ix.row)?;
-        let id = profile.id;
-        let uses_key = profile.private_key.is_some();
-        let address = profile.address();
-        let name = profile.name.trim();
-        let named = !name.is_empty() && name != address;
-        let details = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .when(named, |details| {
-                details.child(div().font_semibold().truncate().child(name.to_owned()))
-            })
-            .child(
-                div()
-                    .truncate()
-                    .when(named, |address| {
-                        address
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                    })
-                    .child(address),
-            );
-        Some(
-            ListItem::new(format!("profile-{}", profile.id))
-                .accessibility_label(profile.list_title())
-                .cursor_pointer()
-                .h(rems(CARD_HEIGHT_REM))
-                .my(rems(CARD_GAP_REM / 2.))
-                .px_3()
-                .text_sm()
-                .rounded(theme.radius)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size_9()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(theme.radius)
-                                .bg(theme.muted)
-                                .child(Icon::new(Glyph::for_profile(name)).small()),
-                        )
-                        .child(details)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(
-                                    Icon::new(if uses_key { Glyph::Key } else { Glyph::Lock })
-                                        .xsmall(),
-                                )
-                                .child(tr(if uses_key {
-                                    "connection-key-label"
-                                } else {
-                                    "connection-password"
-                                })),
-                        )
-                        .child(
-                            crate::ui::button(format!("edit-{id}"), true)
-                                .ghost()
-                                .small()
-                                .icon(Glyph::Pencil)
-                                .accessibility_label(tr("connection-edit"))
-                                .tooltip(tr("connection-edit"))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.dispatch_action(Box::new(EditConnection(id)), cx);
-                                }),
-                        )
-                        .child(
-                            Icon::new(Glyph::ChevronRight)
-                                .xsmall()
-                                .text_color(theme.muted_foreground),
-                        ),
-                ),
-        )
-    }
-}
+use std::collections::HashMap;
+use uuid::Uuid;
 
 pub(crate) struct ConnectionPicker {
     allow_local: bool,
     queued_profile: Option<uuid::Uuid>,
-    list: Entity<ListState<Profiles>>,
+    // The credential form changes one row's height. GPUI's variable-height list
+    // preserves the other rows and scroll anchor as the form opens.
+    rows: ListState,
+    search: Entity<InputState>,
+    saved: Vec<SavedConnection>,
+    visible: Vec<usize>,
+    highlighted: Option<Uuid>,
+    open: HashMap<Uuid, usize>,
+    remember: bool,
+    pub(crate) replacing: Option<u64>,
     secret: Entity<InputState>,
     store: Result<ConnectionStore, String>,
     selected: Option<SavedConnection>,
@@ -231,13 +68,15 @@ impl ConnectionPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let list = cx.new(|cx| ListState::new(Profiles::default(), window, cx).searchable(true));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("picker-search")));
         let secret = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let list_events = cx.subscribe_in(&list, window, |this, list, event, window, cx| {
-            if let ListEvent::Confirm(ix) = event
-                && let Some(profile) = list.read(cx).delegate().profile(ix.row)
-            {
-                this.choose(profile.clone(), window, cx);
+        // Programmatic clears (Escape) do not emit InputEvent::Change.
+        let mut query = gpui_kit::SharedString::default();
+        let list_events = cx.observe(&search, move |this, search, cx| {
+            let next = search.read(cx).value();
+            if next != query {
+                query = next;
+                this.filter(cx);
             }
         });
         let input_events = cx.subscribe_in(&secret, window, |this, _, event, window, cx| {
@@ -248,7 +87,14 @@ impl ConnectionPicker {
         let mut picker = Self {
             allow_local: false,
             queued_profile: None,
-            list,
+            search,
+            saved: Vec::new(),
+            visible: Vec::new(),
+            highlighted: None,
+            open: HashMap::new(),
+            rows: ListState::new(0, ListAlignment::Top, window.rem_size() * 6.),
+            remember: false,
+            replacing: None,
             secret,
             store,
             selected: None,
@@ -274,10 +120,74 @@ impl ConnectionPicker {
         self
     }
 
-    pub(crate) fn profiles<'a>(&self, cx: &'a App) -> Option<&'a [SavedConnection]> {
-        self.loading
-            .is_none()
-            .then(|| self.list.read(cx).delegate().saved.as_slice())
+    pub(crate) fn profiles(&self) -> Option<&[SavedConnection]> {
+        (self.loading.is_none() && self.replacing.is_none()).then_some(&self.saved)
+    }
+
+    pub(crate) fn reconnect(
+        &mut self,
+        id: u64,
+        profile: SavedConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = None;
+        self.replacing = Some(id);
+        self.saved = vec![profile.clone()];
+        self.visible.clear();
+        self.queued_profile = None;
+        self.choose(profile, window, cx);
+        self.focus(window, cx);
+    }
+
+    pub(crate) fn set_open(&mut self, open: &HashMap<Uuid, usize>, cx: &mut Context<Self>) {
+        if self.open != *open {
+            self.open.clone_from(open);
+            self.filter(cx);
+        }
+    }
+
+    fn filter(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        self.visible = self
+            .saved
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, p)| {
+                (self.profile_id() == Some(p.id)
+                    || query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || p.address().to_lowercase().contains(&query))
+                .then_some(ix)
+            })
+            .collect();
+        self.visible.sort_by_key(|&ix| {
+            self.open
+                .get(&self.saved[ix].id)
+                .copied()
+                .unwrap_or_default()
+                == 0
+        });
+        self.rows.reset(self.visible.len());
+        if !self
+            .visible
+            .iter()
+            .any(|&ix| Some(self.saved[ix].id) == self.highlighted)
+        {
+            self.highlighted = self.visible.first().map(|&ix| self.saved[ix].id);
+        }
+        self.reveal();
+        cx.notify();
+    }
+
+    fn reveal(&self) {
+        if let Some(ix) = self
+            .visible
+            .iter()
+            .position(|&i| Some(self.saved[i].id) == self.highlighted)
+        {
+            self.rows.scroll_to_reveal_item(ix);
+        }
     }
 
     pub(crate) fn choose_id(
@@ -291,15 +201,7 @@ impl ConnectionPicker {
         }
         if self.loading.is_some() {
             self.queued_profile = Some(id);
-        } else if let Some(profile) = self
-            .list
-            .read(cx)
-            .delegate()
-            .saved
-            .iter()
-            .find(|p| p.id == id)
-            .cloned()
-        {
+        } else if let Some(profile) = self.saved.iter().find(|p| p.id == id).cloned() {
             self.choose(profile, window, cx);
         } else if self.storage_error.is_none() {
             self.error = Some(tr("connection-profile-changed"));
@@ -332,13 +234,8 @@ impl ConnectionPicker {
                     this.storage_error = Some(error);
                     Vec::new()
                 });
-                this.list.update(cx, |list, cx| {
-                    let delegate = list.delegate_mut();
-                    delegate.saved = profiles;
-                    delegate.filter();
-                    list.set_selected_index(None, window, cx);
-                    cx.notify();
-                });
+                this.saved = profiles;
+                this.filter(cx);
                 if let Some(id) = this.queued_profile.take() {
                     this.choose_id(id, window, cx);
                 }
@@ -386,11 +283,7 @@ impl ConnectionPicker {
         self.error = None;
         self.selected = None;
         self.clear_secret(window, cx);
-        self.list.update(cx, |list, cx| {
-            list.set_selected_index(None, window, cx);
-            cx.notify();
-        });
-        cx.notify();
+        self.filter(cx);
     }
 
     fn clear_secret(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -404,6 +297,20 @@ impl ConnectionPicker {
         }
         self.clear_secret(window, cx);
         self.selected = Some(profile.clone());
+        self.highlighted = Some(profile.id);
+        self.remember = profile.remembers_password();
+        if !self
+            .visible
+            .iter()
+            .any(|&ix| self.saved[ix].id == profile.id)
+        {
+            self.filter(cx);
+        }
+        self.reveal();
+        cx.on_next_frame(window, |this, _, cx| {
+            this.reveal();
+            cx.notify();
+        });
         self.error = None;
         if profile.remembers_password() {
             let Ok(store) = self.store.clone() else {
@@ -437,8 +344,52 @@ impl ConnectionPicker {
         let Some(profile) = &self.selected else {
             return;
         };
-        let form = profile.form(self.secret.read(cx).value().to_string());
-        self.finish(form.connect_request(known_hosts()), window, cx);
+        let secret = self.secret.read(cx).value().to_string();
+        let request = profile.form(secret).connect_request(known_hosts());
+        if self.replacing.is_none()
+            && profile.private_key.is_none()
+            && (self.remember || profile.remembers_password())
+            && let Ok(request) = request
+        {
+            let Ok(store) = self.store.clone() else {
+                return;
+            };
+            let previous = profile.clone();
+            let mut saved = previous.clone();
+            saved.remember_password = self.remember;
+            self.preparing = Some(cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let password = match &request.auth {
+                            iterm_core::ssh::Authentication::Password(value)
+                                if saved.remember_password =>
+                            {
+                                Some(value.as_str())
+                            }
+                            _ => None,
+                        };
+                        store
+                            .save_edit(&saved, Some(&previous), password)
+                            .map(|()| (request, saved))
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.preparing = None;
+                    let request = result.map(|(request, saved)| {
+                        if let Some(p) = this.saved.iter_mut().find(|p| p.id == saved.id) {
+                            *p = saved.clone();
+                        }
+                        this.selected = Some(saved);
+                        request
+                    });
+                    this.finish(request, window, cx);
+                });
+            }));
+            cx.notify();
+        } else {
+            self.finish(request, window, cx);
+        }
     }
 
     fn finish(
@@ -452,7 +403,6 @@ impl ConnectionPicker {
                 self.busy = true;
                 self.error = None;
                 self.request = Some(request);
-                self.clear_secret(window, cx);
                 cx.emit(DialogEvent::Submit);
             }
             Err(error) => self.error = Some(error),
@@ -473,19 +423,382 @@ impl Focusable for ConnectionPicker {
             self.focus.clone()
         } else if self.selected.is_some() {
             self.secret.focus_handle(cx)
-        } else if self.list.read(cx).delegate().saved.is_empty() {
+        } else if self.saved.is_empty() {
             self.create_focus.clone()
         } else {
-            self.list.focus_handle(cx)
+            self.search.focus_handle(cx)
         }
     }
 }
 
+impl ConnectionPicker {
+    fn delete(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.saved.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let Ok(store) = self.store.clone() else {
+            return;
+        };
+        if self.has_selection() || self.loading.is_some() {
+            return;
+        }
+        let confirm = crate::ui::confirm_destructive(
+            window,
+            &tr_args("picker-delete-confirm", &[("name", &profile.list_title())]),
+            None,
+            tr("connection-cancel"),
+            tr("files-action-delete"),
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if !confirm.await {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.delete(&profile) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => this.refresh(window, cx),
+                    Err(error) => this.storage_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let mac = cx.platform_info().os == OperatingSystem::Mac;
+        let command = if mac {
+            stroke.modifiers.platform
+        } else {
+            stroke.modifiers.control
+        };
+        if stroke.key == "escape" {
+            if self.selected.is_none() && !self.search.read(cx).value().is_empty() {
+                self.search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            } else if self.cancellable || self.has_selection() {
+                cx.emit(DialogEvent::Cancel);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.has_selection()
+            || self.visible.is_empty()
+            || !self.search.focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        let pos = self
+            .visible
+            .iter()
+            .position(|&ix| Some(self.saved[ix].id) == self.highlighted)
+            .unwrap_or_default();
+        let id = self.saved[self.visible[pos]].id;
+        match stroke.key.as_str() {
+            "up" | "down" => {
+                let next = if stroke.key == "up" {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(self.visible.len() - 1)
+                };
+                self.highlighted = Some(self.saved[self.visible[next]].id);
+                self.reveal();
+                cx.notify();
+            }
+            "enter" => self.choose_id(id, window, cx),
+            "e" if command => window.dispatch_action(Box::new(EditConnection(id)), cx),
+            "backspace" if mac && command => self.delete(id, window, cx),
+            "delete" if !mac && command => self.delete(id, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn credentials(&self, profile: &SavedConnection, cx: &Context<Self>) -> Div {
+        let pending = self.busy || self.preparing.is_some();
+        let key = profile.private_key.is_some();
+        let (id, label) = if key {
+            ("picker-passphrase", tr("connection-passphrase"))
+        } else {
+            ("picker-password", tr("connection-password"))
+        };
+        let cancel = crate::ui::button("cancel-picker", true)
+            .ghost()
+            .label(tr("connection-cancel"))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Cancel)));
+        let body = div().flex().flex_col().gap_1().px_3().pb_3().text_sm();
+        if pending {
+            return body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new().small())
+                    .child(div().flex_1().child(tr(if self.busy {
+                        "connection-connecting"
+                    } else {
+                        "connection-preparing"
+                    })))
+                    .child(cancel),
+            );
+        }
+        let theme = cx.theme();
+        body.pl(rems(3.5))
+            .child(label.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_32().child(
+                            Input::new(&self.secret)
+                                .id(id)
+                                .aria_label(label)
+                                .when(self.error.is_some(), |input| {
+                                    input.border_color(theme.danger)
+                                }),
+                        ),
+                    )
+                    .child(
+                        div().flex().items_center().gap_1().child(cancel).child(
+                            crate::ui::button("connect-profile", true)
+                                .primary()
+                                .label(tr("connection-connect"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_secret(window, cx)
+                                })),
+                        ),
+                    ),
+            )
+            .when_some(self.error.clone(), |body, error| {
+                body.child(picker_error(error, cx))
+            })
+            .when(!key && self.replacing.is_none(), |body| {
+                body.child(
+                    Checkbox::new("picker-remember")
+                        .checked(self.remember)
+                        .label(crate::ui::remember_password_label())
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.remember = *checked;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn render_row(&self, ix: usize, window: &Window, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        let Some(&index) = self.visible.get(ix) else {
+            return div().into_any_element();
+        };
+        let p = &self.saved[index];
+        let id = p.id;
+        let expanded = self.profile_id() == Some(id);
+        let highlighted = self.highlighted == Some(id);
+        let theme = cx.theme();
+        let count = self.open.get(&id).copied().unwrap_or_default();
+        let open = count > 0;
+        let first = ix == 0
+            || (!open
+                && self
+                    .open
+                    .get(&self.saved[self.visible[ix - 1]].id)
+                    .is_some_and(|n| *n > 0));
+        let narrow = window.viewport_size().width / window.rem_size() < 35.;
+        let address = p.address();
+        let named = !p.name.trim().is_empty() && p.name != address;
+        let owner = cx.weak_entity();
+        let disabled = self.busy || self.preparing.is_some();
+        let reconnecting = self.replacing.is_some();
+        let row = ListItem::new(format!("profile-{id}"))
+            .accessibility_label(p.list_title())
+            .h_12()
+            .px_3()
+            .rounded(theme.radius)
+            .text_sm()
+            .when(highlighted && !expanded, |row| row.bg(theme.list_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.profile_id() != Some(id) && !disabled && this.replacing.is_none() {
+                    this.choose_id(id, window, cx);
+                    this.focus(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size_8()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .text_color(theme.muted_foreground)
+                            .child(Icon::new(Glyph::for_profile(&p.name)).small()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .when(named, |d| {
+                                d.child(div().font_semibold().truncate().child(p.name.clone()))
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .when(named, |d| d.text_xs().text_color(theme.muted_foreground))
+                                    .child(address),
+                            ),
+                    )
+                    .when(!narrow, |d| {
+                        d.child(
+                            div().w_24().flex().child(
+                                div()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(tr(if p.private_key.is_some() {
+                                        "connection-key-label"
+                                    } else {
+                                        "connection-password"
+                                    })),
+                            ),
+                        )
+                    })
+                    .when(open || !narrow, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(!narrow, |slot| slot.w_24())
+                                .when(open, |slot| {
+                                    slot.child(crate::ui::status_dot(true, cx)).child(tr_args(
+                                        "picker-tab-count",
+                                        &[("count", &count.to_string())],
+                                    ))
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .size_6()
+                            .when(!highlighted && !expanded, |slot| {
+                                slot.opacity(0.)
+                                    .group_hover("connection-row", |s| s.opacity(1.))
+                            })
+                            .when(!disabled && self.replacing.is_none(), |slot| {
+                                slot.child(
+                                    crate::ui::button(format!("edit-{id}"), true)
+                                        .ghost()
+                                        .small()
+                                        .icon(Glyph::Pencil)
+                                        .accessibility_label(tr("connection-edit"))
+                                        .tooltip(tr("connection-edit"))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            window
+                                                .dispatch_action(Box::new(EditConnection(id)), cx);
+                                        }),
+                                )
+                            }),
+                    ),
+            );
+        let mut body = div().flex().flex_col().w_full().px_1();
+        if first {
+            let opened = self
+                .visible
+                .partition_point(|&i| self.open.get(&self.saved[i].id).is_some_and(|n| *n > 0));
+            body = body.child(
+                div()
+                    .h_7()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(tr(if open {
+                        "picker-open-here"
+                    } else {
+                        "sidebar-saved"
+                    }))
+                    .child(
+                        if open {
+                            opened
+                        } else {
+                            self.visible.len() - opened
+                        }
+                        .to_string(),
+                    ),
+            );
+        }
+        body.child(
+            div()
+                .flex()
+                .flex_col()
+                .rounded(theme.radius)
+                .when(expanded, |d| d.border_1().border_color(theme.primary))
+                .child(
+                    div()
+                        .id(format!("profile-actions-{id}"))
+                        .group("connection-row")
+                        .child(row)
+                        .context_menu(move |menu, _, _| {
+                            let owner = owner.clone();
+                            menu.item(
+                                PopupMenuItem::new(tr("connection-edit"))
+                                    .icon(Glyph::Pencil)
+                                    .disabled(disabled || reconnecting)
+                                    .action(Box::new(EditConnection(id))),
+                            )
+                            .item(
+                                PopupMenuItem::new(tr("files-menu-delete"))
+                                    .danger()
+                                    .disabled(disabled || expanded)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = owner
+                                            .update(cx, |this, cx| this.delete(id, window, cx));
+                                    }),
+                            )
+                        }),
+                )
+                .when(expanded, |d| d.child(self.credentials(p, cx))),
+        )
+        .into_any_element()
+    }
+}
+
+fn picker_error(error: String, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id("picker-error")
+        .test_support()
+        .role(Role::Alert)
+        .aria_label(error.clone())
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .child(error)
+}
+
 impl Render for ConnectionPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preparing = self.preparing.is_some();
-        let pending = self.busy || preparing;
-        let can_cancel = self.cancellable || self.selected.is_some();
         let mut view = crate::ui::content_surface(cx)
             .id("connection-picker")
             .test_support()
@@ -494,24 +807,12 @@ impl Render for ConnectionPicker {
             .size_full()
             .flex()
             .flex_col()
+            .items_center()
             .p_4()
-            .gap_3()
-            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key != "escape" {
-                    return;
-                }
-                if this.selected.is_none() && !this.list.read(cx).delegate().query.is_empty() {
-                    cx.stop_propagation();
-                    this.list
-                        .update(cx, |list, cx| list.set_query("", window, cx));
-                } else if can_cancel {
-                    cx.stop_propagation();
-                    cx.emit(DialogEvent::Cancel);
-                }
-            }));
+            .gap_2()
+            .capture_key_down(cx.listener(Self::key_down));
         if let Some(prompt) = &self.host_key {
             return view
-                .items_center()
                 .child(
                     div()
                         .flex_1()
@@ -527,202 +828,161 @@ impl Render for ConnectionPicker {
                     |picker| picker.host_key.take(),
                 )));
         }
-        let status = if self.busy {
-            Some(tr("connection-connecting"))
-        } else if preparing {
-            Some(tr("connection-preparing"))
-        } else if self.loading.is_some() {
-            Some(tr("picker-loading"))
-        } else {
-            None
-        };
-        view = view.when_some(status, |view, status| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(status),
-            )
-        });
-        if let Some(error) = self.error.as_ref().or(self.storage_error.as_ref()) {
-            view = view.child(
-                div().max_h_24().overflow_y_scrollbar().child(
-                    div()
-                        .id("picker-error")
-                        .role(Role::Alert)
-                        .test_support()
-                        .aria_label(error.clone())
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
-                ),
-            );
+        if self.loading.is_some() {
+            return view.child(tr("picker-loading"));
         }
-        if self.storage_error.is_some() && self.store.is_ok() {
-            view = view.child(
-                crate::ui::button("reload-profiles", true)
-                    .self_start()
-                    .label(tr("picker-reload"))
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
-            );
-        }
-        if !pending && self.loading.is_none() {
-            let has_profiles = !self.list.read(cx).delegate().saved.is_empty();
-            let local = self.allow_local.then(|| {
-                // Opening the tab reads this picker synchronously, so dispatch outside cx.listener.
-                let focus = self.focus.clone();
-                crate::ui::button("picker-local", true)
-                    .ghost()
-                    .icon(Glyph::Desktop)
-                    .label(tr("local-terminal-new"))
-                    .on_click(move |_, window, cx| {
-                        focus.dispatch_action(&NewLocalTerminal, window, cx)
-                    })
-            });
-            let create = crate::ui::button("create-connection", true)
-                .icon(Glyph::Plus)
-                .label(tr("connection-new"))
-                .track_focus(&self.create_focus)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.focus.dispatch_action(&NewConnection, window, cx)
-                }));
-            view = view.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .when(!has_profiles, |body| body.justify_center())
-                    .child(if has_profiles {
-                        div()
-                            .w_full()
-                            .max_w(rems(45.))
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div().text_xl().font_semibold().child(tr("picker-title")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .children(local)
-                                            .child(create),
-                                    ),
-                            )
-                            .child(div().flex_1().min_h_0().child(
-                                List::new(&self.list).search_placeholder(tr("picker-search")),
-                            ))
-                            .when(!can_cancel, |body| {
-                                body.child(
-                                    div()
-                                        .border_t_1()
-                                        .border_color(cx.theme().border)
-                                        .pt_3()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_3()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .children(
-                                            [("↑ ↓", "picker-select"), ("↵", "picker-open")].map(
-                                                |(key, action)| {
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            div()
-                                                                .border_1()
-                                                                .border_color(cx.theme().border)
-                                                                .px_2()
-                                                                .rounded_sm()
-                                                                .child(key),
-                                                        )
-                                                        .child(tr(action))
-                                                },
-                                            ),
-                                        ),
-                                )
-                            })
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .h_12()
-                                    .flex()
-                                    .items_end()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .child(tr(if self.allow_local {
-                                        "dialog-connect-title"
-                                    } else {
-                                        "sidebar-files"
-                                    })),
-                            )
-                            .child(create.primary())
-                            .child(div().h_12().children(local))
-                    }),
-            );
-        }
-        if let Some(profile) = self.selected.as_ref().filter(|_| !pending) {
-            let (id, label) = if profile.private_key.is_some() {
-                ("picker-passphrase", tr("connection-passphrase"))
-            } else {
-                ("picker-password", tr("connection-password"))
-            };
-            view = view.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(profile.list_title())
-                    .child(div().text_sm().child(label.clone()))
-                    .child(Input::new(&self.secret).id(id).aria_label(label)),
-            );
-        }
-        if can_cancel {
-            view = view.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        crate::ui::button("cancel-picker", true)
-                            .ghost()
-                            .label(tr("connection-cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Cancel))),
+        if let Some(error) = self
+            .storage_error
+            .clone()
+            .or_else(|| self.error.clone().filter(|_| !self.has_selection()))
+        {
+            view = view
+                .child(picker_error(error, cx))
+                .when(self.store.is_ok(), |v| {
+                    v.child(
+                        crate::ui::button("reload-profiles", true)
+                            .label(tr("picker-reload"))
+                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
                     )
-                    .when(self.selected.is_some() && !pending, |actions| {
-                        actions.child(
-                            crate::ui::button("connect-profile", true)
-                                .primary()
-                                .label(tr("connection-connect"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_secret(window, cx)
-                                })),
-                        )
-                    }),
-            );
+                });
         }
-        view
+        let enabled = !self.busy && self.preparing.is_none();
+        let local = self.allow_local.then(|| {
+            let focus = self.focus.clone();
+            crate::ui::button("picker-local", enabled)
+                .ghost()
+                .icon(Glyph::Desktop)
+                .label(tr("local-terminal-title"))
+                .on_click(move |_, window, cx| focus.dispatch_action(&NewLocalTerminal, window, cx))
+        });
+        let create = crate::ui::button("create-connection", enabled)
+            .icon(Glyph::Plus)
+            .label(tr("connection-new"))
+            .track_focus(&self.create_focus)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.focus.dispatch_action(&NewConnection, window, cx)
+            }));
+        if self.saved.is_empty() {
+            return view
+                .justify_center()
+                .child(
+                    div()
+                        .h_12()
+                        .flex()
+                        .items_end()
+                        .text_lg()
+                        .font_semibold()
+                        .child(tr(if self.allow_local {
+                            "dialog-connect-title"
+                        } else {
+                            "sidebar-files"
+                        })),
+                )
+                .child(create.primary())
+                .child(div().h_12().children(local));
+        }
+        let owner = cx.entity();
+        let theme = cx.theme();
+        let mac = cx.platform_info().os == OperatingSystem::Mac;
+        view.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .max_w(rems(49.))
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_lg().font_semibold().child(tr("picker-title")))
+                                .child(crate::ui::count_badge(self.saved.len(), cx)),
+                        )
+                        .child(div().flex_1())
+                        .children(local)
+                        .child(create),
+                )
+                .child(
+                    Input::new(&self.search)
+                        .id("picker-search")
+                        .aria_label(tr("picker-search"))
+                        .disabled(self.has_selection())
+                        .prefix(Icon::new(Glyph::Search).small())
+                        .cleanable(true),
+                )
+                .when(self.visible.is_empty(), |body| {
+                    body.child(
+                        div()
+                            .id("picker-no-matches")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(tr("picker-no-matches"))
+                            .p_3()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(tr("picker-no-matches")),
+                    )
+                })
+                .child(
+                    crate::scroll_area::with_vertical_scrollbar(
+                        "picker-scroll",
+                        &self.rows,
+                        list(self.rows.clone(), move |ix, window, cx| {
+                            owner.update(cx, |this, cx| this.render_row(ix, window, cx))
+                        })
+                        .flex_1()
+                        .min_h_0(),
+                    )
+                    .flex_1(),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(theme.border)
+                .pt_2()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .children(
+                    [
+                        ("↑ ↓", "picker-select"),
+                        ("↵", "connection-connect"),
+                        (if mac { "⌘E" } else { "Ctrl E" }, "connection-edit"),
+                        (if mac { "⌘⌫" } else { "Ctrl Del" }, "files-menu-delete"),
+                        ("Esc", "picker-clear-close"),
+                    ]
+                    .map(|(key, action)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .px_1()
+                                    .rounded_sm()
+                                    .child(key),
+                            )
+                            .child(tr(action))
+                    }),
+                ),
+        )
     }
 }
 

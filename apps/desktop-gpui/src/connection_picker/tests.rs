@@ -153,7 +153,7 @@ fn empty_search_results_allow_refining_or_clearing_the_query(cx: &mut TestAppCon
     store.save(&first, None).unwrap();
     store.save(&target, None).unwrap();
     let (window, picker) = open(store, cx);
-    let list = cx.update(|cx| picker.read(cx).list.clone());
+    let search = cx.update(|cx| picker.read(cx).search.clone());
     for (query, matches_first, matches_target) in [
         ("missing", false, false),
         ("部署", false, true),
@@ -162,7 +162,12 @@ fn empty_search_results_allow_refining_or_clearing_the_query(cx: &mut TestAppCon
     ] {
         window
             .update(cx, |_, window, cx| {
-                list.update(cx, |list, cx| list.set_query(query, window, cx));
+                search.update(cx, |input, cx| input.set_value(query, window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
                 window.render_frame(cx);
                 for (profile, matched) in [(&first, matches_first), (&target, matches_target)] {
                     assert_eq!(
@@ -211,7 +216,7 @@ fn selecting_a_profile_without_a_saved_password_prompts_in_place(cx: &mut TestAp
         assert!(
             matches!(&request.auth, Authentication::Password(secret) if secret == " one-time ")
         );
-        assert!(picker.secret.read(cx).value().is_empty());
+        assert_eq!(picker.secret.read(cx).value().as_ref(), " one-time ");
     });
     assert_eq!(store.password(&profile).unwrap(), None);
 }
@@ -257,8 +262,8 @@ fn key_profile_picker_prompts_for_an_optional_one_time_passphrase(cx: &mut TestA
                     value.as_deref(),
                     (!passphrase.is_empty()).then_some(passphrase)
                 );
-                assert!(picker.read(cx).secret.read(cx).value().is_empty());
                 picker.update(cx, |picker, cx| picker.dismiss(window, cx));
+                assert!(picker.read(cx).secret.read(cx).value().is_empty());
             })
             .unwrap();
     }

@@ -147,7 +147,7 @@ pub(crate) fn status_bar(cx: &App) -> Div {
         .flex()
         .items_center()
         .gap_3()
-        .h_8()
+        .h_7()
         .px_3()
         .flex_shrink_0()
         .min_w_0()
@@ -160,7 +160,49 @@ pub(crate) fn status_bar(cx: &App) -> Div {
         .text_color(cx.theme().muted_foreground)
 }
 
-pub(crate) fn endpoint_status(protocol: &str, endpoint: &str, online: bool, cx: &App) -> Div {
+pub(crate) fn show_folder_label() -> String {
+    crate::i18n::tr(if cfg!(target_os = "macos") {
+        "show-in-finder"
+    } else {
+        "show-in-folder"
+    })
+}
+
+pub(crate) fn remember_password_label() -> String {
+    crate::i18n::tr(if cfg!(windows) {
+        "remember-windows"
+    } else if cfg!(target_os = "macos") {
+        "remember-keychain"
+    } else {
+        "connection-remember-password"
+    })
+}
+
+pub(crate) fn status_dot(online: bool, cx: &App) -> Div {
+    div()
+        .size_2()
+        .flex_none()
+        .rounded_full()
+        .when(online, |dot| dot.bg(cx.theme().success))
+        .when(!online, |dot| {
+            dot.border_1().border_color(cx.theme().muted_foreground)
+        })
+}
+
+pub(crate) fn count_badge(value: usize, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .px_1p5()
+        .text_xs()
+        .rounded_sm()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .text_color(cx.theme().muted_foreground)
+        .child(value.to_string())
+}
+
+pub(crate) fn endpoint_status(endpoint: &str, online: bool, cx: &App) -> Div {
     let label = crate::i18n::tr(if online {
         "session-connected"
     } else {
@@ -172,36 +214,18 @@ pub(crate) fn endpoint_status(protocol: &str, endpoint: &str, online: bool, cx: 
         .gap_2()
         .flex_1()
         .min_w_0()
-        .child(
-            Icon::new(if online {
-                Glyph::ShieldCheck
-            } else {
-                Glyph::Info
-            })
-            .small()
-            .text_color(if online {
-                cx.theme().success
-            } else {
-                cx.theme().danger
-            }),
-        )
+        .child(status_dot(online, cx))
         .child(
             div()
-                .text_color(if online {
-                    cx.theme().success
-                } else {
-                    cx.theme().danger
-                })
-                .child(format!("{protocol} {label}")),
+                .flex_none()
+                .text_color(cx.theme().foreground)
+                .child(label),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .pl_3()
-                .border_l_1()
-                .border_color(cx.theme().border)
                 .font_family(cx.theme().mono_font_family.clone())
                 .child(endpoint.to_owned()),
         )

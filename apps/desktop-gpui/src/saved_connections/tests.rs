@@ -286,3 +286,22 @@ fn native_windows_password_limits_and_target_identity() {
     profile.username = "Alice".into();
     assert!(SystemKeychain.read(&profile.account()).unwrap().is_none());
 }
+
+#[test]
+fn deletion_checks_for_concurrent_edits_and_only_forgets_the_matching_password() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::for_test(directory.path().to_owned());
+    let first = example();
+    let second = example();
+    store.save(&first, Some("first")).unwrap();
+    store.save(&second, Some("second")).unwrap();
+    let mut renamed = first.clone();
+    renamed.name = "Renamed".into();
+    store.save_edit(&renamed, Some(&first), None).unwrap();
+    assert!(store.delete(&first).is_err());
+    assert_eq!(store.password(&renamed).unwrap().as_deref(), Some("first"));
+    store.delete(&renamed).unwrap();
+    assert!(store.passwords.read(&first.account()).unwrap().is_none());
+    assert_eq!(store.password(&second).unwrap().as_deref(), Some("second"));
+    assert_eq!(store.list().unwrap(), [second]);
+}

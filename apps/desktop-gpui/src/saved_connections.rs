@@ -181,24 +181,53 @@ impl ConnectionStore {
             None => profiles.push(profile.clone()),
         }
 
+        self.persist(
+            &profiles,
+            &account,
+            change_secret,
+            was_remembered,
+            typed_password,
+        )
+    }
+
+    pub fn delete(&self, expected: &SavedConnection) -> Result<(), String> {
+        let _lock = self.lock()?;
+        let mut profiles = self.list()?;
+        let ix = profiles
+            .iter()
+            .position(|p| p == expected)
+            .ok_or_else(|| tr("connection-profile-changed"))?;
+        profiles.remove(ix);
+        let remembered = expected.remembers_password();
+        self.persist(&profiles, &expected.account(), remembered, remembered, None)
+    }
+
+    fn persist(
+        &self,
+        profiles: &[SavedConnection],
+        account: &str,
+        change_secret: bool,
+        was_remembered: bool,
+        typed_password: Option<&str>,
+    ) -> Result<(), String> {
         // Stage a complete private file before making changes to the Keychain.
         let mut temp = NamedTempFile::new_in(&self.directory).map_err(save_error)?;
-        serde_json::to_writer_pretty(&mut temp, &profiles).map_err(|err| save_error(err.into()))?;
+        serde_json::to_writer_pretty(&mut temp, profiles).map_err(|err| save_error(err.into()))?;
         temp.write_all(b"\n").map_err(save_error)?;
         temp.as_file().sync_all().map_err(save_error)?;
         let original_password = if change_secret && was_remembered {
-            self.passwords.read(&account)?
+            self.passwords.read(account)?
         } else {
             None
         };
         if change_secret {
-            self.passwords.write(&account, typed_password)?;
+            self.passwords.write(account, typed_password)?;
         }
         if let Err(err) = temp.persist(self.directory.join("connections.json")) {
             let message = save_error(err.error);
             if change_secret {
                 self.passwords
-                    .write(&account, original_password.as_deref())
+                    .write(account, original_password.as_deref())
                     .map_err(|rollback| {
                         tr_args(
                             "connection-keychain-rollback",

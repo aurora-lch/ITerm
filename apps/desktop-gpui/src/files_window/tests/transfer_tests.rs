@@ -97,6 +97,7 @@ fn picker_batches_and_drops_share_slots_across_tabs(cx: &mut TestAppContext) {
     });
     assert_eq!(partials(), 2);
     // Removing b must release precisely its slot. c is ahead of d and e.
+    click(handle, ("files-task-more", 1usize), cx);
     click(handle, ("files-task-remove", 1usize), cx);
     wait_for_ui(&runtime, cx, |cx| {
         partials() == 3
@@ -428,13 +429,13 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
         if handle
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|text| {
-                        text.visible()
-                            && text.text().contains(" / 2.0 MiB")
-                            && text.text().contains(" · Upload ")
-                            && !text.text().starts_with("0 B")
+                window
+                    .find(("files-task-metrics", 0usize))
+                    .value()
+                    .is_some_and(|text| {
+                        text.contains(" / 2.0 MiB")
+                            && text.contains(" · Upload ")
+                            && !text.starts_with("0 B")
                     })
             })
             .unwrap()
@@ -481,6 +482,7 @@ fn paused_upload_can_resume_from_a_reopened_transfer_page(cx: &mut TestAppContex
             metrics
         })
         .unwrap();
+    click(reopened, ("files-task-more", 0usize), cx);
     click(reopened, ("files-task-discard", 0usize), cx);
     assert_eq!(
         cx.pending_prompt(),
@@ -540,7 +542,7 @@ fn retrying_a_failed_download_reuses_only_the_selected_row(cx: &mut TestAppConte
                     window
                         .try_find(("files-task-download-again", 0usize))
                         .is_some()
-                        && window.try_find(("files-task-remove", 0usize)).is_some()
+                        && window.try_find(("files-task-more", 0usize)).is_some()
                 })
                 .unwrap()
         });
@@ -597,7 +599,7 @@ fn a_failed_download_can_be_removed_offline_without_deleting_files(cx: &mut Test
         handle
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                window.try_find(("files-task-remove", 0usize)).is_some()
+                window.try_find(("files-task-more", 0usize)).is_some()
             })
             .unwrap()
     });
@@ -605,6 +607,7 @@ fn a_failed_download_can_be_removed_offline_without_deleting_files(cx: &mut Test
     wait_for_ui(&runtime, cx, |cx| {
         cx.update(|cx| !view.read(cx).connected())
     });
+    click(handle, ("files-task-more", 0usize), cx);
     click(handle, ("files-task-remove", 0usize), cx);
     handle
         .update(cx, |_, window, cx| {
@@ -706,12 +709,11 @@ fn paused_download_restores_on_a_new_connection_and_resumes_into_its_original_di
         reopened
             .update(cx, |_, window, cx| {
                 window.render_frame(cx);
-                window
-                    .try_find(("files-task-resume-strict", 0usize))
-                    .is_some()
+                window.try_find(("files-task-more", 0usize)).is_some()
             })
             .unwrap()
     });
+    click(reopened, ("files-task-more", 0usize), cx);
     click(reopened, ("files-task-resume-strict", 0usize), cx);
     wait_for_directory("/", &new_view, &runtime, cx);
     assert_eq!(
@@ -846,6 +848,7 @@ fn downloading_again_after_a_source_change_keeps_the_failed_job_until_discarded(
             assert!(window.try_find(("files-task-remove", 0usize)).is_none());
         })
         .unwrap();
+    click(handle, ("files-task-more", 0usize), cx);
     click(handle, ("files-task-download-copy", 0usize), cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert_eq!(
@@ -855,6 +858,7 @@ fn downloading_again_after_a_source_change_keeps_the_failed_job_until_discarded(
     let pending = runtime.block_on(backend.pending_downloads()).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, id);
+    click(handle, ("files-task-more", 0usize), cx);
     click(handle, ("files-task-discard", 0usize), cx);
     cx.simulate_prompt_answer("Discard download");
     wait_for_directory("/", &view, &runtime, cx);
@@ -936,6 +940,7 @@ fn removing_a_running_upload_also_removes_its_recovery_record(cx: &mut TestAppCo
     cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
     show_tasks(&view, cx);
     wait_for_upload_open(&server, &runtime, cx);
+    click(handle, ("files-task-more", 0usize), cx);
     click(handle, ("files-task-remove", 0usize), cx);
     wait_for_directory("/", &view, &runtime, cx);
     assert!(cx.update(|cx| view.read(cx).status.contains("Upload task removed")));
@@ -972,6 +977,7 @@ fn completed_upload_and_download_records_can_be_removed_offline_without_deleting
     wait_for_ui(&runtime, cx, |cx| {
         cx.update(|cx| !view.read(cx).connected())
     });
+    click(handle, ("files-task-more", 0usize), cx);
     click(handle, ("files-task-remove", 0usize), cx);
     handle
         .update(cx, |_, window, cx| {
@@ -1002,4 +1008,46 @@ fn completed_upload_and_download_records_can_be_removed_offline_without_deleting
         server.files.lock().unwrap()["/sample.txt"],
         b"keep both copies"
     );
+}
+
+#[gpui_kit::test]
+fn reconnect_resumes_only_interrupted_downloads(cx: &mut TestAppContext) {
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, _session, handle, view) = open(Behavior::SilentRead, &runtime, cx);
+    let disk = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::settings::set_test_download_directory(disk.path(), cx));
+    click(handle, "/hello.bin", cx);
+    click(handle, "files-download", cx);
+    wait_for_transfer_signal(&server.read_started, &runtime, cx);
+    show_tasks(&view, cx);
+    click(handle, ("files-task-pause", 0usize), cx);
+    wait_for_directory("/", &view, &runtime, cx);
+    cx.update(|cx| view.update(cx, |this, cx| this.set_tasks_visible(false, cx)));
+    click(handle, "/hello.bin", cx);
+    click(handle, "files-download", cx);
+    wait_for_ui(&runtime, cx, |cx| cx.pending_prompt().is_some());
+    cx.simulate_prompt_answer(&tr("files-download-new-copy"));
+    wait_for_transfer_signal(&server.read_started, &runtime, cx);
+    server.break_transport();
+    wait_for_ui(&runtime, cx, |cx| {
+        cx.update(|cx| {
+            let panel = view.read(cx);
+            !panel.connected() && panel.active_transfers() == 0
+        })
+    });
+    let (_session, backend) = runtime.block_on(start(&server));
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |panel, cx| panel.reconnect(backend, window, cx))
+        })
+        .unwrap();
+    wait_for_transfer_signal(&server.read_started, &runtime, cx);
+    show_tasks(&view, cx);
+    handle
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(("files-task-resume", 0usize)).visible());
+            assert!(window.find(("files-task-pause", 1usize)).visible());
+        })
+        .unwrap();
 }

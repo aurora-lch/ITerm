@@ -1,5 +1,12 @@
 use super::*;
-use gpui_kit::component::{Selectable, progress::Progress};
+use gpui_kit::{
+    component::{
+        Selectable,
+        menu::{DropdownMenu, PopupMenuItem},
+        progress::Progress,
+    },
+    rems,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -34,7 +41,7 @@ impl Filter {
             TransferState::Queued | TransferState::Running | TransferState::Pausing => Self::Active,
             TransferState::Paused | TransferState::WaitingForConnection => Self::Paused,
             TransferState::Failed(_) => Self::Failed,
-            TransferState::Completed(_) => Self::Completed,
+            TransferState::Completed(..) => Self::Completed,
         }
     }
 }
@@ -69,29 +76,23 @@ impl Summary {
 
     fn footer(&self, cx: &App) -> Div {
         crate::ui::status_bar(cx)
-            .child(Icon::new(Glyph::Transfer).small())
             .child(format!(
                 "{} {}",
-                tr("files-task-running"),
-                self.counts[Filter::Active as usize]
+                self.counts[Filter::Active as usize],
+                tr("files-task-running")
             ))
-            .child(div().min_w_0().flex_1().truncate().child(tr_count(
-                "files-count",
-                self.counts[0] as u64,
-                &[],
-            )))
-            .child(
-                Icon::new(Glyph::Upload)
-                    .xsmall()
-                    .text_color(cx.theme().primary),
-            )
+            .child(Icon::new(Glyph::ArrowUp).xsmall())
             .child(format!("{}/s", file_size(self.upload)))
-            .child(
-                Icon::new(Glyph::Download)
-                    .xsmall()
-                    .text_color(cx.theme().success),
-            )
+            .child(Icon::new(Glyph::ArrowDown).xsmall())
             .child(format!("{}/s", file_size(self.download)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_right()
+                    .truncate()
+                    .child(tr_count("files-count", self.counts[0] as u64, &[])),
+            )
     }
 }
 
@@ -99,16 +100,47 @@ impl Summary {
 pub(crate) struct TransferList {
     sessions: Vec<(String, Entity<FilesWindow>)>,
     focus: FocusHandle,
+    scoped: bool,
 }
 
 impl TransferList {
     pub(crate) fn new(sessions: Vec<(String, Entity<FilesWindow>)>, focus: FocusHandle) -> Self {
-        Self { sessions, focus }
+        Self {
+            sessions,
+            focus,
+            scoped: false,
+        }
+    }
+    pub(crate) fn for_source(mut self, source: Option<gpui_kit::EntityId>) -> Self {
+        if let Some(id) = source {
+            self.sessions.retain(|(_, panel)| panel.entity_id() == id);
+            self.scoped = true;
+        }
+        self
     }
 }
 
 impl RenderOnce for TransferList {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        container_query(move |size, window, cx| {
+            self.table(size.width / window.rem_size(), window, cx)
+        })
+    }
+}
+
+fn lane(width: f32) -> Div {
+    div().w(rems(width)).flex_shrink_0().min_w_0().truncate()
+}
+const PROGRESS: f32 = 10.;
+const SIZE: f32 = 10.;
+const SPEED: f32 = 6.;
+const STATE: f32 = 8.;
+const ACTIONS: f32 = 8.;
+
+impl TransferList {
+    fn table(self, width: f32, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+        let compact = width < 59.;
+        let focus = self.focus.clone();
         // Sessions to the same host can discover the same saved checkpoint. Prefer
         // the worker that owns it, then a connected session that can resume it.
         let mut owners = HashMap::new();
@@ -151,15 +183,6 @@ impl RenderOnce for TransferList {
                     div()
                         .flex()
                         .flex_col()
-                        .when(!files.connected(), |section| {
-                            section.child(
-                                div()
-                                    .px_3()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr("files-disconnected")),
-                            )
-                        })
                         .when_some(files.transfers.recovery_error.as_ref(), |section, error| {
                             section.child(
                                 div()
@@ -170,14 +193,32 @@ impl RenderOnce for TransferList {
                             )
                         })
                         .children(rows.map(|(index, row)| {
-                            div()
-                                .id(row.id)
-                                .child(files.render_transfer(index, row, cx))
+                            div().id(row.id).child(files.render_transfer(
+                                index,
+                                row,
+                                compact,
+                                &self.focus,
+                                cx,
+                            ))
                         })),
                 )
             });
             if let Some(section) = section {
-                sections.push((id, name, panel.read(cx).endpoint().to_owned(), section));
+                let files = panel.read(cx);
+                let waiting = files
+                    .transfers
+                    .rows
+                    .iter()
+                    .filter(|row| row.state == TransferState::WaitingForConnection)
+                    .count();
+                sections.push((
+                    id,
+                    name,
+                    files.endpoint().to_owned(),
+                    files.connected(),
+                    waiting,
+                    section,
+                ));
             }
         }
         crate::ui::content_surface(cx)
@@ -191,64 +232,66 @@ impl RenderOnce for TransferList {
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .flex_shrink_0()
-                    .gap_3()
-                    .p_4()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(tr("sidebar-transfers")),
-                            )
-                            .child(
-                                crate::ui::button(
-                                    "clear-completed",
-                                    summary.counts[Filter::Completed as usize] > 0,
-                                )
-                                .ghost()
-                                .small()
-                                .icon(Glyph::Trash)
-                                .label(tr("transfers-clear"))
-                                .on_click(move |_, _, cx| {
-                                    for panel in &panels {
-                                        let _ = panel.update(cx, |files, cx| {
-                                            files.transfers.rows.retain(|row| {
-                                                !matches!(row.state, TransferState::Completed(_))
-                                            });
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                            ),
+                            .text_lg()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(tr("sidebar-transfers")),
                     )
+                    .when(self.scoped, |bar| {
+                        bar.child(
+                            crate::ui::button("transfers-show-all", true)
+                                .small()
+                                .outline()
+                                .label(tr("transfers-show-all"))
+                                .on_click(move |_, window, cx| {
+                                    focus.dispatch_action(
+                                        &crate::terminal_view::ShowTransfers,
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap_1()
+                            .gap_0p5()
+                            .p_0p5()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().muted)
+                            .border_1()
+                            .border_color(cx.theme().border)
                             .children(Filter::OPTIONS.map(|filter| {
                                 let selection = selection.clone();
+                                let count = summary.counts[filter as usize];
                                 let label = tr(filter.label());
                                 crate::ui::button(filter.label(), true)
                                     .ghost()
                                     .small()
-                                    .h_8()
                                     .selected(filter == selected)
                                     .toggled(filter == selected)
-                                    .label(format!("{label}  {}", summary.counts[filter as usize]))
-                                    .when(selected == filter, |b| {
-                                        b.bg(cx.theme().accent)
-                                            .text_color(cx.theme().accent_foreground)
+                                    .accessibility_label(format!("{label} {count}"))
+                                    .child(
+                                        div().flex().gap_2().child(label).child(
+                                            div()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(count.to_string()),
+                                        ),
+                                    )
+                                    .when(filter == selected, |b| {
+                                        b.bg(cx.theme().background)
+                                            .shadow_sm()
+                                            .text_color(cx.theme().foreground)
                                     })
                                     .on_click(move |_, _, cx| {
                                         selection.update(cx, |active, cx| {
@@ -257,8 +300,51 @@ impl RenderOnce for TransferList {
                                         })
                                     })
                             })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        crate::ui::button(
+                            "clear-completed",
+                            summary.counts[Filter::Completed as usize] > 0,
+                        )
+                        .ghost()
+                        .small()
+                        .label(tr("transfers-clear"))
+                        .on_click(move |_, _, cx| {
+                            for panel in &panels {
+                                let _ = panel.update(cx, |files, cx| {
+                                    files.transfers.rows.retain(|row| {
+                                        !matches!(row.state, TransferState::Completed(..))
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        }),
                     ),
             )
+            .when(!compact, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .h_8()
+                        .text_xs()
+                        .bg(cx.theme().muted)
+                        .text_color(cx.theme().muted_foreground)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().w_4())
+                        .child(div().flex_1().child(tr("files-name")))
+                        .child(lane(PROGRESS).child(tr("transfers-progress")))
+                        .child(lane(SIZE).text_right().child(tr("files-size")))
+                        .child(lane(SPEED).text_right().child(tr("transfers-speed")))
+                        .child(lane(STATE).child(tr("transfers-status")))
+                        .child(lane(ACTIONS)),
+                )
+            })
             .map(|page| {
                 if sections.is_empty() {
                     page.child(
@@ -273,7 +359,8 @@ impl RenderOnce for TransferList {
                 } else {
                     page.child(div().flex_1().min_h_0().overflow_y_scrollbar().child(
                         div().flex().flex_col().children(sections.into_iter().map(
-                            |(id, name, endpoint, rows)| {
+                            |(id, name, endpoint, online, waiting, rows)| {
+                                let focus = self.focus.clone();
                                 div()
                                     .id(("transfer-session", id))
                                     .test_support()
@@ -285,10 +372,8 @@ impl RenderOnce for TransferList {
                                             .gap_3()
                                             .px_4()
                                             .py_2()
-                                            .bg(cx.theme().muted)
                                             .border_b_1()
                                             .border_color(cx.theme().border)
-                                            .child(Icon::new(Glyph::Server).small())
                                             .child(
                                                 div()
                                                     .truncate()
@@ -306,7 +391,42 @@ impl RenderOnce for TransferList {
                                                     )
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(endpoint),
-                                            ),
+                                            )
+                                            .child(crate::ui::status_dot(online, cx))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(if online {
+                                                        tr("session-connected")
+                                                    } else if waiting > 0 {
+                                                        tr_count(
+                                                            "transfers-waiting",
+                                                            waiting as u64,
+                                                            &[],
+                                                        )
+                                                    } else {
+                                                        tr("session-disconnected")
+                                                    }),
+                                            )
+                                            .when(!online, |header| {
+                                                header.child(
+                                                    crate::ui::button(
+                                                        ("transfers-reconnect", id),
+                                                        true,
+                                                    )
+                                                    .small()
+                                                    .outline()
+                                                    .label(tr("session-reconnect"))
+                                                    .on_click(move |_, window, cx| {
+                                                        focus.dispatch_action(
+                                                            &crate::app::ReconnectFiles(id),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    }),
+                                                )
+                                            }),
                                     )
                                     .child(rows)
                             },
@@ -323,6 +443,8 @@ impl FilesWindow {
         &self,
         index: usize,
         row: &TransferTask,
+        compact: bool,
+        focus: &FocusHandle,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let name = row.transfer.name();
@@ -331,7 +453,7 @@ impl FilesWindow {
                 local, directory, ..
             } => (
                 "files-task-upload",
-                Glyph::Upload,
+                Glyph::ArrowUp,
                 local.display().to_string(),
                 iterm_files::display_remote_path(directory),
             ),
@@ -339,7 +461,7 @@ impl FilesWindow {
                 remote, directory, ..
             } => (
                 "files-task-download",
-                Glyph::Download,
+                Glyph::ArrowDown,
                 iterm_files::display_remote_path(remote),
                 directory.display().to_string(),
             ),
@@ -369,12 +491,12 @@ impl FilesWindow {
             TransferState::Pausing => "files-task-pausing",
             TransferState::Paused => "files-task-paused",
             TransferState::WaitingForConnection => "files-task-waiting-for-connection",
-            TransferState::Completed(_) => "files-task-completed",
+            TransferState::Completed(..) => "files-task-completed",
             TransferState::Failed(_) => "files-task-failed",
         });
         let percent = total.map(|total| {
             if total == 0 {
-                if matches!(row.state, TransferState::Completed(_)) {
+                if matches!(row.state, TransferState::Completed(..)) {
                     100
                 } else {
                     0
@@ -411,24 +533,118 @@ impl FilesWindow {
             &[("source", &source), ("destination", &destination)],
         );
         let description = match &row.state {
-            TransferState::Completed(message) => format!("{paths}\n{message}"),
+            TransferState::Completed(message, _) => format!("{paths}\n{message}"),
             _ => paths.clone(),
         };
-        let color = if row.transfer.is_upload() {
-            cx.theme().primary
-        } else {
-            cx.theme().success
-        };
+        let running = matches!(row.state, TransferState::Running);
+        let muted = cx.theme().muted_foreground;
         let (state_icon, state_color) = match &row.state {
-            TransferState::Completed(_) => (Glyph::Check, cx.theme().success),
-            TransferState::Failed(_) => (Glyph::Info, cx.theme().danger),
+            TransferState::Completed(..) => (Some(Glyph::Check), cx.theme().success),
+            TransferState::Failed(_) => (Some(Glyph::Info), cx.theme().danger),
             TransferState::Paused | TransferState::WaitingForConnection => {
-                (Glyph::Pause, cx.theme().muted_foreground)
+                (Some(Glyph::Pause), muted)
             }
-            _ => (Glyph::Transfer, color),
+            _ => (None, muted),
         };
-        let show_progress = row.active() || row.state == TransferState::Paused;
-        div()
+        let status = match total {
+            Some(total) if running && started && speed > 0 && total > bytes => {
+                let seconds = (total - bytes).div_ceil(speed);
+                let duration = if seconds >= 3600 {
+                    format!(
+                        "{}:{:02}:{:02}",
+                        seconds / 3600,
+                        seconds / 60 % 60,
+                        seconds % 60
+                    )
+                } else {
+                    format!("{}:{:02}", seconds / 60, seconds % 60)
+                };
+                tr_args("transfers-eta", &[("time", &duration)])
+            }
+            _ => state.clone(),
+        };
+        let progress = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .when(!compact, |bar| bar.w(rems(PROGRESS)).flex_shrink_0())
+            .when(compact, |bar| bar.min_w_0().flex_1())
+            .child(
+                div().min_w_0().flex_1().child(
+                    Progress::new(("files-task-progress", index))
+                        .xsmall()
+                        .color(if running { cx.theme().primary } else { muted })
+                        .accessibility_label(title.clone())
+                        .loading(percent.is_none() && running)
+                        .value(percent.unwrap_or_default() as f32),
+                ),
+            )
+            .child(lane(2.5).text_right().child(
+                Label::new(percent.map_or_else(|| "—".into(), |p| format!("{p}%"))).text_xs(),
+            ));
+        let size = total.map_or_else(|| done.clone(), |n| format!("{done} / {}", file_size(n)));
+        let numbers = div()
+            .id(("files-task-metrics", index))
+            .test_support()
+            .role(gpui_kit::Role::Label)
+            .aria_value(metrics.clone())
+            .tooltip(move |window, cx| Tooltip::new(metrics.clone()).build(window, cx))
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .when(!compact, |el| el.flex_shrink_0())
+            .when(compact, |el| el.flex_1().min_w_0())
+            .child(progress)
+            .child(lane(SIZE).text_right().child(Label::new(size).text_xs()))
+            .child(
+                lane(SPEED).text_right().child(
+                    Label::new(if running && started {
+                        format!("{}/s", file_size(speed))
+                    } else {
+                        "—".into()
+                    })
+                    .text_xs(),
+                ),
+            );
+        let status = lane(STATE)
+            .flex()
+            .gap_1()
+            .items_center()
+            .text_xs()
+            .text_color(state_color)
+            .children(state_icon.map(|icon| Icon::new(icon).xsmall()))
+            .child(div().min_w_0().truncate().child(status));
+        let identity = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .id("transfer-name")
+                    .truncate()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .aria_label(title.clone())
+                    .aria_description(description.clone())
+                    .tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx))
+                    .child(name),
+            )
+            .child(div().truncate().text_xs().text_color(muted).child(paths));
+        let mut columns = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .w_4()
+                    .flex_shrink_0()
+                    .child(Icon::new(icon).small().text_color(muted)),
+            )
+            .child(identity);
+        let mut result = div()
             .id(("files-task", index))
             .role(gpui_kit::Role::Group)
             .aria_label(format!("{title} · {state}"))
@@ -437,88 +653,27 @@ impl FilesWindow {
             .flex_col()
             .gap_1()
             .px_4()
-            .py_3()
+            .py_2()
             .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
+            .border_color(cx.theme().border);
+        let controls = self
+            .transfer_controls(index, row, started, focus, cx)
+            .render(index);
+        if compact {
+            result = result.child(columns.child(controls)).child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .size_9()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(color.opacity(0.12))
-                            .rounded(cx.theme().radius)
-                            .child(Icon::new(icon).small().text_color(color)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .id("transfer-name")
-                                    .truncate()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .aria_label(title.clone())
-                                    .aria_description(description.clone())
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(description.clone()).build(window, cx)
-                                    })
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(paths),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(state_color)
-                            .child(Icon::new(state_icon).xsmall())
-                            .child(state),
-                    )
-                    .child(self.transfer_controls(index, row, started, cx)),
-            )
-            .child(
-                div()
-                    .pl_12()
-                    .flex()
-                    .flex_col()
                     .gap_1()
-                    .child(
-                        Label::new(metrics)
-                            .id(("files-task-metrics", index))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .when(show_progress, |el| {
-                        el.child(
-                            Progress::new(("files-task-progress", index))
-                                .xsmall()
-                                .color(color)
-                                .accessibility_label(title)
-                                .loading(percent.is_none() && row.active())
-                                .value(percent.unwrap_or_default() as f32),
-                        )
-                    }),
-            )
+                    .child(status)
+                    .child(numbers),
+            );
+        } else {
+            columns = columns.child(numbers).child(status).child(controls);
+            result = result.child(columns);
+        }
+        result
             .when_some(
                 self.transfers
                     .removal_error
@@ -549,40 +704,43 @@ impl FilesWindow {
             )
     }
 
-    fn download_controls(&self, index: usize, row: &TransferTask, cx: &Context<Self>) -> Div {
-        let mut controls = div().flex().gap_1().items_center();
+    fn download_controls(&self, index: usize, row: &TransferTask, cx: &Context<Self>) -> Controls {
+        let mut controls = Controls::default();
         if row.state == TransferState::Running
             && let Some(id) = row.checkpoint
         {
-            return controls.child(
-                task_button(
-                    ("files-task-pause", index),
-                    self.connected(),
-                    "files-pause",
-                    Glyph::Pause,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.pause_download(id, cx))),
+            return controls.primary(
+                task_button(("files-task-pause", index), self.connected(), "files-pause")
+                    .on_click(cx.listener(move |this, _, _, cx| this.pause_download(id, cx))),
             );
         }
         if !row.can_resume_download() {
             return controls;
         }
+        // A failed setup can leave no checkpoint. Wait until reconciliation tells
+        // us whether Retry should resume the partial or start a new download.
+        if matches!(row.state, TransferState::Failed(_))
+            && self.transfers.pending_load.is_some()
+            && row.unverified_download
+        {
+            return controls;
+        }
         let ready = self.ready();
         let row_id = row.id;
         let failed = matches!(row.state, TransferState::Failed(_));
-        let (button, label, icon) = if failed {
-            ("files-task-download-again", "files-retry", Glyph::RotateCcw)
+        let (button, label) = if failed {
+            ("files-task-download-again", "files-retry")
         } else {
-            ("files-task-resume", "files-resume", Glyph::Play)
+            ("files-task-resume", "files-resume")
         };
-        controls = controls.child(task_button((button, index), ready, label, icon).on_click(
+        controls = controls.primary(task_button((button, index), ready, label).on_click(
             cx.listener(move |this, _, window, cx| {
                 this.resume_download(|row| row.id == row_id, false, window, cx)
             }),
         ));
         if let Some(id) = row.checkpoint {
-            controls = controls.child(
-                task_button(
+            controls = controls.secondary(
+                secondary(
                     ("files-task-resume-strict", index),
                     ready,
                     "files-verify-resume",
@@ -593,8 +751,8 @@ impl FilesWindow {
                 })),
             );
             let name = row.transfer.name();
-            controls = controls.child(
-                task_button(
+            controls = controls.secondary(
+                secondary(
                     ("files-task-discard", index),
                     ready,
                     "files-discard-download",
@@ -612,8 +770,8 @@ impl FilesWindow {
             );
         } else {
             // No saved progress or partial file to discard. Only remove the failed row.
-            return controls.child(
-                task_button(
+            return controls.secondary(
+                secondary(
                     ("files-task-remove", index),
                     true,
                     "files-remove-download",
@@ -629,8 +787,8 @@ impl FilesWindow {
         }
         if failed {
             let transfer = row.transfer.clone();
-            controls = controls.child(
-                task_button(
+            controls = controls.secondary(
+                secondary(
                     ("files-task-download-copy", index),
                     ready,
                     "files-download-new-copy",
@@ -649,14 +807,39 @@ impl FilesWindow {
         index: usize,
         row: &TransferTask,
         started: bool,
+        focus: &FocusHandle,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Controls {
         let ready = self.ready();
-        let mut controls = div().flex().gap_1().items_center();
-        if matches!(row.state, TransferState::Completed(_)) {
+        let mut controls = Controls::default();
+        if let TransferState::Completed(_, path) = &row.state {
             let id = row.id;
-            return controls.child(
+            let path = path.clone();
+            let folder = match &row.transfer {
+                Transfer::Upload { directory, .. } => Some(directory.clone()),
+                _ => None,
+            };
+            let focus = focus.clone();
+            let panel = cx.entity_id();
+            controls = controls.primary(
                 task_button(
+                    ("files-task-show", index),
+                    path.is_some() || ready,
+                    "transfers-show",
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(path) = &path {
+                        cx.reveal_path(path);
+                    } else if let Some(folder) = &folder
+                        && this.ready()
+                    {
+                        this.list(folder.clone(), None, window, cx);
+                        focus.dispatch_action(&crate::app::ShowTransferFolder(panel), window, cx);
+                    }
+                })),
+            );
+            return controls.secondary(
+                secondary(
                     ("files-task-remove", index),
                     true,
                     "files-remove-completed",
@@ -678,8 +861,8 @@ impl FilesWindow {
             .get(&id)
             .is_some_and(|upload| upload.control.is_some());
         if row.state == TransferState::Running {
-            controls = controls.child(
-                task_button(
+            controls = controls.secondary(
+                secondary(
                     ("files-task-remove", index),
                     self.connected() && controllable,
                     "files-remove-upload",
@@ -691,20 +874,16 @@ impl FilesWindow {
             );
         }
         if row.state == TransferState::Running && started && controllable {
-            controls = controls.child(
-                task_button(
-                    ("files-task-pause", index),
-                    self.connected(),
-                    "files-pause",
-                    Glyph::Pause,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.control_upload(id, UploadCommand::Pause, cx)
-                })),
+            controls = controls.primary(
+                task_button(("files-task-pause", index), self.connected(), "files-pause").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.control_upload(id, UploadCommand::Pause, cx)
+                    }),
+                ),
             );
         } else if row.can_resume_upload() {
             let resume = row.checkpoint.is_some() || row.state == TransferState::Paused;
-            controls = controls.child(
+            controls = controls.primary(
                 task_button(
                     ("files-task-resume", index),
                     self.can_choose_upload(),
@@ -712,11 +891,6 @@ impl FilesWindow {
                         "files-resume"
                     } else {
                         "files-retry"
-                    },
-                    if resume {
-                        Glyph::Play
-                    } else {
-                        Glyph::RotateCcw
                     },
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -734,8 +908,8 @@ impl FilesWindow {
             if let Some(id) = row.checkpoint {
                 let name = row.transfer.name();
                 let discard_name = name.clone();
-                controls = controls.child(
-                    task_button(
+                controls = controls.secondary(
+                    secondary(
                         ("files-task-discard", index),
                         ready,
                         "files-discard",
@@ -751,8 +925,8 @@ impl FilesWindow {
                         )
                     })),
                 );
-                controls = controls.child(
-                    task_button(
+                controls = controls.secondary(
+                    secondary(
                         ("files-task-forget", index),
                         ready,
                         "files-remove-upload",
@@ -776,8 +950,8 @@ impl FilesWindow {
             && self.transfers.pending_load.is_none()
             && self.transfers.recovery_error.is_none()
         {
-            controls = controls.child(
-                task_button(
+            controls = controls.secondary(
+                secondary(
                     ("files-task-remove", index),
                     ready,
                     "files-remove-upload",
@@ -806,13 +980,94 @@ fn task_button(
     id: (&'static str, usize),
     enabled: bool,
     label: &'static str,
-    icon: Glyph,
 ) -> gpui_kit::component::button::Button {
     let label = tr(label);
     crate::ui::button(id, enabled)
         .small()
-        .ghost()
-        .icon(icon)
-        .accessibility_label(label.clone())
-        .tooltip(label)
+        .outline()
+        .label(label)
+}
+
+#[derive(Default)]
+struct Controls {
+    primary: Option<gpui_kit::component::button::Button>,
+    menu: Vec<Box<dyn Fn() -> PopupMenuItem>>,
+}
+
+impl Controls {
+    fn primary(mut self, button: gpui_kit::component::button::Button) -> Self {
+        self.primary = Some(button);
+        self
+    }
+    fn secondary(mut self, item: impl Fn() -> PopupMenuItem + 'static) -> Self {
+        self.menu.push(Box::new(item));
+        self
+    }
+    fn render(self, index: usize) -> Div {
+        lane(ACTIONS)
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .children(self.primary)
+            .child(
+                div()
+                    .w_6()
+                    .flex_shrink_0()
+                    .when(!self.menu.is_empty(), |slot| {
+                        slot.child(
+                            crate::ui::button(("files-task-more", index), true)
+                                .small()
+                                .ghost()
+                                .icon(Glyph::More)
+                                .accessibility_label(tr("transfers-more"))
+                                .tooltip(tr("transfers-more"))
+                                .dropdown_menu(move |menu, _, _| {
+                                    self.menu
+                                        .iter()
+                                        .fold(menu, |menu, build| menu.item(build()))
+                                }),
+                        )
+                    }),
+            )
+    }
+}
+
+struct Secondary {
+    id: (&'static str, usize),
+    enabled: bool,
+    label: &'static str,
+    icon: Glyph,
+}
+
+fn secondary(
+    id: (&'static str, usize),
+    enabled: bool,
+    label: &'static str,
+    icon: Glyph,
+) -> Secondary {
+    Secondary {
+        id,
+        enabled,
+        label,
+        icon,
+    }
+}
+impl Secondary {
+    fn on_click(
+        self,
+        click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl Fn() -> PopupMenuItem {
+        let click = std::rc::Rc::new(click);
+        move || {
+            let label = tr(self.label);
+            let id = self.id;
+            let click = click.clone();
+            PopupMenuItem::element(move |_, _| div().id(id).test_support().child(label.clone()))
+                .accessibility_label(tr(self.label))
+                .icon(self.icon)
+                .disabled(!self.enabled)
+                .on_click(move |event, window, cx| click(event, window, cx))
+        }
+    }
 }
