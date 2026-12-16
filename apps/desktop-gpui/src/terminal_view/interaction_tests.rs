@@ -46,7 +46,7 @@ fn cell_position(view: &TerminalView, column: f32, row: usize) -> Point<Pixels> 
 }
 
 fn select_mixed_text(view: &Entity<TerminalView>, window: &mut Window, cx: &mut App) {
-    // From the leading edge of 界 to the trailing edge of the 'e' in "next".
+    // From the leading edge of the wide glyph to the trailing edge of the 'e' in "next".
     let from = cell_position(view.read(cx), 1.1, 0);
     let to = cell_position(view.read(cx), 1.9, 1);
     window.drag(from, to, cx);

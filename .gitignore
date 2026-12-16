@@ -11,7 +11,7 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 
-# Swift Package Manager：构建与依赖检出目录
+# Swift Package Manager build and dependency checkout directories
 .build/
 .swiftpm/xcode/xcuserdata/
 

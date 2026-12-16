@@ -1,6 +1,6 @@
 # desktop-gpui UI optimization proposal
 
-The [ITerm GPUI design guidelines](../README.md) (简体中文) turn these
+The [ITerm GPUI design guidelines](../README.md) turn these
 proposals into layout, interaction, theme, and review criteria for the client.
 
 Design boards for the GPUI desktop client. Each board puts the current screen

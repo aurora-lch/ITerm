@@ -1,187 +1,326 @@
-# ITerm GPUI 客户端 UI 设计规范
+# ITerm GPUI design guidelines
 
-本规范适用于 macOS 和 Windows 上的 `desktop-gpui`。用户应能从界面看出**正在操作的对象、下一次输入的去向，以及出错后如何继续**。
+These guidelines cover `desktop-gpui` on macOS and Windows. At any point,
+users should be able to tell **which host or file they are working with,
+where the next keystroke will go, and how to recover if an action fails**.
 
-本文约定产品行为和默认尺寸。[原始设计图](ui-optimization/README.md)保留改版前后的对照和理由，绿色标注表示设计目标。通用组件和交互遵循 [GPUI Kit Design Guides](../../../../.agents/skills/gpui-kit-design-guides/references/design-guides.md)。
+The [design boards](ui-optimization/README.md) show the original screens and
+explain the changes marked in green. Follow the [GPUI Kit Design Guides](../../../../.agents/skills/gpui-kit-design-guides/references/design-guides.md)
+for shared component behavior.
 
-**快速查阅**　[布局与尺寸](#布局与尺寸) · [视觉语言](#视觉语言) · [操作与反馈](#操作与反馈) · [各工作区](#各工作区) · [键盘与文案](#键盘与文案) · [验收清单](#验收清单)
+[Layout and sizing](#layout-and-sizing) · [Visual language](#visual-language) ·
+[Actions and feedback](#actions-and-feedback) · [Workspaces](#workspaces) ·
+[Keyboard and copy](#keyboard-and-copy) · [Review checklist](#review-checklist)
 
-## 布局与尺寸
+## Layout and sizing
 
-让终端输出、远程文件和传输任务占据主要空间。全局导航放在侧栏，当前窗格的命令放在标签栏或工具栏，单行操作贴近该行。新增控件时，先判断它影响整个窗口、一个会话，还是一行数据。
+Give terminal output, remote files, and transfers most of the available space.
+Place global navigation in the sidebar, pane commands in the tab bar or toolbar,
+and row actions next to the object they affect. Before adding a control,
+decide whether it acts on the window, a session, or a single item.
 
-### 尺寸基准
+### Reference dimensions
 
-[设计总览](ui-optimization/00-overview.png)采用 1200 × 760 逻辑像素、1 rem = 16 px，图片以 2 倍导出。下表的 px 用于对照设计图。实现优先使用组件尺寸和 GPUI 的 rem 辅助方法，字号、图标、点击区域和虚拟列表行高一起缩放。
+The [overview](ui-optimization/00-overview.png) uses a 1200 × 760 logical
+pixel window with 1 rem equal to 16 px. The images are exported at 2×. Use
+the pixel values below when comparing a render with the boards. In code,
+prefer component sizes and GPUI rem helpers so type, icons, hit targets, and
+virtual list measurements scale together.
 
-| 对象 | 默认尺寸 | 布局约定 |
+| Element | Default size | Layout rule |
 | --- | --- | --- |
-| 窗口 | 初始 1080 × 720，最小 640 × 480 | 恢复窗口时限制在当前显示器可见范围 |
-| 展开侧栏 | 12–18 rem，默认 14.5 rem（232 px） | 可拖动并记住宽度，恢复时重新限制范围 |
-| 窗格标签栏 | `h_10()`，40 px | 各窗格高度一致，活动标签与内容背景相接 |
-| 导航行、侧栏连接行、文件行 | `rems(1.875)`，30 px | 图标占 16 px，侧栏连接状态预留 28 px，状态变化不挤动名称 |
-| 已保存连接列表 | `h_12()`，48 px | 名称和地址两层，按需展开凭据区，列表按实际行高滚动 |
-| 终端、文件、传输状态栏 | `h_7()`，28 px | 水平内边距 12 px，顶部一条分隔线，独立于滚动内容 |
-| 会话状态点 | `size_2()`，8 px | 在线实心，断开空心，配合状态文字或分组说明 |
+| Window | 1080 × 720 initially, 640 × 480 minimum | Fit restored bounds to the current display’s visible area. |
+| Expanded sidebar | 12–18 rem, initially 14.5 rem (232 px) | Support drag resizing. Remember the width and clamp it on restore. |
+| Pane tab bar | `h_10()`, 40 px | Keep all pane bars the same height. Join the selected tab to the content surface. |
+| Navigation, sidebar connections, and file rows | `rems(1.875)`, 30 px | Reserve 16 px for icons and 28 px for the trailing sidebar indicator so names stay aligned. |
+| Saved connection row | `h_12()`, 48 px before expansion | Stack the name and address. Measure the expanded row with its credential form. |
+| Terminal, file, and transfer status bars | `h_7()`, 28 px | Use 12 px horizontal padding and one top divider. Keep the bar outside the region that scrolls. |
+| Session indicator | `size_2()`, 8 px | Use a filled dot when connected and a hollow dot when disconnected. Pair it with text or a group label. |
 
-### 空间不足时
+### When space is limited
 
-先保留对象名称、当前焦点、主要操作和恢复入口。再收起次要信息、让控件换行或把次要命令移入菜单。只有内容溢出的区域滚动。可伸缩容器用 `flex_1()` 配合 `min_w_0()` 或 `min_h_0()`，给焦点环和滚动条留出空间。
+Keep the object name, keyboard focus, main action, and recovery controls
+visible. Collapse secondary details, wrap controls, or move infrequent
+commands into a menu. Scroll only the region that overflows. Use `flex_1()`
+with `min_w_0()` or `min_h_0()` where content must shrink. Allow space for
+focus rings and scrollbars.
 
-| 判断范围 | 条件 | 应有表现 |
+| Measure | Threshold | Behavior |
 | --- | --- | --- |
-| 窗口宽度 | 小于 54 rem | 侧栏按需浮出，关闭后回到工作区，保留宽屏下的宽度偏好 |
-| 窗口宽度 | 小于 68 rem | 设置项从两列改为上下排列，说明仍紧邻控件 |
-| 窗口高度 | 小于 36 rem | SSH 表单采用紧凑布局，字段顺序和提交入口保持可用 |
-| SFTP 窗格宽度 | 小于 33 rem | 路径导航和文件操作分两行，保留“上传…”文字 |
-| SFTP 窗格宽度 | 小于 30 rem，再小于 16 rem | 先收起修改时间和权限，再收起大小，始终保留名称 |
-| 传输区域宽度 | 小于 59 rem | 第一行保留任务名称和操作，进度、状态和数值移到下方 |
+| Window width | Below 54 rem | Open the sidebar as an overlay on demand. Preserve the preferred width for wider windows. |
+| Window width | Below 68 rem | Stack settings labels and help above their controls. |
+| Window height | Below 36 rem | Use the compact SSH form. Keep the field order stable and the submit action reachable. |
+| SFTP pane width | Below 33 rem | Put navigation and file actions on separate rows. Keep the **Upload…** label. |
+| SFTP pane width | Below 30 rem, then below 16 rem | Hide **Last modified** and **Permissions** first, then **Size**. Always keep **Name**. |
+| Transfer view width | Below 59 rem | Keep the task name and actions on the first line. Move status, progress, and metrics below. |
 
-例如，1200 px 宽的窗口也可能包含一个 28 rem 宽的 SFTP 窗格。此时侧栏仍可展开，文件列表只显示名称和大小。分屏内的表格按自身宽度布局。
+For example, a 1200 px window can contain a 28 rem SFTP pane. At the
+reference scale the sidebar can stay open while the file table shows only
+**Name** and **Size**. Measure each table inside its own pane.
 
-## 视觉语言
+## Visual language
 
-- **层级**　页面标题用 `text_lg()` 和半粗体，分组与正文以 `text_sm()` 为主，辅助说明、地址和状态栏用 `text_xs()`。使用平台界面字体。终端、主机地址、路径和权限串使用等宽字体。可比较的数字右对齐，文字沿阅读方向起始边对齐。
-- **间距**　按关系选间距。图标与短标签 4–8 px，同组内容 12 px，组内边距 16 px，独立章节 24–32 px。组件负责内边距，父容器负责间距。表头、行、行内编辑和加载状态共用列宽与边距。
-- **边界**　平级区域用底色和单条细线分隔。圆角取主题档位，嵌套圆角随内缩减小。分段控件共用一个外轮廓。阴影用于浮层，避免在列表行或普通分组上叠加阴影。
-- **图标**　复用 [Glyph](../../src/icons.rs)。文件类型靠图形区分，目录可加重名称。上传、下载用中性方向箭头。图标按钮要有可访问名称，含义或作用范围不明显时补文字或提示。
+- **Type.** Use `text_lg()` with semibold weight for page titles, `text_sm()`
+  for group labels and body text, and `text_xs()` for help, addresses, and
+  status bars. Use the platform UI font. Use monospace for terminal text,
+  endpoints, paths, and permission strings. Right-align comparable numbers
+  and align text to the leading edge.
+- **Spacing.** Allow 4–8 px between an icon and a short label, 12 px within
+  a group, 16 px for group padding, and 24–32 px between sections. Components
+  own their padding. Parents own the gaps between them. Share column widths
+  and insets across headers, rows, inline editors, and loading states.
+- **Surfaces.** Separate adjacent regions with background contrast and one
+  hairline. Use theme radii and reduce the inner radius of inset surfaces.
+  Give segmented controls a single outline. Reserve elevation for overlays.
+- **Icons.** Reuse [Glyph](../../src/icons.rs). Distinguish file types by
+  shape and give folder names slightly more weight. Use neutral arrows for
+  upload and download. Give icon buttons accessible names and add a label or
+  tooltip when the action or scope is unclear.
 
-### 主题与颜色
+### Themes and color
 
-界面从 `cx.theme()` 按语义取色，禁止在业务控件里写死色值。新增颜色角色时同时检查 [violet.json](../../assets/themes/violet.json) 中的 Pearl、Midnight 和 [nord.json](../../assets/themes/nord.json) 中的 Nord。终端内容和设置中的终端预览共用 [TerminalPalette](../../src/terminal_palette.rs)，避免把 ANSI 输出颜色当作应用状态色。
+Read semantic colors from `cx.theme()`. Keep literal palette values out of
+feature controls. Check new color roles in Pearl and Midnight in
+[violet.json](../../assets/themes/violet.json) and in [nord.json](../../assets/themes/nord.json).
+The terminal and its settings preview share [TerminalPalette](../../src/terminal_palette.rs).
+Keep ANSI output colors independent of application status colors.
 
-| 语义 | 主题角色 | 使用示例 |
+| Purpose | Theme roles | Use |
 | --- | --- | --- |
-| 基础表面 | `background`、`foreground`、`border` | 工作区、正文、分隔线 |
-| 专用表面 | `tokens.sidebar`、`tokens.tab_bar`、`tokens.status_bar`、`popover` | 导航、标签、页脚、菜单各用自己的底色与边界 |
-| 次要信息 | `muted`、`muted_foreground` | 路径、快捷键、计数、认证类型。可操作项应与禁用项有明显区别 |
-| 选择与焦点 | `list_hover`、`list_active`、`ring`、`primary` | 悬停底色、持久选中、键盘焦点环、活动窗格标记 |
-| 状态 | `success`、`warning`、`danger`、`info` | 已连接、需注意、失败、提示。配合文字、形状或图标 |
+| Main surface | `background`, `foreground`, `border` | Workspace, body text, dividers |
+| Dedicated surfaces | `tokens.sidebar`, `tokens.tab_bar`, `tokens.status_bar`, `popover` | Navigation, tabs, footers, menus |
+| Supporting details | `muted`, `muted_foreground` | Paths, shortcuts, counts, authentication types |
+| Selection and focus | `list_hover`, `list_active`, `ring`, `primary` | Pointer hover, persistent selection, keyboard focus, active pane |
+| Status | `success`, `warning`, `danger`, `info` | Connection, caution, failure, and information cues paired with text or shape |
 
-连接正常时只强调小圆点，状态文字保持中性。下载箭头始终表示方向，完成后才显示对勾和“已完成”。去掉颜色后，仍须能判断连接状态、当前选择和输入目标。
+For a healthy connection, color the small dot and keep the label neutral.
+A download arrow shows direction throughout the transfer. Add a checkmark
+and **Completed** only when the transfer finishes. Users must be able to
+identify connection state, selection, and the input target without color.
 
-检查对比度时要用文字所在的实际底色，包括选中行和悬停行。普通界面文字建议达到 4.5∶1，关键控件边界和焦点指示建议达到 3∶1。端点、路径和权限属于操作依据，不能淡到看起来像禁用项。
+Measure contrast against the actual background, including selected and
+hovered rows. Aim for 4.5:1 for normal text and 3:1 for essential control
+boundaries and focus indicators. Keep endpoints, paths, and permissions
+legible and visually distinct from disabled controls.
 
-## 操作与反馈
+## Actions and feedback
 
-| 决策 | 设计规则 | ITerm 示例 |
+| Intent | Rule | Example |
 | --- | --- | --- |
-| 提交 | 每个决策区域至多一个 `primary`，与默认提交行为一致 | 在密码框按 Enter 等同于“连接” |
-| 常用命令 | 应用内命令用 `Button` 或原生导航控件，普通操作用默认或 `outline`，轻量操作用 `ghost` | “上传…”保留标签，“刷新”可用图标。“在 SFTP 中打开”可用文字按钮 |
-| 次要命令 | 行尾保留一个当前最有用的动作，其余放在可见的更多菜单里。右键与悬停只能作为补充 | 暂停后同一位置改为“继续传输”，校验和放弃操作放入菜单 |
-| 危险操作 | 写明对象、范围和后果，提供“取消”与具体动作，使用平台确认样式 | “删除下载记录”只移除记录。“放弃下载”会删除进度及本地临时文件，需确认 |
-| 外部资源 | `Link` 仅用于网页、邮件等外部目标 | 帮助网站用链接，打开本地文件夹用按钮 |
+| Submit | Use at most one `primary` button per decision. Match the default keyboard action. | Enter in the password field activates **Connect**. |
+| Run a frequent command | Use a `Button` or native navigation control. Choose default or `outline` for ordinary actions and `ghost` for quieter ones. | Label **Upload…** and **Open in SFTP**. A familiar icon can represent **Refresh**. |
+| Offer alternatives | Show the most useful row action and put the rest behind a visible menu. Provide a path independent of hover and right-click. | Replace **Pause** with **Resume** in the same slot. Keep verification and discard options in the menu. |
+| Confirm a destructive change | Name the object and consequence. Offer **Cancel** and a specific action using the platform confirmation style. | **Remove download record** removes the record alone. **Discard download** requires confirmation because it deletes saved progress and the local partial file. |
+| Open an external resource | Reserve `Link` for web and email destinations. | Link to online help. Use a button to reveal a local folder. |
 
-**区分悬停、选中和焦点。** 鼠标移到另一行只改变悬停反馈，选中项保持可见。键盘焦点跟随实际输入目标，按下和菜单展开各有反馈。禁用项不响应按压，必要时说明原因。只读路径保持可读，并提供查看完整路径的办法。
+**Keep hover, selection, and focus distinct.** Moving the pointer to a
+different row leaves the selection visible. Keyboard focus follows the input
+target. Show pressed and menu-open states. Disabled controls ignore presses
+and explain unavailable actions when necessary. Keep read-only paths legible
+and provide a way to inspect the full value.
 
-**反馈放在能继续操作的位置。**
+**Place feedback where users can act on it.**
 
-| 场景 | 处理方式 |
+| Situation | Response |
 | --- | --- |
-| 首次为空或筛选无结果 | 分别提供新建入口或清空筛选入口，保留搜索词 |
-| 正在等待 | 仅在真实请求期间显示进度，禁止重复提交。刷新保留已有行，可取消的任务保留“取消” |
-| 输入有误或无权限 | 错误紧邻字段或相关对象，说明原因与可行的下一步，保留可修正的输入 |
-| 异步完成或失败 | 短结果进入状态栏，提供“在文件夹中显示”等后续操作。可恢复失败提供重试，详情留在任务行 |
-| 断线 | 会话身份、输出和状态栏保留，在受影响的窗格或会话组提供“重新连接” |
+| Empty collection or no matches | Offer creation for an empty collection. For no matches, retain the query and offer to clear it. |
+| Pending work | Show progress only while work is pending. Prevent duplicate submissions, preserve rows during refresh, and keep **Cancel** available for cancellable work. |
+| Invalid input or denied permission | Explain the cause and a possible next step beside the field or object. Keep input available for correction. |
+| Background result | Show a short result in the status bar with a follow-up such as **Show in folder**. Offer retry for recoverable failures and keep details on the task row. |
+| Lost connection | Keep the session identity, output, and status bar. Offer **Reconnect** in the affected pane or session group. |
 
-状态更新使用 `Role::Status`，需立即处理的错误使用 `Role::Alert`。弹层只承载当前决定，Esc 先关闭最上层并把焦点还给触发控件或合理的后继对象。动效只解释真实变化，尊重系统减少动态效果的偏好。
+Use `Role::Status` for routine updates and `Role::Alert` for errors requiring
+attention. Keep overlays focused on one decision. Escape dismisses the top
+layer first and restores focus to its trigger or a logical successor. Use
+motion to explain changes and respect reduced-motion preferences.
 
-## 各工作区
+## Workspaces
 
-### 侧栏与窗口
+### Sidebar and window
 
-终端、SFTP 文件、传输固定在上方，设置固定在底部。保留系统窗口控件、标题栏拖动区和 Windows 窗口内菜单。应用名称由窗口标题承载，侧栏空间优先留给连接列表。
+Keep **Terminal**, **SFTP Files**, and **Transfers** at the top and
+**Settings** at the bottom. Preserve native window controls, the title bar
+drag region, and the Windows in-window menu. Use the window title for the
+app name so the sidebar has more room for connections.
 
-“连接”标题旁提供新建入口，下方就地筛选。先列“已打开”，再列“已保存”。默认最多显示 6 条未打开的已保存连接，筛选时搜索全部，末尾提供“查看全部连接”和总数。点击当前工作区已在线的连接时切回对应标签，避免意外新开会话。
+Place the new connection action beside **Connections** and the filter
+directly below. List **Open** before **Saved**. Show up to six unopened
+profiles by default and search all profiles when filtering. End with
+**All connections** and the total count. Selecting an online profile in
+the current workspace returns to its existing tab.
 
-[01 侧栏设计图](ui-optimization/01-app-shell-and-sidebar.png) · [sidebar.rs](../../src/app/sidebar.rs) · [window_state.rs](../../src/app/window_state.rs)
+[01 Sidebar](ui-optimization/01-app-shell-and-sidebar.png) ·
+[sidebar.rs](../../src/app/sidebar.rs) · [window_state.rs](../../src/app/window_state.rs)
 
-### 终端与分屏
+### Terminal and split panes
 
-- **区分选中和焦点。** 每个窗格可有一个选中标签。只有活动窗格的选中标签显示 2 px 主色顶线和加重标题。打开表单或菜单时，输入归当前控件，不能穿透到 Shell。
-- 标签依次放状态图标、名称、关闭按钮。断线时保留名称，用空心点和状态文字标明已断开。错误横幅在输出区上方占据独立空间，说明原因并提供重连入口，不能遮住首行输出。底栏保留会话、编码与网格尺寸，本地终端用本地图标和名称。
-- “+”在当前窗格打开连接选择器，相邻菜单提供新建 SSH 连接、本地终端和 SFTP 文件入口。已连接的远程终端提供“在 SFTP 中打开”。分屏方向收在一个菜单里，不可用时保留禁用入口。
+- Each pane can have a selected tab. Only the active pane’s selected tab
+  gets a 2 px primary top line and a heavier title. When a form or menu
+  has focus, keep its keystrokes out of the shell.
+- Keep the status icon, name, and close button in that order. On disconnect,
+  keep the name and show a hollow dot and a text label. Place the error
+  banner above the output with a reason and **Reconnect**. Leave the first
+  line of output visible. Retain the session, encoding, and grid dimensions
+  in the status bar. Identify a local terminal by its icon and name.
+- The **+** button opens the connection picker in the current pane. Its
+  adjacent menu offers **New SSH connection**, **Local terminal**, and
+  **SFTP Files**. Offer **Open in SFTP** on connected SSH terminals. Group
+  split directions in a single **Split** menu and disable it when unavailable.
 
-[02 终端设计图](ui-optimization/02-terminal-workspace.png) · [tabs.rs](../../src/app/tabs.rs) · [terminal_view.rs](../../src/terminal_view.rs)
+[02 Terminal](ui-optimization/02-terminal-workspace.png) ·
+[tabs.rs](../../src/app/tabs.rs) · [terminal_view.rs](../../src/terminal_view.rs)
 
-### 已保存的连接
+### Saved connections
 
-打开“新建标签”时聚焦搜索框，标题旁显示连接数。当前窗口已打开的主机单独分组并显示标签数。行内对齐名称、地址、认证方式、状态与编辑入口。编辑入口可在悬停或选中时出现，另保留键盘路径。
+Focus search when **New tab** opens. Show the connection count beside the
+heading. Group profiles under **Open in this window** when applicable and
+show their tab counts. Align names, addresses, authentication types, status,
+and edit controls across rows. Editing may appear on hover or selection
+and must remain available from the keyboard.
 
-需要凭据时只展开目标行，遮蔽密码或私钥口令。准备、连接、取消和认证错误都留在该行，保持目标主机可见。失败后允许原地修正重试，取消后清除临时凭据。列表底部提供选择、连接、编辑、删除和退出的键盘提示。
+When credentials are required, expand only the selected row and mask the
+password or passphrase. Keep the host visible while preparing, connecting,
+cancelling, or showing an authentication error. Allow correction and retry
+in place. Clear temporary secrets on cancellation. Show keyboard hints for
+selection, connection, editing, deletion, and dismissal in the picker footer.
 
-[03 连接列表设计图](ui-optimization/03-saved-connections.png) · [connection_picker.rs](../../src/connection_picker.rs)
+[03 Saved connections](ui-optimization/03-saved-connections.png) ·
+[connection_picker.rs](../../src/connection_picker.rs)
 
-### SSH 连接对话框
+### SSH connection dialog
 
-一次只编辑一个对象，标题写“新建 SSH 连接”或“编辑‘生产服务器’”。字段始终按以下顺序排列，展开选项时保持前面字段的位置和 Tab 顺序。
+Edit one profile at a time. Use a title such as **New SSH connection** or
+**Edit “prod-web-01”**. Keep the following order so expanding an option
+preserves earlier field positions and the tab sequence.
 
-1. **服务器**　主机和端口同排，用户名紧随其后。字段有常驻标签，提示文字只给出格式或示例。
-2. **身份验证**　用分段控件切换密码和公钥。在原位置显示密码框，或私钥文件与可选口令。
-3. **保存连接**　勾选后再显示名称和存储说明。仅密码认证显示“记住密码”，明确由 macOS 钥匙串或 Windows 凭据管理器保存。
-4. **主机密钥验证**　折叠时概括当前验证方式，展开可设置 SHA256 指纹。首次信任时明确展示主机、端口和指纹，区分仅本次接受、接受并保存和拒绝。密钥不匹配时停止连接。
+1. **Server.** Place host and port on one row, then username. Keep labels
+   visible and reserve placeholders for examples or format hints.
+2. **Authentication.** Use a segmented control for **Password** and
+   **Public key**. Show either the password field or the private key file
+   and optional passphrase in the same area.
+3. **Save connection.** Reveal the display name and storage details when
+   checked. Offer **Remember password** only for password authentication.
+   Identify macOS Keychain or Windows Credential Manager as the store.
+4. **Host key verification.** Summarize the verification method when
+   collapsed. Allow a SHA-256 fingerprint when expanded. For an unfamiliar
+   host, show the host, port, and fingerprint with **Accept once**,
+   **Accept and save**, and **Reject**. Stop on a key mismatch.
 
-[04 SSH 表单设计图](ui-optimization/04-connection-dialog.png) · [connection_dialog.rs](../../src/connection_dialog.rs)
+[04 SSH connection dialog](ui-optimization/04-connection-dialog.png) ·
+[connection_dialog.rs](../../src/connection_dialog.rs)
 
-### SFTP 文件
+### SFTP Files
 
-- 返回、前进和上一级紧邻可点击的面包屑。点击路径空白处或使用快捷键切换到文本编辑，Esc 恢复当前目录并回到列表。历史和排序按标签独立维护。
-- 名称列占剩余空间。大小、修改时间和权限列依次为 5、9、7 rem，大小右对齐，权限用等宽字体。点击表头排序，当前列显示方向。排序和刷新后仍选中原文件，文件消失时清空选择。截断的文件名要能查看全文。
-- 未选中可下载文件时禁用下载。完成后在底栏显示结果与定位入口。后台传输显示进度，点击进入当前标签的传输任务，并可返回“所有会话”。
+- Keep **Back**, **Forward**, and **Up** next to clickable breadcrumbs.
+  Click unused path space or use the shortcut to edit the path. Escape
+  restores the current directory and returns focus to the list. Keep
+  history and sorting independent per tab.
+- Give **Name** the remaining width. Allocate 5 rem to **Size**, 9 rem to
+  **Last modified**, and 7 rem to **Permissions**. Right-align sizes and use
+  monospace for permissions. Show the sort direction in the selected header.
+  Preserve selection by file identity across sorting and refresh. Clear it
+  if the file disappears. Make truncated names available in full.
+- Disable **Download** until a downloadable file is selected. Show completion
+  and a reveal action in the status bar. The background progress control
+  opens transfers for the current tab. Provide a way back to **All sessions**.
 
-[05 文件浏览设计图](ui-optimization/05-sftp-file-browser.png) · [files_window.rs](../../src/files_window.rs)
+[05 SFTP file browser](ui-optimization/05-sftp-file-browser.png) ·
+[files_window.rs](../../src/files_window.rs)
 
-### 传输
+### Transfers
 
-用带计数的分段控件筛选全部、传输中、已暂停、失败和已完成。任务按会话分组，组头显示主机、端点、连接状态和断线时的重连入口。底栏汇总运行数、上传与下载速率及任务总数。
+Use a segmented filter with counts for **All**, **In progress**, **Paused**,
+**Failed**, and **Completed**. Group tasks by session. Show the host,
+endpoint, connection status, and any reconnect action in the group header.
+Summarize active tasks, upload and download rates, and total tasks in the footer.
 
-宽屏下方向图标占 1 rem，名称与路径共享弹性列，进度、大小、速度、状态和操作列依次为 10、10、6、8、8 rem。仅运行中的进度条使用主色。总量未知时使用不定进度，无法估算时省略剩余时间，避免把未知显示为零。
+In wide layouts reserve 1 rem for direction and a flexible column for name
+and path. Allocate 10 rem each to progress and size, 6 rem to speed, and
+8 rem each to status and actions. Use the primary color only for running
+progress bars. Use indeterminate progress for an unknown total and omit
+the time estimate when it cannot be calculated.
 
-| 任务状态 | 用户应看到的下一步 |
+| Task state | Next action |
 | --- | --- |
-| 传输中 | 支持暂停的任务显示“暂停”，请求处理中避免重复操作 |
-| 手动暂停 | 显示“继续传输”，重连后仍由用户决定何时继续 |
-| 等待连接 | 组头显示等待数量和“重新连接”，恢复后只自动继续因断线中断且可恢复的任务 |
-| 失败 | 说明失败原因，在原任务行提供“重试”或其他可行的恢复操作 |
-| 已完成 | 下载可定位到本地文件，清除已完成记录不会删除文件 |
+| In progress | Offer **Pause** when supported. Prevent repeated requests while pausing. |
+| Manually paused | Offer **Resume**. Reconnecting leaves the task paused. |
+| Waiting for connection | Show the waiting count and **Reconnect** in the group header. Automatically resume only recoverable tasks interrupted by the disconnect. |
+| Failed | Explain the failure and offer **Retry** or another available recovery action on the original row. |
+| Completed | Let users reveal a downloaded file. Clearing completed records leaves files intact. |
 
-[06 传输设计图](ui-optimization/06-transfers.png) · [view.rs](../../src/files_window/transfers/view.rs) · [transfers.rs](../../src/files_window/transfers.rs)
+[06 Transfers](ui-optimization/06-transfers.png) ·
+[view.rs](../../src/files_window/transfers/view.rs) · [transfers.rs](../../src/files_window/transfers.rs)
 
-### 设置
+### Settings
 
-按“外观”和“SFTP 文件”分组。宽屏下左侧 13.75 rem（220 px）放标签和说明，右侧放控件、预览和行内错误。用选择状态和边框共同标明当前主题。
+Group settings under **Appearance** and **SFTP Files**. In wide windows,
+give labels and help a 13.75 rem (220 px) column. Place controls, previews,
+and inline errors in the other column. Mark the selected theme with both a
+selection indicator and a border.
 
-- 主题提供跟随系统、浅色、深色与 Nord 四种选择，终端预览紧贴主题选项，切换后即时更新。侧栏不再放置会覆盖主题偏好的明暗开关。
-- 界面语言使用一个 `Select`，语言名用各自的语言显示。仅在有待生效的变更时提供“立即重启”。若会关闭会话或中断传输，先说明后果并确认。
-- 下载文件夹显示只读路径、“更改…”和平台对应的定位命令。更改默认位置不迁移进行中的任务。
+- Offer **Follow system**, **Light**, **Dark**, and **Nord**. Keep the
+  terminal preview beside the theme choices and update it immediately.
+  Avoid a sidebar toggle that could overwrite the saved preference.
+- Use one `Select` for **Interface language** and list each language by its
+  native name. Show **Restart now** only for a pending change. Explain the
+  consequences and ask for confirmation if a restart would close sessions
+  or interrupt transfers.
+- Show the read-only download path, **Change…**, and the platform’s reveal
+  action. Changing the default destination leaves active downloads in their
+  original folders.
 
-[07 设置设计图](ui-optimization/07-settings.png) · [08 主题对照图](ui-optimization/08-themes.png) · [settings.rs](../../src/settings.rs) · [theme.rs](../../src/theme.rs)
+[07 Settings](ui-optimization/07-settings.png) · [08 Theme comparison](ui-optimization/08-themes.png) ·
+[settings.rs](../../src/settings.rs) · [theme.rs](../../src/theme.rs)
 
-## 键盘与文案
+## Keyboard and copy
 
-焦点顺序跟随任务顺序。连接列表支持 ↑ / ↓ 选择、Enter 连接、Esc 收起凭据区或清空搜索，再退出可关闭的选择器。焦点在已连接的终端内时，Tab 和 Shift+Tab 发往 Shell。不要让新增全局快捷键截获终端输入或输入法组合文本。
+Follow task order when moving focus. In the picker, use Up and Down to
+select a profile and Enter to connect. Escape collapses credentials, clears
+a query, or closes a dismissible picker, one step at a time. In a focused
+connected terminal, Tab and Shift+Tab go to the shell. Avoid global shortcuts
+that intercept terminal input or interfere with input method composition.
 
-| 作用范围与命令 | macOS | Windows |
+| Scope and command | macOS | Windows |
 | --- | --- | --- |
-| 工作区切换到终端、SFTP 文件、传输 | ⌘1、⌘2、⌘3 | Alt+T、Alt+F、Alt+J |
-| 打开设置 | ⌘, | Ctrl+, |
-| 聚焦侧栏筛选 | ⌘K | Ctrl+Shift+K |
-| 连接列表中编辑、删除 | ⌘E、⌘⌫ | Ctrl+E、Ctrl+Delete |
-| SFTP 编辑路径、返回、前进、上一级 | ⌘L、⌘[、⌘]、⌘↑ | Ctrl+L、Alt+←、Alt+→、Alt+↑ |
+| Switch to Terminal, SFTP Files, or Transfers | ⌘1, ⌘2, ⌘3 | Alt+T, Alt+F, Alt+J |
+| Open Settings | ⌘, | Ctrl+, |
+| Focus the sidebar filter | ⌘K | Ctrl+Shift+K |
+| Edit or delete a profile in the picker | ⌘E, ⌘⌫ | Ctrl+E, Ctrl+Delete |
+| Edit path, go back, go forward, or go up in SFTP | ⌘L, ⌘[, ⌘], ⌘↑ | Ctrl+L, Alt+←, Alt+→, Alt+↑ |
 
-命令与快捷键以 [app.rs](../../src/app.rs) 和各工作区的实际绑定为准。菜单、按钮、右键菜单和提示共用动词与可用条件。纯图标操作要能通过键盘和辅助技术识别。
+Keep shortcuts in sync with [app.rs](../../src/app.rs) and the bindings
+in each workspace. Use the same verb and availability rules across buttons,
+menus, context menus, and tooltips. Make icon-only commands accessible to
+keyboard and assistive technology users.
 
-目的地用名词，命令用动词，状态用短语。需要进一步选择的命令用单个省略号，如“上传…”。错误点明对象并说明如何恢复，如“无法写入下载文件夹。请更改保存位置后重试。”文案放入 [locales](../../locales/)，使用 Fluent 参数表达完整句子，避免拼接翻译片段。保留主机名、路径和文件名原文，示例与截图使用测试数据。
+**Use English throughout the project except for internationalization.** This
+includes documentation, identifiers, comments, examples, and default UI
+copy. Keep translated strings in [locales](../../locales/). Use Fluent
+arguments for complete messages so translators can choose natural word
+order. Preserve user-provided hostnames, paths, and filenames verbatim.
+Use test data in screenshots and examples.
 
-## 验收清单
+Use nouns for destinations, verbs for commands, and short phrases for
+states. Append a single ellipsis to commands that need more input, such
+as **Upload…**. An error should identify the object and a recovery step.
+For example, “Couldn’t write to the download folder. Choose another folder
+and try again.”
 
-评审时用受影响的真实界面走完任务。下列场景给出可观察的通过条件，按改动范围选用，并记录未验证的平台或状态。
+## Review checklist
 
-- [ ] **窗口与缩放**　在 1200 × 760、默认和最小窗口检查布局。将 1 rem 分别设为 14、16、18 px，跨过 54 rem 侧栏断点并拖动分屏。表头与行同列，焦点环完整，末行可滚动到达。
-- [ ] **主题与可读性**　在 Pearl、Midnight、Nord 及跟随系统下检查普通、悬停、选中、焦点、禁用和报错状态。隐藏色彩后仍能区分状态，辅助文字清晰可读。
-- [ ] **键盘与平台**　在 macOS、Windows 用键盘完成主要流程，检查系统窗口控件、菜单、快捷键和焦点恢复。两个分屏连接不同主机时，输入只进入标记的目标窗格。
-- [ ] **连接与安全**　用测试主机验证首次信任、认证失败、修正重试、取消和断线。目标始终明确，凭据不出现在标题、错误或提示中，断线时首行输出仍可见。
-- [ ] **数据与恢复**　检查空目录、长文件名、权限不足和慢速刷新。选中后排序仍指向原文件。手动暂停一个下载，让另一个因断线中断，重连后只有后者自动恢复。
-- [ ] **语言与辅助技术**　检查中文、英文和较长的德文或法文。按钮不裁字，长路径可查看，读屏能识别图标命令、状态变化和字段错误。
+Run the affected workflows in a real window. Choose the checks that apply
+to the change and record any platforms or states left unverified.
 
-实现时优先复用 [ui.rs](../../src/ui.rs) 中的按钮、对话框、状态栏和会话标记。改动共享尺寸、主题角色或键盘路径时，同步更新本文和对应测试。可在仓库根目录运行 `cargo test --locked -p desktop-gpui`，覆盖交互和[本地化检查](../../tests/localization.rs)。原生菜单、输入法和视觉对齐仍需在目标平台核对。
+- [ ] **Window and zoom.** Check the reference, default, and minimum window sizes. Test 14, 16, and 18 px per rem. Cross the 54 rem sidebar breakpoint and resize a split. Headers align with their columns, focus rings remain visible, and the last row is reachable.
+- [ ] **Themes and readability.** Check Pearl, Midnight, Nord, and system appearance. Inspect default, hover, selection, focus, disabled, and error states. State remains clear without color and secondary text stays legible.
+- [ ] **Keyboard and platform.** Complete the main flow on macOS and Windows using the keyboard. Check window controls, menus, shortcuts, and focus restoration. With two panes connected to different hosts, only the indicated pane receives input.
+- [ ] **Connections and credentials.** Exercise first-time trust, failed authentication, retry, cancellation, and disconnect with test hosts. The target remains clear, secrets stay out of titles and messages, and the first output line remains visible after a disconnect.
+- [ ] **Data and recovery.** Check empty directories, long names, denied access, and slow refresh. Sorting preserves the selected file. Pause one download and interrupt another by disconnecting. Only the interrupted download resumes automatically after reconnecting.
+- [ ] **Localization and accessibility.** Check English, a CJK locale, and longer German or French labels. Buttons fit their text, full paths remain available, and screen readers identify icon commands, status changes, and field errors.
+
+Reuse the buttons, dialogs, status bars, and session indicators in
+[ui.rs](../../src/ui.rs). When shared dimensions, theme roles, or keyboard
+paths change, update this guide and the relevant tests together. Run
+`cargo test --locked -p desktop-gpui` from the repository root for interaction
+tests and [localization checks](../../tests/localization.rs). Verify native
+menus, input methods, and visual alignment on each target platform.
