@@ -1,5 +1,8 @@
 # desktop-gpui UI optimization proposal
 
+The [ITerm GPUI design guidelines](../README.md) turn these
+proposals into layout, interaction, theme, and review criteria for the client.
+
 Design boards for the GPUI desktop client. Each board puts the current screen
 (red pins) next to the proposed screen (green pins). Numbered cards explain each
 change: what happens now, what changes, and why, with the rule it follows from
