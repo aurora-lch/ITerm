@@ -62,7 +62,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build Windows release executable
-        run: ./scripts/build-windows.ps1 -Release
+        run: |
+          ./scripts/build-windows.ps1 -Release
+          $bytes = (Get-Item target/release/desktop-gpui.exe).Length
+          "Windows x64 executable — {0:F2} MiB" -f ($bytes / 1MB) >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
           name: ITerm-windows-x64
@@ -84,8 +87,14 @@ jobs:
           mount_dir=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
           trap 'hdiutil detach "$mount_dir"' EXIT
-          test -x "$mount_dir/ITerm.app/Contents/MacOS/desktop-gpui"
+          executable="$mount_dir/ITerm.app/Contents/MacOS/desktop-gpui"
+          test -x "$executable"
           diff -r apps/desktop-gpui/locales "$mount_dir/ITerm.app/Contents/Resources/locales"
+          arch=$(lipo -archs "$executable")
+          stat -f '%z' "$executable" "$image" | awk -v arch="$arch" '
+            NR == 1 { printf "macOS executable (%s) — %.2f MiB\n\n", arch, $1 / 1048576 }
+            NR == 2 { printf "Disk image — %.2f MiB\n", $1 / 1048576 }
+          ' >> "$GITHUB_STEP_SUMMARY"
       - name: Archive the app with its executable permissions
         run: ditto -c -k --keepParent target/release/bundle/osx/ITerm.app ITerm-macOS.zip
       - uses: actions/upload-artifact@v4

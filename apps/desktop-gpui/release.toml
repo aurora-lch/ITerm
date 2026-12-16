@@ -1,0 +1,6 @@
+# Apply these settings to the desktop dependency graph only. Cargo does not
+# allow LTO in a per-package profile override.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
