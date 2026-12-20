@@ -13,6 +13,7 @@ on:
       - ".github/workflows/desktop-gpui.yml"
   push:
     branches: [main]
+    tags: ["v*"]
     paths:
       - "apps/desktop-gpui/**"
       - "crates/**"
@@ -31,7 +32,7 @@ jobs:
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Check formatting
@@ -48,7 +49,7 @@ jobs:
   windows-debug:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build Windows debug executable
         run: ./scripts/build-windows.ps1
       - name: Exercise the local shell through ConPTY
@@ -58,15 +59,28 @@ jobs:
           cargo +stable-x86_64-pc-windows-msvc test --locked -p desktop-gpui --bin desktop-gpui saved_connections::tests:: -- --include-ignored
 
   windows-release:
+    name: Windows x86-64 (AMD64) release
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build Windows release executable
+        run: ./scripts/build-windows.ps1 -Release
+      - name: Verify the AMD64 executable and bundled translations
         run: |
-          ./scripts/build-windows.ps1 -Release
-          $bytes = (Get-Item target/release/desktop-gpui.exe).Length
-          "Windows x64 executable — {0:F2} MiB" -f ($bytes / 1MB) >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@v4
+          $exe = Get-Item target/release/desktop-gpui.exe
+          $pe = [System.Reflection.PortableExecutable.PEReader]::new($exe.OpenRead())
+          try {
+            $machine = $pe.PEHeaders.CoffHeader.Machine
+            if ($machine -ne [System.Reflection.PortableExecutable.Machine]::Amd64) {
+              throw "Expected an AMD64 executable, found $machine"
+            }
+          } finally {
+            $pe.Dispose()
+          }
+          git diff --no-index -- apps/desktop-gpui/locales target/release/locales
+          if ($LASTEXITCODE -ne 0) { throw 'Missing or mismatched Windows translations' }
+          "Windows x64 executable — {0:F2} MiB" -f ($exe.Length / 1MB) >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
         with:
           name: ITerm-windows-x64
           path: |
@@ -75,35 +89,43 @@ jobs:
           if-no-files-found: error
 
   macos-release:
+    name: macOS ARM64 release
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build macOS release app and disk image
-        run: ./scripts/build-macos-release.sh
-      - name: Verify the disk image and its bundled translations
         run: |
-          image=target/release/bundle/dmg/ITerm.dmg
+          test "$(uname -m)" = arm64
+          ./scripts/build-macos-release.sh
+      - name: Verify the ARM64 disk image and archive the verified app
+        run: |
+          image=ITerm-macOS-arm64.dmg
+          mv target/release/bundle/dmg/ITerm.dmg "$image"
           hdiutil verify "$image"
           mount_dir=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
           trap 'hdiutil detach "$mount_dir"' EXIT
-          executable="$mount_dir/ITerm.app/Contents/MacOS/desktop-gpui"
+          app="$mount_dir/ITerm.app"
+          executable="$app/Contents/MacOS/desktop-gpui"
           test -x "$executable"
-          diff -r apps/desktop-gpui/locales "$mount_dir/ITerm.app/Contents/Resources/locales"
           arch=$(lipo -archs "$executable")
+          if [[ "$arch" != arm64 ]]; then
+            echo "::error::Expected an arm64 executable, found $arch"
+            exit 1
+          fi
+          diff -r apps/desktop-gpui/locales "$app/Contents/Resources/locales"
+          ditto -c -k --keepParent "$app" ITerm-macOS-arm64.zip
           stat -f '%z' "$executable" "$image" | awk -v arch="$arch" '
             NR == 1 { printf "macOS executable (%s) — %.2f MiB\n\n", arch, $1 / 1048576 }
             NR == 2 { printf "Disk image — %.2f MiB\n", $1 / 1048576 }
           ' >> "$GITHUB_STEP_SUMMARY"
-      - name: Archive the app with its executable permissions
-        run: ditto -c -k --keepParent target/release/bundle/osx/ITerm.app ITerm-macOS.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ITerm-macOS
-          path: ITerm-macOS.zip
+          path: ITerm-macOS-arm64.zip
+          archive: false
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ITerm-macOS-dmg
-          path: target/release/bundle/dmg/ITerm.dmg
+          path: ITerm-macOS-arm64.dmg
+          archive: false
           if-no-files-found: error

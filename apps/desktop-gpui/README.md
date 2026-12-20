@@ -62,11 +62,23 @@ the same optimizations as the packaged app, run this command from the repository
 cargo build --release --locked -p desktop-gpui --config apps/desktop-gpui/release.toml
 ```
 
-The **Desktop GPUI** GitHub Actions workflow runs the same Release scripts on
-native runners. Its job summaries report executable sizes and the macOS disk
-image size in MiB. The workflow run's **Artifacts** section includes the Windows
-executable with its translations, the zipped macOS app (`ITerm-macOS`), and the
-disk image (`ITerm-macOS-dmg`).
+## Download a desktop build
+
+Open [Desktop GPUI](https://github.com/aurora-lch/ITerm/actions/workflows/desktop-gpui.yml)
+in GitHub Actions, select a run and download a package under **Artifacts**.
+Sign in to GitHub to download the files.
+
+| Target | Download | Contents |
+| --- | --- | --- |
+| Windows x86-64 (AMD64) | `ITerm-windows-x64.zip` | `desktop-gpui.exe` and its adjacent `locales` folder |
+| macOS ARM64 (Apple silicon) | `ITerm-macOS-arm64.dmg` | Disk image containing `ITerm.app` |
+| macOS ARM64 (Apple silicon) | `ITerm-macOS-arm64.zip` | The same app with executable permissions preserved |
+
+The workflow runs on relevant pull requests, changes to `main` and pushes of
+`v*` tags. Maintainers can also select **Run workflow** to build a branch.
+Each native runner checks the executable architecture and translations before
+uploading its packages. Job summaries show the binary and disk image sizes.
+Tag builds upload Actions artifacts without publishing a GitHub Release.
 
 ## Interface language
 
