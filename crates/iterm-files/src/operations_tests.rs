@@ -188,12 +188,13 @@ async fn early_eof_during_copy_keeps_the_destination_unpublished() {
         let root = disk.path();
         fs::create_dir(root.join("tree")).unwrap();
         fs::create_dir(root.join("copies")).unwrap();
-        #[cfg(unix)]
+        // APFS rejects non-UTF-8 filenames. Exercise the raw byte on Linux.
+        #[cfg(target_os = "linux")]
         let (disk_name, display_name) = {
             use std::os::unix::ffi::OsStrExt;
             (std::ffi::OsStr::from_bytes(b"data-\xff"), "data-⟨ff⟩")
         };
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         let (disk_name, display_name) = (std::ffi::OsStr::new("data"), "data");
         // The test server returns EOF after the first read, which is at most 64 KiB.
         fs::write(root.join("tree").join(disk_name), vec![7; 256 * 1024]).unwrap();
