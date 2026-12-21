@@ -64,9 +64,10 @@ cargo build --release --locked -p desktop-gpui --config apps/desktop-gpui/releas
 
 ## Download a desktop build
 
-Open [Desktop GPUI](https://github.com/aurora-lch/ITerm/actions/workflows/desktop-gpui.yml)
-in GitHub Actions, select a run and download a package under **Artifacts**.
-Sign in to GitHub to download the files.
+Download a package from [GitHub Releases](https://github.com/aurora-lch/ITerm/releases).
+For a development build, sign in to GitHub, open a
+[Desktop GPUI](https://github.com/aurora-lch/ITerm/actions/workflows/desktop-gpui.yml)
+run and select a package under **Artifacts**.
 
 | Target | Download | Contents |
 | --- | --- | --- |
@@ -78,7 +79,11 @@ The workflow runs on relevant pull requests, changes to `main` and pushes of
 `v*` tags. Maintainers can also select **Run workflow** to build a branch.
 Each native runner checks the executable architecture and translations before
 uploading its packages. Job summaries show the binary and disk image sizes.
-Tag builds upload Actions artifacts without publishing a GitHub Release.
+
+To publish a version, push a new tag matching `v*` on the commit to release.
+Once all four desktop jobs succeed, the workflow creates a GitHub Release
+with generated notes and the three packages above. Pull requests, pushes to
+`main` and manual runs only upload Actions artifacts.
 
 ## Interface language
 
