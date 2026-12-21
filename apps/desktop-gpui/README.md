@@ -75,15 +75,16 @@ run and select a package under **Artifacts**.
 | macOS ARM64 (Apple silicon) | `ITerm-macOS-arm64.dmg` | Disk image containing `ITerm.app` |
 | macOS ARM64 (Apple silicon) | `ITerm-macOS-arm64.zip` | The same app with executable permissions preserved |
 
-The workflow runs on relevant pull requests, changes to `main` and pushes of
-`v*` tags. Maintainers can also select **Run workflow** to build a branch.
+Pushing a new `v*` tag starts both the desktop and shared core workflows.
+Once all four desktop build and test jobs succeed, the desktop workflow
+creates a GitHub Release with generated notes and the three packages above.
+
+Pull requests, branch pushes and changes to existing tags skip the builds.
+Maintainers can select **Run workflow** to run either workflow manually.
+Manual desktop builds upload Actions artifacts without publishing a release.
+
 Each native runner checks the executable architecture and translations before
 uploading its packages. Job summaries show the binary and disk image sizes.
-
-To publish a version, push a new tag matching `v*` on the commit to release.
-Once all four desktop jobs succeed, the workflow creates a GitHub Release
-with generated notes and the three packages above. Pull requests, pushes to
-`main` and manual runs only upload Actions artifacts.
 
 ## Interface language
 
