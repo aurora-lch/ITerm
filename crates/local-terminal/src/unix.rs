@@ -68,6 +68,27 @@ impl Session {
             let _ = killpg(Pid::from_raw(group), Signal::SIGHUP);
         }
         self.child.kill()?;
+        #[cfg(target_os = "macos")]
+        {
+            use nix::sys::termios::{FlushArg, tcflush};
+
+            // macOS waits for PTY output to drain before the shell can exit.
+            // Explicit close has cancelled the reader, so discard queued output
+            // here, including any final writes made during shutdown.
+            let fd = master_fd(&*self.master)?;
+            loop {
+                if self.child.try_wait()?.is_some() {
+                    return Ok(());
+                }
+                match tcflush(fd, FlushArg::TCOFLUSH) {
+                    Ok(()) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(Errno::EINTR) => continue,
+                    // The slave has already closed. Just reap the shell.
+                    Err(Errno::ENOTTY | Errno::EIO | Errno::ENXIO) => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
         self.child.wait()?;
         Ok(())
     }
@@ -97,12 +118,16 @@ struct PtyStream {
     closed: Arc<AtomicBool>,
 }
 
-fn open_io(master: &dyn MasterPty) -> io::Result<(Reader, Writer, Shutdown)> {
+fn master_fd(master: &dyn MasterPty) -> io::Result<BorrowedFd<'_>> {
     let fd = master
         .as_raw_fd()
         .ok_or_else(|| io::Error::other("missing PTY descriptor"))?;
-    // The master owns this fd for the whole call. Our streams own duplicates.
-    let file = File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+    // The master owns this descriptor for the lifetime of the borrow.
+    Ok(unsafe { BorrowedFd::borrow_raw(fd) })
+}
+
+fn open_io(master: &dyn MasterPty) -> io::Result<(Reader, Writer, Shutdown)> {
+    let file = File::from(master_fd(master)?.try_clone_to_owned()?);
     let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
     fcntl(&file, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     let (wakeup, cancel) = UnixStream::pair()?;
