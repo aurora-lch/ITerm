@@ -1,28 +1,8 @@
 name: Desktop GPUI
 
 on:
-  pull_request:
-    paths:
-      - "apps/desktop-gpui/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".vsconfig"
-      - "scripts/build-*.ps1"
-      - "scripts/build-*.sh"
-      - ".github/workflows/desktop-gpui.yml"
   push:
-    branches: [main]
     tags: ["v*"]
-    paths:
-      - "apps/desktop-gpui/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".vsconfig"
-      - "scripts/build-*.ps1"
-      - "scripts/build-*.sh"
-      - ".github/workflows/desktop-gpui.yml"
   workflow_dispatch:
 
 permissions:
@@ -30,6 +10,7 @@ permissions:
 
 jobs:
   macos:
+    if: &new_tag_or_manual github.event_name == 'workflow_dispatch' || github.event.created
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -47,6 +28,7 @@ jobs:
         run: cargo +stable clippy --locked -p desktop-gpui --all-targets -- -D warnings
 
   windows-debug:
+    if: *new_tag_or_manual
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -60,6 +42,7 @@ jobs:
 
   windows-release:
     name: Windows x86-64 (AMD64) release
+    if: *new_tag_or_manual
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -90,6 +73,7 @@ jobs:
 
   macos-release:
     name: macOS ARM64 release
+    if: *new_tag_or_manual
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -132,7 +116,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
     needs: [macos, windows-debug, windows-release, macos-release]
     runs-on: ubuntu-latest
     permissions:
