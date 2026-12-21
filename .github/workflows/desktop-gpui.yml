@@ -129,7 +129,8 @@ jobs:
           path: dist
           merge-multiple: true
           skip-decompress: true
-      - name: Publish the verified packages with generated release notes
+      - name: Publish the verified packages to a new or existing release
+        shell: bash
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -146,6 +147,28 @@ jobs:
             echo "::error::The tag no longer points to the commit built by this run"
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "ITerm $GITHUB_REF_NAME" --generate-notes \
-            "${assets[@]}"
+
+          # Creating a tag in the Releases UI can publish the release before CI finishes.
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate |
+            jq -c --arg tag "$GITHUB_REF_NAME" '.[] | select(.tag_name == $tag)')
+          if [[ -z "$release" ]]; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "ITerm $GITHUB_REF_NAME" --generate-notes \
+              "${assets[@]}"
+            exit 0
+          fi
+
+          missing=()
+          for asset in "${assets[@]}"; do
+            digest=$(jq -r --arg name "$asset" \
+              '.assets[] | select(.name == $name) | .digest // "unknown"' <<< "$release")
+            if [[ -z "$digest" ]]; then
+              missing+=("$asset")
+            elif [[ "$digest" != "sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)" ]]; then
+              echo "::error::Cannot verify existing asset $asset against this build. Refusing to overwrite it."
+              exit 1
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+          fi

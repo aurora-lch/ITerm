@@ -78,6 +78,9 @@ run and select a package under **Artifacts**.
 Pushing a new `v*` tag starts both the desktop and shared core workflows.
 Once all four desktop build and test jobs succeed, the desktop workflow
 creates a GitHub Release with generated notes and the three packages above.
+If you already published the release on GitHub, the workflow keeps its title
+and notes and uploads only missing packages. It skips matching files and stops
+if an existing package's SHA-256 digest is missing or differs from the build.
 
 Pull requests, branch pushes and changes to existing tags skip the builds.
 Maintainers can select **Run workflow** to run either workflow manually.
