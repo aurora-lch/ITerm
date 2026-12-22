@@ -1461,9 +1461,7 @@ mod tests {
         server::{Behavior, DEADLINE, TestServer},
         transfer_tests::start,
     };
-    use gpui_kit::{
-        AnyWindowHandle, ElementId, Entity, TestAppContext, WindowOptions, px, test::TestWindowExt,
-    };
+    use gpui_kit::{AnyWindowHandle, ElementId, Entity, TestAppContext, px, test::TestWindowExt};
     use iterm_core::session::SessionManager;
     use tokio::runtime::{Builder, Runtime};
 
@@ -1522,11 +1520,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<FilesWindow>) {
         cx.update(crate::app::init_app);
-        cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| FilesWindow::new(backend, InitialDirectory::Default, window, cx))
-            })
-            .unwrap()
+        crate::ui::open_test_window(cx, None, |window, cx| {
+            FilesWindow::new(backend, InitialDirectory::Default, window, cx)
         })
     }
 

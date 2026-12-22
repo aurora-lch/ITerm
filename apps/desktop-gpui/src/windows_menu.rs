@@ -172,7 +172,10 @@ fn menu_items(
                         command_row(label.clone(), enabled)
                             .children(shortcut.clone().map(|kbd| kbd.appearance(false)))
                     })
-                    .action(action.boxed_clone())
+                    .on_click(crate::ui::menu_action_handler(
+                        action.boxed_clone(),
+                        focus.cloned(),
+                    ))
                     .disabled(*disabled)
                     .checked(*checked),
                 )

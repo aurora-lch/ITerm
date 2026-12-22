@@ -12,6 +12,14 @@ exclude = [".agents/skills/rust-skills/checks"]
 
 [workspace.dependencies]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
+# russh 0.66 makes algorithms opt-in when using ring instead of its default backend.
+russh = { version = "=0.66.2", default-features = false, features = [
+    "ring", "flate2",
+    "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem",
+    "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1",
+] }
+sha2 = "=0.11.3"
 
 [profile.release.package.desktop-gpui]
 strip = "symbols"

@@ -1,6 +1,6 @@
 # ITerm · Local and SSH terminal
 
-A native desktop terminal and SFTP client built with GPUI Kit 0.12.0. At startup,
+A native desktop terminal and SFTP client built with GPUI Kit 1.1.0. At startup,
 **Saved connections** lists local profiles. Select a profile to open a terminal,
 or switch to **SFTP Files** and select a profile to browse files. Each area
 supports multiple tabs. The Alacritty adapter parses local and remote terminal output.
@@ -264,7 +264,9 @@ flooding the 64-slot lifecycle queue causes an explicit failure. The affected
 terminal releases its channel before waiting for the UI to receive the error.
 Other tabs continue using their own channels and terminal models.
 
-The app imports GPUI types through `gpui-kit` only. Do not add legacy GPUI 0.2.2.
+The app uses `gpui-kit` as its only direct GPUI dependency. Its `test-support`
+feature enables `Window::render_to_image` for blurred dialog backdrops.
+The optional `driver` feature enables the Kit's UI driver for debug builds.
 `core` stays independent of the emulator and frontend.
 
 ## Verification

@@ -12,7 +12,6 @@ use std::{cell::Cell, collections::HashMap, time::Duration};
 use gpui_kit::{
     App, Context, Entity, KeyBinding, Menu, MenuItem, OperatingSystem, Subscription, Task,
     TitlebarOptions, Window, WindowOptions, actions,
-    base::Root,
     component::{ActiveTheme, TitleBar, WindowExt},
     div,
     prelude::*,
@@ -211,7 +210,7 @@ pub fn run(state: DesktopState) {
             .detach();
             let (display_id, bounds) =
                 window_state::placement(cx.global::<DesktopState>().window(), cx);
-            cx.open_window(
+            let opening = gpui_kit::open_window(
                 WindowOptions {
                     display_id,
                     window_bounds: Some(bounds),
@@ -222,22 +221,22 @@ pub fn run(state: DesktopState) {
                     }),
                     ..TitleBar::window_options()
                 },
-                |window, cx| {
-                    let desktop = cx.new(|cx| {
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
                         window_state::track(window, cx);
-                        Desktop::with_manager(
-                            handle.clone(),
-                            shared_manager,
-                            connections,
-                            window,
-                            cx,
-                        )
-                    });
-                    cx.new(|cx| Root::new(desktop, window, cx))
+                        Desktop::with_manager(handle, shared_manager, connections, window, cx)
+                    })
                 },
-            )
-            .expect("failed to open ITerm window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| match opening.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(error) => {
+                    eprintln!("Failed to open ITerm window: {error}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     // The event loop has returned. Finish shared SSH shutdown before retiring Tokio.
     runtime.block_on(manager.shutdown());

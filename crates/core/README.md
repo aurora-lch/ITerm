@@ -2,7 +2,7 @@
 
 The `core` workspace package exposes the Rust library `iterm_core`. Its `ssh`
 module separates an authenticated `SshConnection` from independently owned
-`TerminalSession` PTY/shell channels, using russh 0.65.4 with the ring crypto
+`TerminalSession` PTY/shell channels, using russh 0.66.2 with the ring crypto
 backend, RSA support, and compression. Frontends share this backend.
 The `sftp` module adds SFTP v3 channels using russh-sftp 4.0.0, reusing the
 authenticated SSH transport. The `session` module manages connection reuse,
