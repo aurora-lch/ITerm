@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::{
-    AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, TestAppContext, px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use iterm_core::ssh::Authentication;
@@ -18,13 +18,8 @@ fn open_dialog(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<ConnectionDialog>) {
     cx.update(gpui_kit::init);
-    let (handle, _) = cx.update(|cx| {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(640.), px(480.)), cx)),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| EmptyWindow)).unwrap()
-    });
+    let (handle, _) =
+        crate::ui::open_test_window(cx, Some(size(px(640.), px(480.))), |_, _| EmptyWindow);
     let form = handle
         .update(cx, |_, window, cx| {
             let form = cx.new(|cx| ConnectionDialog::new(store, window, cx));

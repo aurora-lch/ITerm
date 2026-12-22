@@ -7,6 +7,6 @@ publish = false
 [dependencies]
 iterm-core = { package = "core", path = "../core" }
 rand = "0.10"
-russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh.workspace = true
 russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

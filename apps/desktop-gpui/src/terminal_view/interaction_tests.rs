@@ -1,7 +1,6 @@
 use super::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ClipboardItem, Entity, MouseButton, TestAppContext,
-    WindowOptions,
+    AnyWindowHandle, App, ClipboardItem, Entity, MouseButton, TestAppContext,
     test::{TestEventExt, TestWindowExt},
 };
 use tokio::{runtime::Runtime, sync::mpsc::UnboundedReceiver, task::JoinHandle, time::timeout};
@@ -13,19 +12,14 @@ fn open_terminal(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<TerminalView>) {
     cx.update(crate::app::init_app);
-    let (handle, view) = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(|cx| {
-                let mut view =
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx);
-                if session.is_some() {
-                    view.state = ShellState::Running;
-                }
-                view.session = session;
-                view
-            })
-        })
-        .unwrap()
+    let (handle, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+        let mut view =
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx);
+        if session.is_some() {
+            view.state = ShellState::Running;
+        }
+        view.session = session;
+        view
     });
     handle
         .update(cx, |_, window, cx| window.render_frame(cx))
@@ -111,13 +105,8 @@ fn terminal_tracks_theme_for_existing_cells_and_color_replies(cx: &mut TestAppCo
     let model = view.read_with(cx, |view, _| view.terminal.clone());
     let mut output = TerminalOutput::new(model, async_channel::bounded(1).0);
     let directory = tempfile::tempdir().unwrap();
-    let (settings, _) = cx.update(|cx| {
-        cx.set_global(DesktopState::load(Some(directory.path().to_owned())));
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| SettingsPage::new(window, cx))
-        })
-        .unwrap()
-    });
+    cx.update(|cx| cx.set_global(DesktopState::load(Some(directory.path().to_owned()))));
+    let (settings, _) = crate::ui::open_test_window(cx, None, SettingsPage::new);
     for (label, background, red, reply) in [
         ("Dark", 0x101116, 0xfa8faa, "1010/1111/1616"),
         ("Nord", 0x2e3440, 0xbf616a, "2e2e/3434/4040"),

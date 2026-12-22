@@ -504,6 +504,8 @@ async fn selected_legacy_paths_and_their_literal_labels_address_distinct_entries
         fs::create_dir(root.join("copy")).unwrap();
         fs::write(folder.join(file_name), b"legacy").unwrap();
         fs::write(folder.join("cover-⟨ff⟩.jpg"), b"literal").unwrap();
+        // Adding the link after listing can change the selected directory's mtime.
+        std::os::unix::fs::symlink(file_name, folder.join("current")).unwrap();
         let server = TestServer::start_filesystem(root).await;
         let (_session, files) = start(&server).await;
 
@@ -515,9 +517,11 @@ async fn selected_legacy_paths_and_their_literal_labels_address_distinct_entries
             .into_iter()
             .find(|e| e.name == "album-⟨fe⟩" && e.path != "/album-⟨fe⟩")
             .unwrap();
-        let (dir, entries) = files.list(legacy_folder.path.clone()).await.unwrap();
+        let (dir, mut entries) = files.list(legacy_folder.path.clone()).await.unwrap();
         assert_eq!(dir, legacy_folder.path);
         assert!(files.list("/album-⟨fe⟩".into()).await.unwrap().1.is_empty());
+        assert_eq!(entries.len(), 3);
+        entries.retain(|e| e.name != "current");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, entries[1].name);
         assert_ne!(entries[0].path, entries[1].path);
@@ -530,7 +534,6 @@ async fn selected_legacy_paths_and_their_literal_labels_address_distinct_entries
             })
             .unwrap();
 
-        std::os::unix::fs::symlink(file_name, folder.join("current")).unwrap();
         files
             .paste_entry(legacy_folder, "/copy".into(), false)
             .await

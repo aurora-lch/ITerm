@@ -485,12 +485,13 @@ impl Render for SettingsPage {
         let controls = || div().flex().flex_col().gap_2().min_w_0();
         let language_control = controls()
             .child(
-                Select::new(&self.language)
-                    .id("settings-language")
-                    .accessibility_label(tr("settings-language"))
-                    .w(rems(16.))
-                    .max_w_full()
-                    .menu_max_h(rems(15.)),
+                // Constrain the container so Select measures the same width for both surfaces.
+                div().w(rems(16.)).max_w_full().child(
+                    Select::new(&self.language)
+                        .id("settings-language")
+                        .accessibility_label(tr("settings-language"))
+                        .menu_max_h(rems(12.)),
+                ),
             )
             .when_some(self.language_error.as_deref(), |col, error| {
                 col.child(field_error("language-error", error, cx))

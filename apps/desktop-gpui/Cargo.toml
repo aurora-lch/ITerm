@@ -20,6 +20,9 @@ ko = { CFBundleName = "ITerm" }
 zh-Hans = { CFBundleName = "ITerm" }
 zh-Hant = { CFBundleName = "ITerm" }
 
+[features]
+driver = ["gpui-kit/driver"]
+
 [build-dependencies]
 embed-resource = "3"
 
@@ -29,9 +32,8 @@ alacritty_terminal.workspace = true
 chrono = "0.4"
 dirs = "7"
 fluent-bundle = "0.16"
-gpui-kit = "=0.12.0"
-# Match the GPUI version pinned by gpui-kit to enable offscreen rendering.
-gpui-pre-platform = { version = "=0.3.15", default-features = false, features = ["test-support"] }
+# Dialog backdrops use Window::render_to_image, gated by GPUI's test-support.
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
 image = { version = "0.25", default-features = false }
 iterm-core = { package = "core", path = "../../crates/core" }
 local-terminal = { path = "../../crates/local-terminal" }
@@ -40,12 +42,12 @@ async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "=0.11.2"
+sha2.workspace = true
 tempfile = "3"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -58,7 +60,6 @@ security-framework-sys = "2"
 
 [dev-dependencies]
 fluent-syntax = "0.12"
-gpui-kit = { version = "=0.12.0", features = ["test-support"] }
-russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh.workspace = true
 rand = "0.10"
 russh-sftp = "=4.0.0"

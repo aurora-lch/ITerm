@@ -29,11 +29,8 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let store = ConnectionStore::for_test(directory.path().join("profiles"));
         cx.update(init_app);
-        let (window, desktop) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| Desktop::new(runtime.handle().clone(), Ok(store.clone()), window, cx))
-            })
-            .unwrap()
+        let (window, desktop) = crate::ui::open_test_window(cx, None, |window, cx| {
+            Desktop::new(runtime.handle().clone(), Ok(store.clone()), window, cx)
         });
         Self {
             runtime,
@@ -883,18 +880,13 @@ fn windows_help_menu_opens_from_the_workspace(cx: &mut TestAppContext) {
     });
     cx.update(init_app);
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    let (window, _) = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| {
-                Desktop::new(
-                    runtime.handle().clone(),
-                    Err("No test store.".into()),
-                    window,
-                    cx,
-                )
-            })
-        })
-        .unwrap()
+    let (window, _) = crate::ui::open_test_window(cx, None, |window, cx| {
+        Desktop::new(
+            runtime.handle().clone(),
+            Err("No test store.".into()),
+            window,
+            cx,
+        )
     });
     window
         .update(cx, |_, window, cx| {

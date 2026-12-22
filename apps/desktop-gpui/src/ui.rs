@@ -38,6 +38,28 @@ pub(crate) fn content_surface(cx: &App) -> Div {
     div().min_w_0().min_h_0().bg(cx.theme().background)
 }
 
+#[cfg(test)]
+pub(crate) fn open_test_window<V: Render>(
+    cx: &mut gpui_kit::TestAppContext,
+    size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
+    build: impl FnOnce(&mut Window, &mut gpui_kit::Context<V>) -> V,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>) {
+    use gpui_kit::{Context, base::Root};
+
+    // Test windows mount synchronously, so the builder can borrow the fixture.
+    let mut content = None;
+    let mount = |window: &mut Window, cx: &mut Context<Root>| {
+        let view = cx.new(|cx| build(window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    };
+    let handle = match size {
+        Some(size) => cx.open_window(size, mount),
+        None => cx.add_window(mount),
+    };
+    (handle.into(), content.expect("test window content"))
+}
+
 pub(crate) fn dialog_footer<E: IntoElement>(actions: impl IntoIterator<Item = E>) -> DialogFooter {
     // DialogClose and DialogAction fill their parent. Give each action a
     // content-sized parent so the footer can align the group at the end.
@@ -78,6 +100,20 @@ pub(crate) fn open_dialog(
             cx,
         )
     });
+}
+
+// GPUI Kit 1.1 adds a shortcut beside any item with an action. Our custom rows
+// already draw it inside the full-width cursor target, so dispatch on activation.
+pub(crate) fn menu_action_handler(
+    action: Box<dyn Action>,
+    target: Option<FocusHandle>,
+) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) {
+    move |_, window, cx| {
+        if let Some(target) = &target {
+            target.focus(window, cx);
+        }
+        window.dispatch_action(action.boxed_clone(), cx);
+    }
 }
 
 pub(crate) fn menu_action(
@@ -137,7 +173,7 @@ pub(crate) fn menu_action(
                     }),
             )
     })
-    .action(Box::new(action))
+    .on_click(menu_action_handler(Box::new(action), Some(target.clone())))
     .disabled(!enabled)
 }
 

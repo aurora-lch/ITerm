@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::{TestAppContext, WindowOptions, test::TestWindowExt};
+use gpui_kit::{TestAppContext, test::TestWindowExt};
 
 #[test]
 fn defaults_follow_the_platform_then_the_home_downloads_folder() {
@@ -23,16 +23,8 @@ fn choosing_a_folder_updates_both_windows_and_survives_restart(cx: &mut TestAppC
         gpui_kit::init(cx);
         cx.set_global(load());
     });
-    let open = || {
-        cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| SettingsPage::new(window, cx))
-            })
-            .unwrap()
-        })
-    };
-    let (first, page) = open();
-    let (second, _) = open();
+    let (first, page) = crate::ui::open_test_window(cx, None, SettingsPage::new);
+    let (second, _) = crate::ui::open_test_window(cx, None, SettingsPage::new);
     cx.run_until_parked();
     first
         .update(cx, |_, window, cx| {
@@ -93,19 +85,68 @@ fn choosing_a_folder_updates_both_windows_and_survives_restart(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn language_menu_tracks_the_input_width_after_resize(cx: &mut TestAppContext) {
+    use gpui_kit::{component::Theme, px, size, test::TestQueryExt};
+
+    let (handle, _) = cx
+        .update(|cx| {
+            crate::app::init_app(cx);
+            cx.set_reduce_motion(true);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| SettingsPage::new(window, cx))
+            })
+        })
+        .await
+        .unwrap();
+    for (width, height, rem) in [
+        (1280., 800., 16.),
+        (1080., 720., 18.),
+        (640., 480., 14.),
+        (320., 800., 16.),
+    ] {
+        cx.update(|cx| Theme::global_mut(cx).font_size = px(rem));
+        cx.simulate_window_resize(handle, size(px(width), px(height)));
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.within("settings-language").click("input", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let input = window.within("settings-language").find("input").bounds();
+                let row = window.find_by_label("Deutsch").bounds();
+                assert_eq!(
+                    window.find("settings-language").bounds().size.width,
+                    input.size.width
+                );
+                assert!(input.size.width <= window.rem_size() * 16.);
+                assert!(
+                    row.left() >= input.left() && row.right() <= input.right(),
+                    "at {width}px, menu row {row:?} extends beyond input {input:?}"
+                );
+                assert_eq!(row.center().x, input.center().x);
+                window.press("escape", cx);
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn language_selection_survives_restart_and_can_return_to_system(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let load = || DesktopState::load(Some(directory.path().to_owned()));
     let state = load();
     state.save_theme(ThemePreference::Nord).unwrap();
-    let (handle, _) = cx.update(|cx| {
+    cx.update(|cx| {
         cx.set_global(state);
         crate::app::init_app(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| SettingsPage::new(window, cx))
-        })
-        .unwrap()
     });
+    let (handle, _) = crate::ui::open_test_window(cx, None, SettingsPage::new);
     for language in LANGUAGES.iter().map(|&(tag, _)| Some(tag)).chain([None]) {
         handle
             .update(cx, |_, window, cx| {
@@ -150,14 +191,11 @@ fn choosing_a_theme_updates_the_desktop_and_survives_restart(cx: &mut TestAppCon
 
     let directory = tempfile::tempdir().unwrap();
     let load = || DesktopState::load(Some(directory.path().to_owned()));
-    let (handle, _) = cx.update(|cx| {
+    cx.update(|cx| {
         cx.set_global(load());
         init_app(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| SettingsPage::new(window, cx))
-        })
-        .unwrap()
     });
+    let (handle, _) = crate::ui::open_test_window(cx, None, SettingsPage::new);
     handle
         .update(cx, |_, window, cx| {
             window.render_frame(cx);
@@ -175,16 +213,15 @@ fn choosing_a_theme_updates_the_desktop_and_survives_restart(cx: &mut TestAppCon
     assert_eq!(state["theme"], "nord");
     assert!(!directory.path().join("settings.json").exists());
 
-    let restarted = cx.new_app();
+    let mut restarted = cx.new_app();
     restarted.update(|cx| {
         cx.set_global(load());
         init_app(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            ThemePreference::sync_system(window, cx);
-            assert_eq!(cx.theme().background, gpui_kit::rgb(0x2e3440).into());
-            cx.new(|cx| SettingsPage::new(window, cx))
-        })
-        .unwrap();
+    });
+    crate::ui::open_test_window(&mut restarted, None, |window, cx| {
+        ThemePreference::sync_system(window, cx);
+        assert_eq!(cx.theme().background, gpui_kit::rgb(0x2e3440).into());
+        SettingsPage::new(window, cx)
     });
 
     handle

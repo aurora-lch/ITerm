@@ -195,7 +195,7 @@ fn operation_error(action_id: &str, error: impl Display) -> String {
 pub fn osc7_directory(report: &str) -> Option<String> {
     let uri = fluent_uri::Uri::parse(report).ok()?;
     let authority = uri.authority()?;
-    if !uri.scheme()?.as_str().eq_ignore_ascii_case("file")
+    if !uri.scheme().as_str().eq_ignore_ascii_case("file")
         || authority.userinfo().is_some()
         || authority.port().is_some()
         || uri.query().is_some()
@@ -203,7 +203,7 @@ pub fn osc7_directory(report: &str) -> Option<String> {
     {
         return None;
     }
-    let path = uri.path().as_estr().decode().into_string().ok()?;
+    let path = uri.path().decode().to_string().ok()?;
     (valid_directory(&path) && !path.chars().any(char::is_control)).then(|| path.into_owned())
 }
 

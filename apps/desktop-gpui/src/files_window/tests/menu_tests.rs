@@ -58,14 +58,8 @@ fn assert_delete_prompt(name: &str, cx: &TestAppContext) {
     );
 }
 
-fn check_menu_hints(
-    handle: AnyWindowHandle,
-    refresh: &str,
-    rename: &str,
-    delete: &str,
-    cx: &mut TestAppContext,
-) {
-    use gpui_kit::{Keystroke, Role, base::test_support::texts, component::kbd::Kbd};
+fn check_menu_hints(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+    use gpui_kit::{OperatingSystem, Role, base::test_support::texts};
 
     handle
         .update(cx, |_, window, cx| {
@@ -73,24 +67,31 @@ fn check_menu_hints(
             let painted = texts(window);
             let menu = window.within("popup-menu");
             let mut commands = Vec::new();
-            for (label, key) in [
-                ("Download", "secondary-s"),
-                ("Refresh", refresh),
-                ("New folder…", "secondary-shift-n"),
-                ("Copy", "secondary-c"),
-                ("Cut", "secondary-x"),
-                ("Paste", "secondary-v"),
-                ("Rename…", rename),
-                ("Delete…", delete),
+            for (label, mac, windows) in [
+                ("Download", "⌘S", "Ctrl+S"),
+                ("Refresh", "⌘R", "F5"),
+                ("New folder…", "⇧⌘N", "Ctrl+Shift+N"),
+                ("Copy", "⌘C", "Ctrl+C"),
+                ("Cut", "⌘X", "Ctrl+X"),
+                ("Paste", "⌘V", "Ctrl+V"),
+                ("Rename…", "⏎", "F2"),
+                ("Delete…", "⌘⌫", "Delete"),
             ] {
                 let item = menu.find_by_label(label);
-                let hint =
-                    Kbd::format(&Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
-                assert!(
-                    painted.iter().any(|text| text.visible()
-                        && text.text() == hint
-                        && text.path().starts_with(item.path())),
-                    "{label} should display {hint}"
+                let hint = if cx.platform_info().os == OperatingSystem::Mac {
+                    mac
+                } else {
+                    windows
+                };
+                assert_eq!(
+                    painted
+                        .iter()
+                        .filter(|text| text.visible()
+                            && text.text() == hint
+                            && text.path().starts_with(item.path()))
+                        .count(),
+                    1,
+                    "{label} should display {hint} once"
                 );
                 commands.push((label, item));
             }
@@ -157,7 +158,7 @@ fn exercise_file_shortcuts(
     let (_server, _session, handle, view) = open_server(server, &runtime, cx);
 
     right_click(handle, row(handle, "File source.bin", cx), cx);
-    check_menu_hints(handle, refresh, rename, delete, cx);
+    check_menu_hints(handle, cx);
     press(handle, "escape", cx);
     click(handle, row(handle, "File source.bin", cx), cx);
     press(handle, "secondary-shift-n", cx);
@@ -602,13 +603,7 @@ fn right_clicked_file_downloads_to_the_directory_chosen_in_settings(cx: &mut Tes
     fs::create_dir(&destination).unwrap();
     cx.update(|cx| set_test_download_directory(home.path(), cx));
     let (server, _session, handle, view) = open(Behavior::Nested, &runtime, cx);
-    let (settings, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| SettingsPage::new(window, cx))
-            })
-        })
-        .unwrap();
+    let (settings, _) = crate::ui::open_test_window(cx, None, SettingsPage::new);
     click(settings, "settings-choose-download-directory", cx);
     cx.simulate_path_prompt_response(|_| Some(vec![destination.clone()]));
     cx.run_until_parked();

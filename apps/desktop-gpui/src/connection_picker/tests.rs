@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::{
-    AnyWindowHandle, TestAppContext, WindowOptions,
+    AnyWindowHandle, TestAppContext,
     test::{TestQueryExt, TestWindowExt},
 };
 use iterm_core::ssh::Authentication;
@@ -11,11 +11,8 @@ fn open(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<ConnectionPicker>) {
     cx.update(gpui_kit::init);
-    let result = cx.update(|cx| {
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| ConnectionPicker::new(Ok(store), true, window, cx))
-        })
-        .unwrap()
+    let result = crate::ui::open_test_window(cx, None, |window, cx| {
+        ConnectionPicker::new(Ok(store), true, window, cx)
     });
     cx.run_until_parked();
     result

@@ -938,20 +938,15 @@ impl EntityInputHandler for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AppContext, TestAppContext, WindowOptions, test::TestWindowExt};
+    use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
 
     #[gpui_kit::test]
     fn reconnect_preserves_measured_cell_size_before_layout(cx: &mut TestAppContext) {
         use iterm_core::ssh::{Authentication, HostKeyPolicy, SshConfig};
         let runtime = tokio::runtime::Runtime::new().unwrap();
         cx.update(crate::app::init_app);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         window
             .update(cx, |_, window, cx| {
@@ -989,11 +984,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         cx.update(gpui_kit::init);
         let manager = SessionManager::new();
-        let (window, _) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| TerminalView::new_shared(runtime.handle().clone(), manager.clone(), cx))
-            })
-            .unwrap()
+        let (window, _) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), manager.clone(), cx)
         });
         let background = cx.update(|cx| {
             cx.new(|cx| TerminalView::new_shared(runtime.handle().clone(), manager, cx))
@@ -1034,13 +1026,8 @@ mod tests {
             batch
         });
         cx.update(crate::app::init_app);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         let notices = Rc::new(RefCell::new(Vec::new()));
         let observed = notices.clone();
@@ -1078,13 +1065,8 @@ mod tests {
             ));
         });
         cx.update(crate::app::init_app);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         window
             .update(cx, |_, window, cx| {
@@ -1166,13 +1148,8 @@ mod tests {
             ));
         });
         cx.update(crate::app::init_app);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         window
             .update(cx, |_, window, cx| {
@@ -1227,13 +1204,8 @@ mod tests {
     fn disconnected_view_has_no_connection_footer(cx: &mut TestAppContext) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         window
             .update(cx, |_, window, cx| window.render_frame(cx))
@@ -1254,13 +1226,8 @@ mod tests {
     fn transport_failures_and_signaled_shells_remain_disconnected(cx: &mut TestAppContext) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         let notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let observed = notices.clone();
@@ -1303,13 +1270,8 @@ mod tests {
     fn terminal_uses_the_window_content_area_and_measured_cell_grid(cx: &mut TestAppContext) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         cx.update(gpui_kit::init);
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|cx| {
-                    TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
-                })
-            })
-            .unwrap()
+        let (window, view) = crate::ui::open_test_window(cx, None, |_, cx| {
+            TerminalView::new_shared(runtime.handle().clone(), SessionManager::new(), cx)
         });
         window
             .update(cx, |_, window, cx| {
