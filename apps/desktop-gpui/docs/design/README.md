@@ -262,9 +262,10 @@ selection indicator and a border.
   terminal preview beside the theme choices and update it immediately.
   Avoid a sidebar toggle that could overwrite the saved preference.
 - Use one `Select` for **Interface language** and list each language by its
-  native name. Show **Restart now** only for a pending change. Explain the
-  consequences and ask for confirmation if a restart would close sessions
-  or interrupt transfers.
+  native name. Keep the field and its menu equally wide, up to 16 rem.
+  Let the list scroll beyond 12 rem. Show **Restart now** only for a pending
+  change. Explain the consequences and ask for confirmation if a restart
+  would close sessions or interrupt transfers.
 - Show the read-only download path, **Change…**, and the platform’s reveal
   action. Changing the default destination leaves active downloads in their
   original folders.

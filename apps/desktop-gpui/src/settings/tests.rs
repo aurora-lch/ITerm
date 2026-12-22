@@ -85,6 +85,58 @@ fn choosing_a_folder_updates_both_windows_and_survives_restart(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn language_menu_tracks_the_input_width_after_resize(cx: &mut TestAppContext) {
+    use gpui_kit::{component::Theme, px, size, test::TestQueryExt};
+
+    let (handle, _) = cx
+        .update(|cx| {
+            crate::app::init_app(cx);
+            cx.set_reduce_motion(true);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| SettingsPage::new(window, cx))
+            })
+        })
+        .await
+        .unwrap();
+    for (width, height, rem) in [
+        (1280., 800., 16.),
+        (1080., 720., 18.),
+        (640., 480., 14.),
+        (320., 800., 16.),
+    ] {
+        cx.update(|cx| Theme::global_mut(cx).font_size = px(rem));
+        cx.simulate_window_resize(handle, size(px(width), px(height)));
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.within("settings-language").click("input", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                let input = window.within("settings-language").find("input").bounds();
+                let row = window.find_by_label("Deutsch").bounds();
+                assert_eq!(
+                    window.find("settings-language").bounds().size.width,
+                    input.size.width
+                );
+                assert!(input.size.width <= window.rem_size() * 16.);
+                assert!(
+                    row.left() >= input.left() && row.right() <= input.right(),
+                    "at {width}px, menu row {row:?} extends beyond input {input:?}"
+                );
+                assert_eq!(row.center().x, input.center().x);
+                window.press("escape", cx);
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn language_selection_survives_restart_and_can_return_to_system(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let load = || DesktopState::load(Some(directory.path().to_owned()));
