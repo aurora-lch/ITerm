@@ -15,6 +15,13 @@ pub(super) fn validate_options(options: &TerminalOptions) -> Result<(), SshError
             "terminal type must not be empty or contain NUL",
         ));
     }
+    if let Some(command) = &options.command
+        && (command.trim().is_empty() || command.contains('\0'))
+    {
+        return Err(SshError::InvalidConfig(
+            "terminal command must not be empty or contain NUL",
+        ));
+    }
     Ok(())
 }
 
@@ -327,8 +334,13 @@ impl TerminalSession {
                 )
                 .await?;
             wait_success(channel, "PTY", &mut pending, &mut buffered).await?;
-            channel.request_shell(true).await?;
-            wait_success(channel, "shell", &mut pending, &mut buffered).await?;
+            if let Some(command) = &options.command {
+                channel.exec(true, command.as_str()).await?;
+                wait_success(channel, "command", &mut pending, &mut buffered).await?;
+            } else {
+                channel.request_shell(true).await?;
+                wait_success(channel, "shell", &mut pending, &mut buffered).await?;
+            }
             let channel = pending_channel
                 .channel
                 .take()

@@ -32,6 +32,7 @@ enum Observed {
     PublicKey(String),
     Pty(String, u32, u32, u32, u32),
     Resize(u32, u32, u32, u32),
+    Command(String),
     Eof,
     Disconnected,
 }
@@ -209,6 +210,22 @@ impl server::Handler for TestHandler {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.events
+            .send(Observed::Command(String::from_utf8_lossy(command).into()))
+            .unwrap();
+        if matches!(self.behavior, Behavior::RejectShell) {
+            session.channel_failure(channel)
+        } else {
+            session.channel_success(channel)
+        }
+    }
+
     async fn shell_request(
         &mut self,
         channel: ChannelId,
@@ -298,6 +315,7 @@ async fn password_pty_bytes_and_concurrent_input_resize() {
             pixel_width: 1200,
             pixel_height: 800,
         },
+        ..Default::default()
     };
     let mut session = SshSession::connect(server.config(), password(), options)
         .await
@@ -810,4 +828,52 @@ async fn remote_close_invalidates_writers_without_reading_events() {
     );
     assert_eq!(next(&mut session).await, TerminalEvent::Eof);
     assert_eq!(next(&mut session).await, TerminalEvent::Closed);
+}
+
+#[tokio::test]
+async fn a_terminal_command_replaces_the_login_shell_and_keeps_its_pty() {
+    let mut server = TestServer::start(Behavior::Echo).await;
+    let options = TerminalOptions {
+        command: Some("exec tmux attach".into()),
+        ..Default::default()
+    };
+    let mut session = SshSession::connect(server.config(), password(), options)
+        .await
+        .unwrap();
+    assert!(matches!(server.observed().await, Observed::Password(..)));
+    assert!(matches!(server.observed().await, Observed::Pty(..)));
+    assert_eq!(
+        server.observed().await,
+        Observed::Command("exec tmux attach".into())
+    );
+    assert_eq!(
+        next(&mut session).await,
+        TerminalEvent::Data(b"early\xff".to_vec())
+    );
+    session.writer().write(b"typed").await.unwrap();
+    assert_eq!(
+        next(&mut session).await,
+        TerminalEvent::Data(b"typed".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn a_refused_or_invalid_terminal_command_opens_nothing() {
+    let server = TestServer::start(Behavior::RejectShell).await;
+    let options = |command: &str| TerminalOptions {
+        command: Some(command.into()),
+        ..Default::default()
+    };
+    let refused = SshSession::connect(server.config(), password(), options("tmux")).await;
+    assert!(
+        matches!(refused, Err(SshError::RequestRejected(_))),
+        "unexpected result: {refused:?}"
+    );
+    for command in ["", "  ", "tmux\0"] {
+        let invalid = SshSession::connect(server.config(), password(), options(command)).await;
+        assert!(
+            matches!(invalid, Err(SshError::InvalidConfig(_))),
+            "unexpected result for {command:?}: {invalid:?}"
+        );
+    }
 }
