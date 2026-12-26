@@ -186,6 +186,9 @@ impl TerminalSize {
 pub struct TerminalOptions {
     pub term: String,
     pub size: TerminalSize,
+    /// Runs in the PTY in place of the user's login shell. The server passes it to
+    /// that shell to parse, so quote it for any shell the user might have.
+    pub command: Option<String>,
 }
 
 impl Default for TerminalOptions {
@@ -193,6 +196,7 @@ impl Default for TerminalOptions {
         Self {
             term: "xterm-256color".into(),
             size: TerminalSize::default(),
+            command: None,
         }
     }
 }

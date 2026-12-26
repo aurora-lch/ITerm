@@ -224,6 +224,8 @@ required. Typed `ConnectionId`, `TerminalId` and `TransferId` identify resources
   and SFTP work continue. Retained writer clones do not keep closed channels alive.
   Dropping a UI view alone need not close a terminal: its owner can retain the
   `TerminalSession` in a reader task. `close_terminal(id)` explicitly closes it.
+  Set `TerminalOptions::command` to run a command in the PTY in place of the login
+  shell. The server hands it to the user's shell to parse, so quote it accordingly.
 - A per-terminal reader task drains the SSH channel independently of event
   consumers, preserving ordered events in a 1 MiB buffer including event overhead.
   If a consumer falls behind that limit, core reports `TerminalOutputLimit`,
