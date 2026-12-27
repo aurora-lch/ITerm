@@ -160,6 +160,7 @@ enum AuthenticationIdentity {
     },
     KeyboardInteractive(String),
     Methods(Vec<AuthenticationIdentity>),
+    Interactive(Box<AuthenticationIdentity>),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -199,6 +200,9 @@ fn reuse_key(config: &mut SshConfig, auth: &mut Authentication) -> Result<ReuseK
             }
             Authentication::Methods(methods) => {
                 AuthenticationIdentity::Methods(methods.iter().map(identity).collect())
+            }
+            Authentication::Interactive(first) => {
+                AuthenticationIdentity::Interactive(Box::new(identity(first)))
             }
         }
     }

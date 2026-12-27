@@ -11,7 +11,10 @@ use iterm_core::{
 use russh::keys::{HashAlg, ssh_key::LineEnding};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use support::{DEADLINE, Mode, TestServer};
@@ -24,6 +27,9 @@ fn keyboard(identity: &str) -> Authentication {
 }
 fn password(value: &str) -> Authentication {
     Authentication::Password(value.into())
+}
+fn interactive(first: Authentication) -> Authentication {
+    Authentication::Interactive(Box::new(first))
 }
 fn answers() -> Vec<Option<Vec<String>>> {
     vec![
@@ -38,6 +44,7 @@ struct Handler {
     entered: Notify,
     resume: Option<Notify>,
     dropped: Notify,
+    answered: AtomicUsize,
 }
 impl Handler {
     fn new(answers: Vec<Option<Vec<String>>>) -> Arc<Self> {
@@ -47,6 +54,7 @@ impl Handler {
             entered: Notify::new(),
             resume: None,
             dropped: Notify::new(),
+            answered: AtomicUsize::new(0),
         })
     }
     fn blocked() -> Arc<Self> {
@@ -56,6 +64,7 @@ impl Handler {
             entered: Notify::new(),
             resume: Some(Notify::new()),
             dropped: Notify::new(),
+            answered: AtomicUsize::new(0),
         })
     }
 }
@@ -89,6 +98,10 @@ impl ConnectionHandler for Handler {
             }
             self.answers.lock().unwrap().pop_front().flatten()
         })
+    }
+
+    fn authentication_answered(&self) {
+        self.answered.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -263,6 +276,178 @@ async fn password_or_key_then_mfa_completes_on_the_same_transport() {
     }
 }
 
+async fn sign_in(server: &TestServer, auth: Authentication, handler: Arc<Handler>) -> bool {
+    match SshConnection::connect_with_handler(server.config(), auth, handler).await {
+        Ok(connection) => {
+            connection.disconnect().await.unwrap();
+            true
+        }
+        Err(SshError::AuthenticationRejected) => false,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+fn attempts(server: &TestServer) -> usize {
+    server.credentials.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_typed_password_answers_the_server_and_only_the_code_is_asked_for() {
+    for mode in [Mode::PasswordThenCode, Mode::PasswordWithCode] {
+        let server = TestServer::start(mode).await;
+        let handler = Handler::new(vec![Some(vec!["123456".into()]), Some(vec![])]);
+        assert!(sign_in(&server, interactive(password("secret")), handler.clone()).await);
+        let challenges = handler.challenges.lock().unwrap();
+        assert_eq!(challenges.len(), 2);
+        assert_eq!(challenges[0].prompts.len(), 1);
+        assert_eq!(challenges[0].prompts[0].prompt, "Verification code: ");
+        assert!(challenges[1].prompts.is_empty());
+        // The app hears about every answer, also the one it did not give.
+        let rounds = attempts(&server) - 1;
+        assert_eq!(handler.answered.load(Ordering::SeqCst), rounds);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_answer_is_not_sent_again_through_another_method() {
+    // The request, the password and the code. A fourth would be the password method.
+    let server = TestServer::start(Mode::PasswordThenCode).await;
+    let wrong_code = Handler::new(vec![Some(vec!["000000".into()])]);
+    assert!(!sign_in(&server, interactive(password("secret")), wrong_code).await);
+    assert_eq!(attempts(&server), 3);
+
+    let server = TestServer::start(Mode::PasswordThenCode).await;
+    let unused = Handler::new(vec![]);
+    assert!(!sign_in(&server, interactive(password("wrong")), unused.clone()).await);
+    assert_eq!(attempts(&server), 2);
+    assert!(unused.challenges.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn interactive_sign_in_needs_no_handler_until_the_server_asks_a_person() {
+    // The first server lists keyboard-interactive and then refuses it, like OpenSSH without PAM.
+    for mode in [Mode::Password, Mode::PasswordPrompt] {
+        let server = TestServer::start(mode).await;
+        SshConnection::connect(server.config(), interactive(password("secret")))
+            .await
+            .unwrap()
+            .disconnect()
+            .await
+            .unwrap();
+        assert!(matches!(
+            SshConnection::connect(server.config(), interactive(password("wrong"))).await,
+            Err(SshError::AuthenticationRejected)
+        ));
+    }
+
+    let server = TestServer::start(Mode::PasswordThenCode).await;
+    assert!(matches!(
+        SshConnection::connect(server.config(), interactive(password("secret"))).await,
+        Err(SshError::InteractionRequired)
+    ));
+
+    let server = TestServer::start(Mode::Open).await;
+    SshConnection::connect(server.config(), interactive(password("unused")))
+        .await
+        .unwrap()
+        .disconnect()
+        .await
+        .unwrap();
+    assert_eq!(attempts(&server), 0);
+}
+
+#[tokio::test]
+async fn interactive_sign_in_continues_only_after_the_first_factor_was_accepted() {
+    let server = TestServer::start(Mode::PasswordAndInteractive).await;
+    assert!(
+        sign_in(
+            &server,
+            interactive(password("secret")),
+            Handler::new(answers())
+        )
+        .await
+    );
+
+    let server = TestServer::start(Mode::KeyAndInteractive).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let key = || Authentication::PrivateKey {
+        path: file.path().into(),
+        passphrase: None,
+    };
+    let write = |key: &russh::keys::PrivateKey| {
+        std::fs::write(file.path(), key.to_openssh(LineEnding::LF).unwrap()).unwrap()
+    };
+    write(&server.user_key);
+    assert!(sign_in(&server, interactive(key()), Handler::new(answers())).await);
+
+    write(&server.host_key);
+    let unused = Handler::new(vec![]);
+    assert!(!sign_in(&server, interactive(key()), unused.clone()).await);
+    assert!(unused.challenges.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_terminal_on_the_same_connection_needs_no_second_code() {
+    let server = TestServer::start(Mode::PasswordThenCode).await;
+    let manager = SessionManager::new();
+    let handler = Handler::new(vec![Some(vec!["123456".into()]), Some(vec![])]);
+    let options = || ConnectOptions {
+        handler: Some(handler.clone()),
+        ..Default::default()
+    };
+    let connect = |secret| {
+        manager.connect_with_options(server.config(), interactive(password(secret)), options())
+    };
+    let first = connect("secret").await.unwrap();
+    let second = connect("secret").await.unwrap();
+    assert_eq!(first.id(), second.id());
+    assert_eq!(handler.challenges.lock().unwrap().len(), 2);
+    assert!(connect("wrong").await.is_err());
+    manager.shutdown().await;
+}
+
+#[test]
+fn only_hidden_password_prompts_take_the_typed_password() {
+    let asks = |prompt: &str, echo| {
+        iterm_core::ssh::AuthenticationPrompt {
+            prompt: prompt.into(),
+            echo,
+        }
+        .asks_for_password()
+    };
+    for prompt in [
+        "Password: ",
+        "password:",
+        "(alice@newton) Password for alice@newton:",
+        "alice's password: ",
+        "Enter your password",
+        "Passwort: ",
+        "Mot de passe : ",
+        "Contraseña: ",
+        "密码：",
+        "密碼：",
+        "パスワード: ",
+        "암호: ",
+    ] {
+        assert!(asks(prompt, false), "{prompt:?}");
+        assert!(!asks(prompt, true), "{prompt:?}");
+    }
+    for prompt in [
+        "Verification code: ",
+        "One-time password (OATH) for `alice': ",
+        "One time password: ",
+        "OTP password: ",
+        "Password + token: ",
+        "New password: ",
+        "Retype new password: ",
+        "Passcode or option (1-3): ",
+        "PIN: ",
+        "",
+    ] {
+        assert!(!asks(prompt, false), "{prompt:?}");
+    }
+}
+
 #[tokio::test]
 async fn explicit_method_fallback_stays_on_one_connection_and_redacts_secrets() {
     let server = TestServer::start(Mode::Password).await;
@@ -279,10 +464,7 @@ async fn explicit_method_fallback_stays_on_one_connection_and_redacts_secrets() 
         server.connections.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
-    assert_eq!(
-        server.credentials.load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(server.credentials.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -293,10 +475,7 @@ async fn unavailable_methods_are_skipped_and_method_order_bounds_reuse() {
         SshConnection::connect(server.config(), auth).await,
         Err(SshError::AuthenticationRejected)
     ));
-    assert_eq!(
-        server.credentials.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(server.credentials.load(Ordering::SeqCst), 1);
 
     let server = TestServer::start(Mode::Password).await;
     let manager = SessionManager::new();
@@ -450,6 +629,10 @@ async fn invalid_authentication_plans_are_rejected_before_tcp() {
     for auth in [
         Authentication::Methods(vec![]),
         Authentication::Methods(vec![Authentication::Methods(vec![password("secret")])]),
+        Authentication::Methods(vec![interactive(password("secret"))]),
+        interactive(interactive(password("secret"))),
+        interactive(keyboard("profile")),
+        interactive(Authentication::Methods(vec![password("secret")])),
         keyboard(""),
         Authentication::Agent {
             socket: Some("/tmp/unused-agent".into()),
@@ -594,10 +777,7 @@ async fn agent_empty_selection_and_missing_socket_fail_without_password_fallback
         .is_err()
     );
     server.wait_disconnected(3).await;
-    assert_eq!(
-        server.credentials.load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
+    assert_eq!(server.credentials.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(unix)]

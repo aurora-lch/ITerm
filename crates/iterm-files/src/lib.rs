@@ -136,16 +136,9 @@ impl FilesBackend {
     pub async fn list(&self, path: String) -> Result<(String, Vec<RemoteEntry>), String> {
         self.while_connected(async {
             let channel = self.open_channel().await?;
-            let directory = channel
-                .canonicalize(remote_path_bytes(&path)?)
-                .await
-                .map_err(|e| operation_error("files-resolve-directory-error", e))?;
-            let directory_id = remote_path_id(directory.as_bytes())?;
-            if !valid_directory(&directory_id) {
-                return Err(tr("files-invalid-directory"));
-            }
+            let directory_id = operations::canonical_directory(&channel, &path).await?;
             let listing = channel
-                .read_dir(directory)
+                .read_dir(remote_path_bytes(&directory_id)?)
                 .await
                 .map_err(|e| operation_error("files-list-directory-error", e))?;
             let mut entries: Vec<_> = listing

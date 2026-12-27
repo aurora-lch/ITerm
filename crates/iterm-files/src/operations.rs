@@ -28,6 +28,31 @@ impl FilesBackend {
         .await
     }
 
+    /// Returns the path of this folder in the login directory. A new folder is private to the
+    /// account; an existing one keeps its permissions and may be a link to another folder.
+    pub async fn open_home_folder(&self, name: &str) -> Result<String, String> {
+        self.while_connected(async {
+            let channel = self.open_channel().await?;
+            let home = canonical_directory(&channel, ".").await?;
+            let path = typed_child_path(&home, name)?;
+            match channel.metadata(remote_path_bytes(&path)?).await {
+                Ok(attributes) if attributes.file_type().is_dir() => {
+                    return canonical_directory(&channel, &path).await;
+                }
+                Ok(_) => return Err(already_exists(name)),
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
+                Err(e) => return Err(operation_error("files-fs-inspect-failed", e)),
+            }
+            channel
+                .create_dir(remote_path_bytes(&path)?)
+                .await
+                .map_err(|e| operation_error("files-fs-create-failed", e))?;
+            chmod_directory(&channel, &path, 0o700).await?;
+            Ok(path)
+        })
+        .await
+    }
+
     pub async fn rename_entry(&self, entry: RemoteEntry, name: String) -> Result<(), String> {
         self.while_connected(async {
             let (directory, _) = entry_parts(&entry)?;
@@ -126,6 +151,21 @@ pub(super) fn entry_parts(entry: &RemoteEntry) -> Result<(&str, &str), String> {
     Ok((directory, name))
 }
 
+pub(super) async fn canonical_directory(
+    channel: &SftpSession,
+    path: &str,
+) -> Result<String, String> {
+    let directory = channel
+        .canonicalize(remote_path_bytes(path)?)
+        .await
+        .map_err(|e| operation_error("files-resolve-directory-error", e))?;
+    let directory = remote_path_id(directory.as_bytes())?;
+    if !valid_directory(&directory) {
+        return Err(tr("files-invalid-directory"));
+    }
+    Ok(directory)
+}
+
 // Listings already give the window a canonical directory. Recheck it at each
 // step so an ancestor replaced with a link between visits cannot redirect the
 // remaining work. SFTP v3 has path-based requests, not openat-style operations.
@@ -179,12 +219,16 @@ pub(super) async fn inspect(
     Ok(attributes)
 }
 
+fn already_exists(name: &str) -> String {
+    tr_args(
+        "files-already-exists",
+        &[("name", &display_remote_path(name))],
+    )
+}
+
 async fn ensure_absent(channel: &SftpSession, path: &str) -> Result<(), String> {
     match channel.symlink_metadata(remote_path_bytes(path)?).await {
-        Ok(_) => Err(tr_args(
-            "files-already-exists",
-            &[("name", &display_remote_path(split_path(path)?.1))],
-        )),
+        Ok(_) => Err(already_exists(split_path(path)?.1)),
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
         Err(e) => Err(operation_error("files-fs-inspect-failed", e)),
     }

@@ -32,6 +32,38 @@ fn assert_tree(root: &Path) {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_home_folder_is_private_when_new_and_reused_afterwards() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let disk = tempfile::tempdir().unwrap();
+    let mode = |name: &str| {
+        fs::metadata(disk.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let server = TestServer::start_filesystem(disk.path()).await;
+    let (_session, files) = start(&server).await;
+
+    assert_eq!(files.open_home_folder("sent").await.unwrap(), "/sent");
+    assert_eq!(mode("sent"), 0o700);
+
+    fs::set_permissions(disk.path().join("sent"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(disk.path().join("sent/kept"), b"kept").unwrap();
+    assert_eq!(files.open_home_folder("sent").await.unwrap(), "/sent");
+    assert_eq!(mode("sent"), 0o750);
+    assert!(disk.path().join("sent/kept").exists());
+
+    symlink("sent", disk.path().join("linked")).unwrap();
+    assert_eq!(files.open_home_folder("linked").await.unwrap(), "/sent");
+
+    fs::write(disk.path().join("file"), b"file").unwrap();
+    assert!(files.open_home_folder("file").await.is_err());
+    assert!(files.open_home_folder("../outside").await.is_err());
+}
+
 #[tokio::test]
 async fn deleting_a_stale_selection_preserves_the_replacement_until_refreshed() {
     let disk = tempfile::tempdir().unwrap();
