@@ -36,6 +36,15 @@ pub enum Mode {
     TooManyPrompts,
     TooMuchText,
     PartialInteractive,
+    /// Accepts the password only as the answer to a question, as many hardened servers do.
+    PasswordPrompt,
+    /// Lists the password method, but accepts the password only together with a one-time code,
+    /// as OpenSSH does with Google Authenticator in PAM. It asks for one after the other.
+    PasswordThenCode,
+    /// Asks for the password and the code in one round.
+    PasswordWithCode,
+    /// Asks for nothing, as Tailscale SSH does.
+    Open,
 }
 
 pub struct TestServer {
@@ -160,7 +169,59 @@ struct Handler {
     channels: BTreeMap<ChannelId, Channel<Msg>>,
 }
 
+/// A rejection that still allows every method, as OpenSSH sends until its attempt limit.
+fn all_methods() -> Auth {
+    Auth::Reject {
+        proceed_with_methods: Some(MethodSet::from(
+            &[
+                MethodKind::Password,
+                MethodKind::PublicKey,
+                MethodKind::KeyboardInteractive,
+            ][..],
+        )),
+        partial_success: false,
+    }
+}
+
 impl Handler {
+    fn code_prompts(&mut self, answers: Option<Vec<String>>) -> Auth {
+        let together = matches!(self.mode, Mode::PasswordWithCode);
+        let answers: Option<Vec<&str>> = answers
+            .as_ref()
+            .map(|answers| answers.iter().map(String::as_str).collect());
+        let prompts: &[&str] = match (answers.as_deref(), together, self.round) {
+            (None, true, _) => &["Password: ", "Verification code: "],
+            (None, false, _) => &["Password: "],
+            (Some(["secret", "123456"]), true, _) | (Some(["123456"]), false, 1) => {
+                // OpenSSH reports that PAM succeeded by asking nothing.
+                self.round = 2;
+                &[]
+            }
+            (Some([]), _, 2) => return Auth::Accept,
+            (Some(["secret"]), false, 0) if matches!(self.mode, Mode::PasswordPrompt) => {
+                self.round = 2;
+                &[]
+            }
+            (Some(["secret"]), false, 0) => {
+                self.round = 1;
+                &["Verification code: "]
+            }
+            _ => {
+                self.round = 0;
+                return all_methods();
+            }
+        };
+        Auth::Partial {
+            name: "".into(),
+            instructions: "".into(),
+            prompts: prompts
+                .iter()
+                .map(|prompt| (Cow::Borrowed(*prompt), false))
+                .collect::<Vec<_>>()
+                .into(),
+        }
+    }
+
     fn factor_result(&mut self, multi: bool) -> Auth {
         if multi {
             self.first_factor = true;
@@ -176,6 +237,14 @@ impl Handler {
 
 impl server::Handler for Handler {
     type Error = russh::Error;
+
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        Ok(if user == "tester" && matches!(self.mode, Mode::Open) {
+            Auth::Accept
+        } else {
+            all_methods()
+        })
+    }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.credentials.fetch_add(1, Ordering::SeqCst);
@@ -194,16 +263,7 @@ impl server::Handler for Handler {
             } else if matches!(self.mode, Mode::Password) {
                 // Explicitly allow another password credential on this same
                 // connection; russh otherwise removes a rejected method.
-                Auth::Reject {
-                    proceed_with_methods: Some(MethodSet::from(
-                        &[
-                            MethodKind::Password,
-                            MethodKind::PublicKey,
-                            MethodKind::KeyboardInteractive,
-                        ][..],
-                    )),
-                    partial_success: false,
-                }
+                all_methods()
             } else {
                 Auth::reject()
             },
@@ -247,6 +307,19 @@ impl server::Handler for Handler {
         response: Option<Response<'a>>,
     ) -> Result<Auth, Self::Error> {
         self.credentials.fetch_add(1, Ordering::SeqCst);
+        if user == "tester"
+            && matches!(
+                self.mode,
+                Mode::PasswordPrompt | Mode::PasswordThenCode | Mode::PasswordWithCode
+            )
+        {
+            let answers = response.map(|answers| {
+                answers
+                    .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+                    .collect()
+            });
+            return Ok(self.code_prompts(answers));
+        }
         if user != "tester"
             || (!self.first_factor
                 && !matches!(

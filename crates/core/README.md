@@ -141,11 +141,19 @@ Additional authentication methods:
   methods. Full success stops the list; rejection/partial success can proceed to
   the next server-permitted method on the same connection. Transport, key-file
   and agent errors remain errors rather than silently falling back.
+- `Interactive(Box::new(first))` signs in with a password, key or agent and passes
+  anything else the server asks for, such as a one-time code, to
+  `answer_authentication`. A password also answers the server's own password prompt.
+  As in OpenSSH, keyboard-interactive goes before the password method, because servers
+  that need a code reject a password sent alone. A key that is not accepted ends the
+  attempt without asking for anything.
 
 Interactive authentication is bounded to 64 rounds across the entire method list,
 64 prompts and 64 KiB of
 server text per round. The existing total `connect_timeout` includes time spent
 waiting for confirmation/answers; raise it when human interaction needs longer.
+`authentication_answered` tells the handler that answers are on their way, after which a
+server may wait minutes for an approval on a phone.
 Core never caches or logs answers. Passwords/passphrases remain redacted from
 Debug and retained only as digests in reuse keys.
 
